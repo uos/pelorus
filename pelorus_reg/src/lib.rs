@@ -33,6 +33,7 @@ pub mod pipeline;
 #[cfg(feature = "threads")]
 pub mod realtime;
 pub mod registration;
+pub mod standstill;
 use anyhow::Result;
 pub use pelorus_localmap::*;
 

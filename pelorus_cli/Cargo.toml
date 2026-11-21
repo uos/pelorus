@@ -13,6 +13,7 @@ version.workspace = true
 rust-version = "1.98.0"
 
 [dependencies]
+semver = { version = "1", optional = true }
 pelorus_core = { workspace = true, features = ["std"] }
 pelorus_syncio = { workspace = true, default-features = false }
 pelorus_cuda = { optional = true, workspace = true }
@@ -213,7 +214,7 @@ no-viz = []
 dev = ["offline", "rerun"]
 
 # Use variable syncing for triggers
-rat = ["dep:mt_rat", "dep:tokio", "pelorus_syncio/rat"]
+rat = ["dep:mt_rat", "dep:tokio", "dep:semver", "pelorus_syncio/rat"]
 
 # Use native ROS2 as pub/sub system
 ros2-client = ["dep:ros2-client", "pelorus_syncio/ros2-client"]
@@ -223,6 +224,7 @@ r2r = ["dep:r2r", "pelorus_syncio/r2r"]
 
 [build-dependencies]
 anyhow.workspace = true
+toml = "0.9"
 pelorus_core = { workspace = true, features = ["std"] }
 ratslang.workspace = true
 

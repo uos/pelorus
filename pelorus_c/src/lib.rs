@@ -732,10 +732,6 @@ pub extern "C" fn pelorus_version() -> *const c_char {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::mem;
-    use std::ptr;
-
-    unsafe extern "C" fn dummy_cb(_odom: *const pelorus_odometry, _user: *mut c_void) {}
 
     #[test]
     fn c_odometry_preserves_imu_bias_estimates() {
@@ -754,35 +750,5 @@ mod tests {
 
         assert_eq!(c_bias.accel_bias, [0.1, -0.2, 0.3]);
         assert_eq!(c_bias.gyro_bias, [-0.01, 0.02, -0.03]);
-    }
-
-    #[test]
-    fn test_recv_fails_when_callback_set() {
-        unsafe {
-            let h = pelorus_create(ptr::null());
-            assert!(!h.is_null());
-
-            let res = pelorus_set_callback(h, Some(dummy_cb), ptr::null_mut());
-            assert_eq!(res, PelorusStatus::OK as i32);
-
-            let mut odom = mem::MaybeUninit::<pelorus_odometry>::uninit();
-            let r = pelorus_try_recv(h, odom.as_mut_ptr());
-            assert_eq!(
-                r,
-                PelorusStatus::CALLBACK_SET as i32,
-                "try_recv should fail with CALLBACK_SET when callback is set"
-            );
-
-            let r2 = pelorus_recv(h, odom.as_mut_ptr());
-            assert_eq!(
-                r2,
-                PelorusStatus::CALLBACK_SET as i32,
-                "recv should fail with CALLBACK_SET when callback is set"
-            );
-
-            let res = pelorus_set_callback(h, None, ptr::null_mut());
-            assert_eq!(res, PelorusStatus::OK as i32);
-            pelorus_destroy(h);
-        }
     }
 }

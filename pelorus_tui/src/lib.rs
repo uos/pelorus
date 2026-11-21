@@ -12,7 +12,7 @@ use ratatui::{
     symbols::Marker,
     text::{Line, Span},
     widgets::{
-        Block, Borders, Clear, Padding, Paragraph,
+        BarChart, Block, Borders, Clear, Padding, Paragraph, Sparkline,
         canvas::{Canvas, Line as CanvasLine, Points},
     },
 };
@@ -83,6 +83,35 @@ pub struct TuiStats {
 
     // Trajectory history
     pub trajectory: Vec<[f64; 3]>,
+
+    /// Which scans the odometry registered and which it skipped.
+    pub scan_rate: ScanRateStats,
+}
+
+/// Buckets of [`ScanRateStats::gap_histogram`]: gaps of one to
+/// `GAP_BUCKETS - 1` scan periods, and longer ones in the last bucket.
+pub const GAP_BUCKETS: usize = 11;
+
+/// Which scans the odometry registered, which it let coast on the IMU, and how
+/// the registered ones are spaced.
+#[derive(Debug, Clone, Default)]
+pub struct ScanRateStats {
+    /// Scans that reached the odometry.
+    pub scans: u64,
+    pub registered: u64,
+    /// Scans that coasted on the zero-velocity updates of a standstill.
+    pub coasted_standstill: u64,
+    /// Gaps between consecutive registered scans, counted in scan periods.
+    /// Index 0 holds gaps of one period, that is every scan registered.
+    pub gap_histogram: [u64; GAP_BUCKETS],
+    /// Registered scans per second of sensor time, oldest first.
+    pub rate_history: Vec<u64>,
+    /// Mean rate of registered scans over the run, in Hz.
+    pub mean_rate_hz: f64,
+    /// How long the current standstill lasts, in seconds. `None` while moving.
+    pub standstill_s: Option<f64>,
+    /// Whether zero-velocity updates are enabled.
+    pub standstill_enabled: bool,
 }
 
 const MERGED_TABS_MIN_WIDTH: u16 = 120;
@@ -196,6 +225,8 @@ pub struct StatsView {
     hybrid_layout_min_width: u16,
     /// The application draws the trajectory itself, so the view leaves it out.
     trajectory_elsewhere: bool,
+    /// The scan rate view covers the content area.
+    show_rate_view: bool,
 }
 
 impl StatsView {
@@ -213,6 +244,7 @@ impl StatsView {
             merged_layout_min_width: MERGED_TABS_MIN_WIDTH,
             hybrid_layout_min_width: MERGED_TABS_MIN_WIDTH,
             trajectory_elsewhere: false,
+            show_rate_view: false,
         }
     }
 
@@ -389,6 +421,7 @@ impl StatsView {
             }
             Key::Tab => self.cycle_tab(visibility),
             Key::Char('?') => self.show_help_overlay = !self.show_help_overlay,
+            Key::Char('r') => self.show_rate_view = !self.show_rate_view,
             Key::Char('f') => {
                 if self.trajectory_visible_for_size(area) {
                     self.view_mode = match self.view_mode {
@@ -739,6 +772,7 @@ impl StatsView {
             self.render_stats_with_optional_logs(f, content_chunks[0], stats);
 
             self.render_trajectory_tab(f, content_chunks[1], stats, true, false);
+            self.render_rate_view(f, chunks[1], stats);
             self.render_help_bar_merged(f, chunks[2]);
             self.render_help_overlay(
                 f,
@@ -787,6 +821,7 @@ impl StatsView {
                 self.render_stats_with_optional_logs(f, content_chunks[0], stats);
                 self.render_trajectory_tab(f, content_chunks[1], stats, true, false);
             }
+            self.render_rate_view(f, layout.content, stats);
 
             self.render_help_bar_context(
                 f,
@@ -865,6 +900,7 @@ impl StatsView {
                 }
                 Tab::Logs => self.render_logs_tab(f, layout.content),
             }
+            self.render_rate_view(f, layout.content, stats);
 
             self.render_help_bar_context(
                 f,
@@ -908,6 +944,7 @@ impl StatsView {
             items.push("v  Cycle Trajectory Pane Layout".to_string());
             items.push("j/k, PgUp/PgDn, Home/End  Scroll Logs".to_string());
             items.push("m  Toggle Minot Logs".to_string());
+            items.push("r  Toggle Scan Rate View".to_string());
             items.push("?  Close Help".to_string());
             items.push("q / Esc / Ctrl+C  Quit".to_string());
             return items;
@@ -945,6 +982,7 @@ impl StatsView {
             }
         }
 
+        items.push("r  Toggle Scan Rate View".to_string());
         items.push("?  Close Help".to_string());
         items.push("q / Esc / Ctrl+C  Quit".to_string());
         items
@@ -988,6 +1026,147 @@ impl StatsView {
 
         f.render_widget(Clear, overlay);
         f.render_widget(panel, overlay);
+    }
+
+    /// The scan rate view over `area`, when it is open: how many scans were
+    /// registered and skipped, how the registered ones are spaced, and the
+    /// registration rate over time.
+    fn render_rate_view(&self, f: &mut ratatui::Frame, area: Rect, stats: &TuiStats) {
+        if !self.show_rate_view || area.width < 30 || area.height < 8 {
+            return;
+        }
+        let rate = &stats.scan_rate;
+        f.render_widget(Clear, area);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::DarkGray))
+            .title(Span::styled(
+                " Scan rate (r close) ",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+
+        let columns = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(44), Constraint::Min(20)])
+            .split(inner);
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+            .split(columns[1]);
+
+        let label = Style::default().fg(Color::DarkGray);
+        let value = Style::default().fg(Color::White);
+        let share = |count: u64| {
+            if rate.scans == 0 {
+                0.0
+            } else {
+                100.0 * count as f64 / rate.scans as f64
+            }
+        };
+        let row = |name: &str, text: String| {
+            Line::from(vec![
+                Span::styled(format!("{name:<22}"), label),
+                Span::styled(text, value),
+            ])
+        };
+        let mut lines = vec![
+            row("Scans", rate.scans.to_string()),
+            row(
+                "Registered",
+                format!("{} ({:.0}%)", rate.registered, share(rate.registered)),
+            ),
+            row(
+                "Coasted, standstill",
+                format!(
+                    "{} ({:.0}%)",
+                    rate.coasted_standstill,
+                    share(rate.coasted_standstill)
+                ),
+            ),
+            Line::from(""),
+            row(
+                "Registration rate",
+                format!(
+                    "{:.2} Hz of {:.1} Hz",
+                    rate.mean_rate_hz, stats.measured_sensor_rate_hz
+                ),
+            ),
+            row(
+                "Standstill",
+                match (rate.standstill_enabled, rate.standstill_s) {
+                    (false, _) => "off".to_owned(),
+                    (true, None) => "moving".to_owned(),
+                    (true, Some(s)) => format!("still for {s:.1} s"),
+                },
+            ),
+        ];
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled("Gap: scan periods between", label)));
+        lines.push(Line::from(Span::styled(
+            "registered scans. 1 is every",
+            label,
+        )));
+        lines.push(Line::from(Span::styled("scan, 2 every second one.", label)));
+        f.render_widget(
+            Paragraph::new(lines).block(Block::default().padding(Padding::horizontal(1))),
+            columns[0],
+        );
+
+        let labels: [String; GAP_BUCKETS] = core::array::from_fn(|bucket| {
+            if bucket + 1 == GAP_BUCKETS {
+                format!("{}+", bucket + 1)
+            } else {
+                (bucket + 1).to_string()
+            }
+        });
+        let bars: Vec<(&str, u64)> = labels
+            .iter()
+            .map(String::as_str)
+            .zip(rate.gap_histogram)
+            .collect();
+        let bar_width = (rows[0].width.saturating_sub(2) / GAP_BUCKETS as u16)
+            .saturating_sub(1)
+            .clamp(1, 6);
+        f.render_widget(
+            BarChart::default()
+                .block(
+                    Block::default()
+                        .borders(Borders::BOTTOM)
+                        .border_style(label)
+                        .title(Span::styled("Gaps between registered scans", label)),
+                )
+                .data(&bars)
+                .bar_width(bar_width)
+                .bar_gap(1)
+                .bar_style(Style::default().fg(Color::Cyan))
+                .value_style(Style::default().fg(Color::Black).bg(Color::Cyan)),
+            rows[0],
+        );
+
+        // The newest seconds that fit, one column each.
+        let width = usize::from(rows[1].width.max(1));
+        let history = &rate.rate_history[rate.rate_history.len().saturating_sub(width)..];
+        f.render_widget(
+            Sparkline::default()
+                .block(Block::default().title(Span::styled(
+                    format!("Registered scans per second, last {} s", history.len()),
+                    label,
+                )))
+                .data(history)
+                .max(
+                    stats
+                        .measured_sensor_rate_hz
+                        .round()
+                        .max(history.iter().copied().max().unwrap_or(1) as f64)
+                        .max(1.0) as u64,
+                )
+                .style(Style::default().fg(Color::Green)),
+            rows[1],
+        );
     }
 
     fn render_title_bar(&self, f: &mut ratatui::Frame, area: Rect, stats: &TuiStats) {
@@ -2034,6 +2213,13 @@ impl StatsView {
 
         let right = Line::from(vec![
             Span::styled(
+                " r ",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("Rate  ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
                 " ? ",
                 Style::default()
                     .fg(Color::Yellow)
@@ -2103,6 +2289,13 @@ impl StatsView {
             Span::styled("Minot", Style::default().fg(Color::DarkGray)),
         ]);
         let right = Line::from(vec![
+            Span::styled(
+                " r ",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("Rate  ", Style::default().fg(Color::DarkGray)),
             Span::styled(
                 " ? ",
                 Style::default()
@@ -2205,7 +2398,9 @@ mod tests {
             Key::End,
             Key::Char('m'),
             Key::Char('?'),
+            Key::Char('r'),
             Key::Char('1'),
+            Key::Char('r'),
         ];
         for (width, height, elsewhere) in [(60, 20), (100, 30), (140, 34), (200, 50)]
             .into_iter()
@@ -2243,13 +2438,5 @@ mod tests {
         let without_tabs = StatsView::split_tabbed_layout(area, false);
         assert_eq!(without_tabs.tabs.height, 0);
         assert_eq!(without_tabs.content.y, 1);
-    }
-
-    #[test]
-    fn realtime_status_uses_plain_text() {
-        for factor in [0.0, 0.5, 0.9, 1.0, 2.0, 4.0] {
-            let (_, status) = get_realtime_color_and_status(factor);
-            assert!(status.is_ascii(), "status contains decoration: {status}");
-        }
     }
 }

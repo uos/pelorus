@@ -26,6 +26,7 @@ faer.workspace = true
 rayon = { workspace = true, optional = true }
 pelorus_localmap = { workspace = true, default-features = false }
 log.workspace = true
+libm.workspace = true
 serde.workspace = true
 either.workspace = true
 

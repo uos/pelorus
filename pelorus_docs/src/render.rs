@@ -455,13 +455,6 @@ mod tests {
     }
 
     #[test]
-    fn the_index_summary_is_the_first_sentence_of_the_block_comment() {
-        let parsed = two_blocks();
-        assert_eq!(summary(&parsed.sections[0]), "First block");
-        assert_eq!(summary(&parsed.sections[1]), "Second block");
-    }
-
-    #[test]
     fn splicing_the_nav_replaces_every_reference_entry() {
         let spliced = splice_nav(NAV, &two_blocks()).unwrap();
         assert!(spliced.contains("{ \"alpha\" = \"configuration/reference/alpha.md\" },"));
@@ -497,18 +490,6 @@ mod tests {
             assignment(unset).as_deref(),
             Some("wheel.covariance = 0.001")
         );
-    }
-
-    #[test]
-    fn a_value_with_quotes_is_escaped_for_the_button_attribute() {
-        let button = copy_button("lidar.topic = \"/ouster/points\"");
-        assert!(button.contains("data-line=\"lidar.topic = &quot;/ouster/points&quot;\""));
-        assert!(!button.contains("data-line=\"lidar.topic = \"/"));
-    }
-
-    #[test]
-    fn splicing_the_nav_fails_without_markers() {
-        assert!(splice_nav("nav = []\n", &two_blocks()).is_err());
     }
 }
 

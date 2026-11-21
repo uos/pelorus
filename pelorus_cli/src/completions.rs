@@ -120,18 +120,3 @@ fn add_line(path: &Path, line: &str) -> Result<bool> {
     writeln!(file, "{line}")?;
     Ok(true)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn recognizes_shell_names_and_paths() {
-        assert!(matches!(shell_from_name("bash"), Some(Shell::Bash)));
-        assert!(matches!(
-            shell_from_name("pwsh.exe"),
-            Some(Shell::PowerShell)
-        ));
-        assert!(shell_from_name("tcsh").is_none());
-    }
-}

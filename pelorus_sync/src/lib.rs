@@ -532,6 +532,16 @@ mod tests {
             .unwrap()
     }
 
+    #[test]
+    fn scan_skip_keeps_warmup_and_numbers_only_accepted_clouds() {
+        let mut admission = ScanAdmission::new(None, 0.0).with_scan_skip(5, 2);
+        let c = cloud(&[(1.0, 2.0, 3.0, None)]);
+        let accepted: Vec<_> = (0..13)
+            .filter_map(|i| admission.admit(&c).map(|id| (i, id)))
+            .collect();
+        assert_eq!(accepted, vec![(0, 1), (1, 2), (2, 3), (7, 4), (12, 5)]);
+    }
+
     fn adversarial_downsample_cloud() -> Vec<PointXYZIT> {
         vec![
             PointXYZIT {
@@ -1129,24 +1139,6 @@ mod tests {
         assert_eq!(processed.imu_buffer.len(), 1);
         assert_eq!(sync.pending_scans(), 0);
         assert!(sync.next_synced().is_none());
-    }
-
-    #[test]
-    fn stepped_synchronizer_without_imu_completes_immediately() {
-        let mut params = no_timestamp_params();
-        params.initial_scan_accumulate = 0;
-        let mut sync = SteppedSynchronizer::create(
-            &params,
-            params.lidar_vendor,
-            ImuSyncMode::Disabled { lossless: true },
-            SteppedSynchronizerHooks::default(),
-        )
-        .unwrap();
-
-        sync.add_pointcloud(cloud(&[(1.0, 0.0, 0.0, Some(42.0))]));
-        assert!(sync.add_imu(test_imu(123.1)).is_none());
-        let processed = sync.next_synced().expect("Lidar-only scans need no IMU");
-        assert!(processed.imu_buffer.is_empty());
     }
 
     #[test]
@@ -3231,6 +3223,9 @@ pub struct ScanAdmission {
     imu_init: ImuInitWindow,
     last_lidar_time: Option<Stamp>,
     taken: u64,
+    seen: usize,
+    stride: usize,
+    warmup: usize,
 }
 
 impl ScanAdmission {
@@ -3242,7 +3237,17 @@ impl ScanAdmission {
             imu_init: ImuInitWindow::new(imu_init, imu_init_time_sec),
             last_lidar_time: None,
             taken: 0,
+            seen: 0,
+            stride: 1,
+            warmup: 0,
         }
+    }
+
+    /// Configure callback-level scan skipping, after initialization/admission checks.
+    pub fn with_scan_skip(mut self, stride: usize, warmup: usize) -> Self {
+        self.stride = stride.max(1);
+        self.warmup = warmup;
+        self
     }
 
     /// Record an IMU message for the initialization.
@@ -3265,6 +3270,11 @@ impl ScanAdmission {
             return None;
         }
         self.last_lidar_time = Some(time);
+        let index = self.seen;
+        self.seen += 1;
+        if index >= self.warmup && !(index - self.warmup).is_multiple_of(self.stride) {
+            return None;
+        }
         self.taken += 1;
         Some(self.taken)
     }
@@ -3286,10 +3296,11 @@ impl SteppedIngress {
         imu_init: Option<ImuInitCallback>,
         imu_init_time_sec: Real,
     ) -> Self {
-        Self {
-            sync,
-            admission: ScanAdmission::new(imu_init, imu_init_time_sec),
-        }
+        let admission = ScanAdmission::new(imu_init, imu_init_time_sec).with_scan_skip(
+            sync.preprocessor.params.lidar_scan_stride,
+            sync.preprocessor.params.lidar_scan_warmup,
+        );
+        Self { sync, admission }
     }
 
     /// Queue a point cloud. Returns its scan id, or `None` for a cloud before

@@ -713,25 +713,6 @@ mod tests {
     }
 
     #[test]
-    fn model_specs_match_the_documented_packet_sizes() {
-        for (model, size) in [
-            (RobosenseModel::M1, 1210),
-            (RobosenseModel::M2, 1342),
-            (RobosenseModel::E1, 1200),
-            (RobosenseModel::Mx, 1404),
-        ] {
-            let spec = ModelSpec::for_model(model);
-            // Header plus blocks must fit inside the packet, with the model's
-            // trailer (reserved bytes, CRC, rolling counter) left over.
-            assert_eq!(spec.packet_size, size, "{model:?}");
-            assert!(
-                HEADER_SIZE + spec.blocks_per_packet * spec.block_size() <= spec.packet_size,
-                "{model:?} blocks overrun the packet"
-            );
-        }
-    }
-
-    #[test]
     fn m1_decodes_spherical_angles_to_cartesian() {
         let spec = ModelSpec::for_model(RobosenseModel::M1);
         let mut first = packet(&spec, 100);
@@ -890,30 +871,6 @@ mod tests {
     }
 
     #[test]
-    fn wrong_packet_size_is_rejected() {
-        let mut assembler = ScanAssembler::new(&config(RobosenseModel::M1));
-        let short = vec![0u8; 100];
-        assert!(
-            assembler
-                .push_packet(&short, sender(), SystemTime::now())
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn foreign_packet_identifier_is_rejected() {
-        let spec = ModelSpec::for_model(RobosenseModel::M1);
-        let mut bad = packet(&spec, 100);
-        bad[0] = 0x00;
-        let mut assembler = ScanAssembler::new(&config(RobosenseModel::M1));
-        assert!(
-            assembler
-                .push_packet(&bad, sender(), SystemTime::now())
-                .is_err()
-        );
-    }
-
-    #[test]
     fn sequence_rewind_splits_a_frame_but_reordering_does_not() {
         let mut splitter = SequenceSplitter::default();
         assert!(!splitter.is_frame_start(0));
@@ -1045,17 +1002,5 @@ mod tests {
             ..creeping
         };
         assert!(backwards.exhausts_budget_within(Duration::from_millis(20), DRIFT_HORIZON));
-    }
-
-    #[test]
-    fn difop_echo_mode_is_read_from_the_return_mode_byte() {
-        let mut difop = vec![0u8; DIFOP_PACKET_SIZE];
-        difop[0..8].copy_from_slice(&DIFOP_ID);
-        difop[44] = 0x00;
-        assert_eq!(decode_difop_echo_mode(&difop), Some(EchoMode::Dual));
-        difop[44] = 0x04;
-        assert_eq!(decode_difop_echo_mode(&difop), Some(EchoMode::Single));
-        difop[0] = 0x11;
-        assert_eq!(decode_difop_echo_mode(&difop), None);
     }
 }

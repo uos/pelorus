@@ -470,7 +470,7 @@ fn processing_main(
         let started = pelorus_core::Instant::now();
         let scan = match core.step(processed, Some(&ready_for_next)) {
             LioStep::Registered(scan) => scan,
-            LioStep::MapOnly { scan_id } => {
+            LioStep::MapOnly { scan_id } | LioStep::Coasted { scan_id, .. } => {
                 let _ = ready_for_next.send(scan_id);
                 continue;
             }
@@ -599,6 +599,10 @@ impl Handle {
         let admission = ScanAdmission::new(
             (!config.imu_params.lidar_only).then(|| pipeline.build_init_callback()),
             config.sync_node_params.imu_predictor_init_time_sec,
+        )
+        .with_scan_skip(
+            config.sync_params.lidar_scan_stride,
+            config.sync_params.lidar_scan_warmup,
         );
         let (ready_tx, ready_rx) = mpsc::channel();
         let (sync, synced_rx) = pipeline.create_sync(Some(ready_rx))?;
@@ -1205,7 +1209,7 @@ impl Odometer {
                     self.last_scan = Some(scan);
                     return self.last_scan();
                 }
-                LioStep::MapOnly { .. } => {}
+                LioStep::MapOnly { .. } | LioStep::Coasted { .. } => {}
                 LioStep::Failed { scan_id, error } => {
                     error!("registration of scan #{scan_id} failed: {error:#}");
                 }

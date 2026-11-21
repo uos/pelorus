@@ -416,6 +416,17 @@ pub struct Eqf {
     pub base_to_lidar: nalgebra::Isometry3<Real>,
 }
 
+/// Which states a scalar constraint may correct.
+#[derive(Clone, Copy)]
+enum Gain {
+    /// Every state.
+    Full,
+    /// Every state but the pose.
+    LockPose,
+    /// Only the velocity and the accelerometer bias.
+    VelocityAndAccelBias,
+}
+
 /// Forward propagation of the state along the IMU kinematics.
 ///
 /// Ordering: pos(0-2), rot(3-5), offset_R_L_I(6-8), offset_T_L_I(9-11),
@@ -782,7 +793,7 @@ impl Eqf {
                 components,
                 whitener.row(whitened_row).iter().copied(),
             );
-            self.apply_scalar_constraint(h, residual, 1.0, None, false);
+            self.apply_scalar_constraint(h, residual, 1.0, None, Gain::Full);
         }
     }
 
@@ -859,17 +870,37 @@ impl Eqf {
         h
     }
 
+    /// Zero-velocity update: the platform stands still, measured with
+    /// `variance` per world axis in (m/s)^2.
+    ///
+    /// It corrects only the velocity and the accelerometer bias. A small
+    /// disagreement between gravity, attitude and bias would otherwise tilt
+    /// the attitude at every update, against the lidar, which keeps the
+    /// attitude and the position.
+    pub fn correct_zero_velocity(&mut self, variance: Real) {
+        if !self.initialized {
+            return;
+        }
+        for axis in 0..3 {
+            let mut h = Col::<Real>::zeros(24);
+            h[12 + axis] = 1.0;
+            let residual = -self.state.vel[axis];
+            self.apply_scalar_constraint(h, residual, variance, None, Gain::VelocityAndAccelBias);
+        }
+    }
+
     /// Fuse one scalar measurement whose Jacobian is `h`.
     ///
-    /// `lock_pose` keeps model-only non-holonomic constraints from directly
-    /// moving the lidar pose. `max_gain` can damp those synthetic constraints.
+    /// `gain` keeps model-only constraints from directly moving some states.
+    /// `max_gain` can damp those synthetic constraints. The Joseph-form
+    /// covariance update stays consistent for a restricted gain.
     fn apply_scalar_constraint(
         &mut self,
         h: Col<Real>,
         residual: Real,
         r_var: Real,
         max_gain: Option<Real>,
-        lock_pose: bool,
+        gain: Gain,
     ) {
         // Compute innovation variance: h^T * P * h + r_var
         let h_t = h.transpose();
@@ -890,11 +921,19 @@ impl Eqf {
         // Kalman gain: K = P * h / s (result is 24x1)
         let mut k = &cov_h * faer::Scale(1.0 / s);
 
-        if lock_pose {
-            // Model-only non-holonomic constraints should not directly move the
-            // lidar pose. Actual wheel observations use the complete Kalman gain.
-            for i in 0..6 {
-                k[i] = 0.0;
+        match gain {
+            Gain::Full => {}
+            Gain::LockPose => {
+                // Model-only non-holonomic constraints should not directly move the
+                // lidar pose. Actual wheel observations use the complete Kalman gain.
+                for i in 0..6 {
+                    k[i] = 0.0;
+                }
+            }
+            Gain::VelocityAndAccelBias => {
+                for i in (0..12).chain(15..18).chain(21..24) {
+                    k[i] = 0.0;
+                }
             }
         }
 
@@ -1023,7 +1062,7 @@ impl Eqf {
                     -v_ref_base.y,
                     r_var,
                     Some(KINEMATIC_MAX_GAIN),
-                    true,
+                    Gain::LockPose,
                 );
 
                 // vertical (z) constraint
@@ -1037,7 +1076,7 @@ impl Eqf {
                     -v_ref_base.z,
                     r_var,
                     Some(KINEMATIC_MAX_GAIN),
-                    true,
+                    Gain::LockPose,
                 );
             }
             KinematicModel::Holonomic2D => {
@@ -1051,7 +1090,7 @@ impl Eqf {
                     -v_ref_base.z,
                     r_var,
                     Some(KINEMATIC_MAX_GAIN),
-                    true,
+                    Gain::LockPose,
                 );
             }
 

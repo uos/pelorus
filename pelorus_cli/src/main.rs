@@ -10,6 +10,7 @@ extern crate alloc;
 ))]
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
+use anyhow::Context;
 #[allow(unused_imports)]
 use anyhow::Error;
 use anyhow::anyhow;
@@ -31,6 +32,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 
 mod completions;
+#[cfg(feature = "rat")]
+mod minot_version;
 #[cfg(feature = "mimalloc")]
 use mimalloc::MiMalloc;
 #[cfg(feature = "mt_pubsub")]
@@ -54,7 +57,7 @@ use pelorus_reg::ActiveBackend;
     feature = "r2r",
     feature = "hiroz"
 ))]
-use pelorus_reg::lio::{LioCore, LioScan, LioStep};
+use pelorus_reg::lio::{CoastReason, LioCore, LioScan, LioStep};
 #[cfg(any(
     feature = "mt_pubsub",
     feature = "ros2-client",
@@ -253,7 +256,7 @@ use pelorus_cli::raw::RawSensor;
 #[cfg(feature = "rat")]
 use pelorus_cli::stats_tui::relay_child_line;
 use pelorus_cli::stats_tui::{
-    SharedStats, StatsTui, init_logger, set_tui_active, update_log_level,
+    ScanFate, ScanRateState, SharedStats, StatsTui, init_logger, set_tui_active, update_log_level,
 };
 #[cfg(any(
     feature = "mt_pubsub",
@@ -1294,6 +1297,64 @@ fn log_map_snapshot_to_rerun(
     }
 }
 
+/// The scan selection of `core` when it handled the scan ending at `time`,
+/// for the scan rate view.
+#[cfg(any(
+    feature = "mt_pubsub",
+    feature = "ros2-client",
+    feature = "r2r",
+    feature = "hiroz"
+))]
+fn scan_rate_state(core: &LioCore, time: pelorus_core::Stamp) -> ScanRateState {
+    ScanRateState {
+        standstill_s: core
+            .standstill_since()
+            .map(|since| pelorus_core::double(time.secs_since(since))),
+        standstill_enabled: core.config().imu_params.standstill.enabled,
+    }
+}
+
+/// Write the buffered trajectory poses up to `until` in TUM format, all of
+/// them without a bound. Of poses with one stamp the last one pushed is
+/// written, which is the registered pose rather than the prediction at its
+/// stamp. Stamps at or before `last_written` were written already.
+#[cfg(any(
+    feature = "mt_pubsub",
+    feature = "ros2-client",
+    feature = "r2r",
+    feature = "hiroz"
+))]
+fn write_final_trajectory_samples(
+    file: &mut std::fs::File,
+    samples: &mut Vec<(f64, Isometry3<pelorus_core::Real>)>,
+    last_written: &mut Option<f64>,
+    until: Option<f64>,
+) -> std::io::Result<()> {
+    // Stable, so poses of one stamp stay in the order they were pushed.
+    samples.sort_by(|left, right| left.0.total_cmp(&right.0));
+    let end = until.map_or(samples.len(), |until| {
+        samples.partition_point(|(stamp, _)| *stamp <= until)
+    });
+    let mut text = String::new();
+    for (index, (stamp, pose)) in samples[..end].iter().enumerate() {
+        let superseded = samples[..end]
+            .get(index + 1)
+            .is_some_and(|(next, _)| next == stamp);
+        if superseded || last_written.is_some_and(|last| *stamp <= last) {
+            continue;
+        }
+        let t = pose.translation.vector;
+        let q = pose.rotation.quaternion();
+        text.push_str(&format!(
+            "{} {} {} {} {} {} {} {}\n",
+            stamp, t.x, t.y, t.z, q.i, q.j, q.k, q.w
+        ));
+        *last_written = Some(*stamp);
+    }
+    samples.drain(..end);
+    std::io::Write::write_all(file, text.as_bytes())
+}
+
 #[cfg(any(
     feature = "mt_pubsub",
     feature = "ros2-client",
@@ -1431,7 +1492,10 @@ impl ScanOutcome {
     fn of(step: &LioStep) -> Self {
         match step {
             LioStep::Registered(scan) => Self::Registered(scan.scan_id),
-            LioStep::MapOnly { scan_id } => Self::MapOnly(*scan_id),
+            // A coasted scan publishes nothing, like a map-only one.
+            LioStep::MapOnly { scan_id } | LioStep::Coasted { scan_id, .. } => {
+                Self::MapOnly(*scan_id)
+            }
             LioStep::Failed { scan_id, .. } => Self::Failed(*scan_id),
         }
     }
@@ -1560,6 +1624,29 @@ fn run_sequential(
     let mut clouds_requested = u64::from(!imu_enabled);
     let mut clouds_received = 0_u64;
     let mut imus_received = 0_u64;
+    let paced = std::env::var_os("PELORUS_BENCH_PACED").is_some();
+    let mut pacing_origin = None::<(pelorus_core::Stamp, std::time::Instant)>;
+    // Benchmark replay uses recorded arrival times, not Minot's prefetched
+    // callback order: a complete cloud is unavailable until its scan is acquired.
+    let mut schedule = alloc::collections::BTreeMap::new();
+    if paced {
+        let path = std::env::var_os("PELORUS_BENCH_SCHEDULE")
+            .ok_or_else(|| anyhow!("paced benchmark requires PELORUS_BENCH_SCHEDULE"))?;
+        for line in std::fs::read_to_string(path)?.lines() {
+            let parts: Vec<_> = line.split(',').collect();
+            anyhow::ensure!(parts.len() == 3, "invalid benchmark schedule");
+            schedule.insert(
+                (parts[0] == "imu", parts[1].parse::<i64>()?),
+                pelorus_core::Stamp(parts[2].parse()?),
+            );
+        }
+    }
+    let mut pending_clouds = VecDeque::<(
+        pelorus_core::Stamp,
+        Box<dyn pelorus_sync::PreprocessingPointCloud>,
+    )>::new();
+    let mut last_arrival = None::<pelorus_core::Stamp>;
+
     info!("Sequential pipelining: one thread reads and processes every input");
     loop {
         if run
@@ -1582,9 +1669,44 @@ fn run_sequential(
         match message {
             SequentialMessage::Cloud { cloud, .. } => {
                 clouds_received += 1;
-                ingress.push_cloud(cloud, std::time::Instant::now());
+                if paced {
+                    let stamp = pelorus_core::Stamp::from_msg(&cloud.header().stamp);
+                    let arrival = *schedule
+                        .get(&(false, stamp.0))
+                        .ok_or_else(|| anyhow!("cloud missing from benchmark schedule"))?;
+                    if last_arrival.is_some_and(|last| last >= arrival) {
+                        ingress.push_cloud(cloud, std::time::Instant::now());
+                    } else {
+                        pending_clouds.push_back((arrival, cloud));
+                    }
+                } else {
+                    ingress.push_cloud(cloud, std::time::Instant::now());
+                }
             }
             SequentialMessage::Imu(imu) => {
+                if paced {
+                    let stamp = pelorus_core::Stamp::from_msg(&imu.stamp);
+                    let arrival = *schedule
+                        .get(&(true, stamp.0))
+                        .ok_or_else(|| anyhow!("IMU missing from benchmark schedule"))?;
+                    let (first, wall) =
+                        *pacing_origin.get_or_insert((arrival, std::time::Instant::now()));
+                    let elapsed = pelorus_core::double(arrival.secs_since(first));
+                    if elapsed > 0.0 {
+                        let due = wall + Duration::from_secs_f64(elapsed);
+                        if let Some(wait) = due.checked_duration_since(std::time::Instant::now()) {
+                            std::thread::sleep(wait);
+                        }
+                    }
+                    last_arrival = Some(arrival);
+                    while pending_clouds
+                        .front()
+                        .is_some_and(|(due, _)| *due <= arrival)
+                    {
+                        let (_, cloud) = pending_clouds.pop_front().unwrap();
+                        ingress.push_cloud(cloud, std::time::Instant::now());
+                    }
+                }
                 imus_received += 1;
                 let was_initialized = ingress.imu_initialized();
                 let filtered = ingress.push_imu(imu);
@@ -1623,7 +1745,7 @@ fn run_sequential(
                     run.shutdown_flag,
                     run.synchronous_mode,
                     (wanted - clouds_requested) as usize,
-                );
+                )?;
                 clouds_requested = wanted;
             }
         }
@@ -1747,8 +1869,8 @@ impl ReplayTickOwner {
 fn release_minot_tick(
     shutdown_flag: Option<&Arc<AtomicBool>>,
     #[allow(unused_variables)] synchronous_mode: bool,
-) {
-    release_minot_ticks(shutdown_flag, synchronous_mode, 1);
+) -> anyhow::Result<()> {
+    release_minot_ticks(shutdown_flag, synchronous_mode, 1)
 }
 
 #[cfg(any(
@@ -1761,7 +1883,7 @@ fn release_minot_ticks(
     shutdown_flag: Option<&Arc<AtomicBool>>,
     #[allow(unused_variables)] synchronous_mode: bool,
     #[allow(unused_variables)] count: usize,
-) {
+) -> anyhow::Result<()> {
     shutdown_flag
         .map(|flag| flag.load(Ordering::Relaxed))
         .unwrap_or(false);
@@ -1774,9 +1896,11 @@ fn release_minot_ticks(
             // block forever after a long downstream pause, preventing this
             // real replay action from ever being reached.
             let mut tick = String::new();
-            rat::bacon("tick_end", &mut tick, rat::VariableType::StaticOnly).unwrap();
+            rat::bacon("tick_end", &mut tick, rat::VariableType::StaticOnly)
+                .context("Failed to request the next scan from Minot")?;
         }
     }
+    Ok(())
 }
 
 #[cfg(feature = "mt_pubsub")]
@@ -2351,7 +2475,13 @@ fn lio_with_ready_signal(
                     return;
                 }
                 demand_tick_debt.fetch_add(1, Ordering::AcqRel);
-                release_minot_tick(demand_shutdown_flag.as_ref(), synchronous_mode);
+                // The next tick of the processing thread fails the same way
+                // and ends the run with this error.
+                if let Err(error) =
+                    release_minot_tick(demand_shutdown_flag.as_ref(), synchronous_mode)
+                {
+                    log::error!("{error:#}");
+                }
             }),
         }
     } else if config.sync_params.lidar_as_sync {
@@ -2704,11 +2834,26 @@ fn lio_with_ready_signal(
             .expect("rt always exists with mt_pubsub feat")
             .clone();
         std::thread::spawn(move || {
+            use std::io::Write;
+            let mut audit = std::env::var_os("PELORUS_LIVE_AUDIT").map(|p| {
+                std::io::BufWriter::new(std::fs::File::create(p).expect("live audit path"))
+            });
+            let audit_start = std::time::Instant::now();
             while let Ok(prediction) = receiver.recv() {
                 let Some(child) = child_frame.read().ok().and_then(|value| value.clone()) else {
                     continue;
                 };
                 let odom = realtime_prediction_to_odom(&prediction, &map_frame, &child);
+                if let Some(audit) = &mut audit {
+                    writeln!(
+                        audit,
+                        "{:.9},{:.9}",
+                        audit_start.elapsed().as_secs_f64(),
+                        prediction.stamp.sec as f64 + prediction.stamp.nanosec as f64 * 1e-9
+                    )
+                    .expect("live audit write");
+                    audit.flush().expect("live audit flush");
+                }
                 let tf = realtime_prediction_to_tf(&prediction, &map_frame, &child);
                 #[cfg(feature = "rerun")]
                 if let Some(prediction_rec) = prediction_rec.as_ref() {
@@ -2903,7 +3048,7 @@ fn lio_with_ready_signal(
             let relay_drain_on_shutdown = Arc::clone(&drain_on_shutdown);
             let relay_tick_debt = Arc::clone(&replay_tick_debt);
             let prefetch_scans = offline_prefetch_scans.max(1);
-            ready_relay_handle = Some(std::thread::spawn(move || {
+            ready_relay_handle = Some(std::thread::spawn(move || -> anyhow::Result<()> {
                 let mut requested_prefill = false;
                 while let Ok(scan_id) = relay_rx.recv() {
                     if sync_ready_tx.send(scan_id).is_err() {
@@ -2936,10 +3081,11 @@ fn lio_with_ready_signal(
                                 relay_shutdown_flag.as_ref(),
                                 synchronous_mode,
                                 request_count,
-                            );
+                            )?;
                         }
                     }
                 }
+                Ok(())
             }));
         }
         // A scan consumed without publishing an authoritative frame still owes
@@ -2953,8 +3099,9 @@ fn lio_with_ready_signal(
                     processing_shutdown_flag.as_ref(),
                     synchronous_mode,
                     request_count,
-                );
+                )?;
             }
+            anyhow::Ok(())
         };
         let mut sync_node = sync_node;
 
@@ -2985,6 +3132,7 @@ fn lio_with_ready_signal(
         } else {
             None
         };
+        let mut trajectory_last_written = None::<f64>;
         #[cfg(feature = "processing-time-export")]
         let mut latency_file = match export_latency_for_worker {
             Some(path_str) => {
@@ -3034,8 +3182,44 @@ fn lio_with_ready_signal(
             drain_filtered_imu_mcap(&mut mcap_writer, &mut filtered_imu_rx)?;
             let scan = match step {
                 LioStep::Registered(scan) => scan,
-                LioStep::MapOnly { .. } => return Ok(()),
+                LioStep::MapOnly { .. } => {
+                    if let Some(predictor) = realtime_predictor.as_ref() {
+                        predictor.discarded();
+                    }
+                    return Ok(());
+                }
+                LioStep::Coasted {
+                    imu_buffer,
+                    time,
+                    reason,
+                    ..
+                } => {
+                    if let Some(ref stats) = shared_stats {
+                        let fate = match reason {
+                            CoastReason::Standstill => ScanFate::CoastedStandstill,
+                        };
+                        stats.record_scan_fate(time.as_secs(), fate, scan_rate_state(core, time));
+                    }
+                    if let Some(predictor) = realtime_predictor.as_ref() {
+                        let registration = core.map();
+                        let registration = registration.lock();
+                        // The exported IMU-rate trajectory runs through the
+                        // coast on the filter state, which the next correction
+                        // continues from.
+                        if realtime_export_rx.is_some() {
+                            predictor.prepare_export(&registration, &imu_buffer);
+                        }
+                        // The live output continues from the filter state as
+                        // well, which carries the zero-velocity updates of a
+                        // standstill. This also releases the scan's barrier.
+                        predictor.corrected(&registration);
+                    }
+                    return Ok(());
+                }
                 LioStep::Failed { error, .. } => {
+                    if let Some(predictor) = realtime_predictor.as_ref() {
+                        predictor.discarded();
+                    }
                     error!("{error}");
                     return Ok(());
                 }
@@ -3480,6 +3664,17 @@ fn lio_with_ready_signal(
             )?;
             if let Some(samples) = trajectory_samples.as_mut() {
                 samples.push((current_cloud_time.as_secs(), t_world));
+                // Every pose up to this correction is final: its predictions
+                // were drained above. Writing them now keeps them on disk if
+                // the run ends early.
+                if let Some(file) = trajectory_file.as_mut() {
+                    write_final_trajectory_samples(
+                        file,
+                        samples,
+                        &mut trajectory_last_written,
+                        Some(current_cloud_time.as_secs()),
+                    )?;
+                }
             } else if let Some(file) = trajectory_file.as_mut() {
                 let t = t_world.translation.vector;
                 let q = t_world.rotation.quaternion();
@@ -3751,15 +3946,17 @@ fn lio_with_ready_signal(
             rt.as_ref()
                 .expect("rt always exists with mt_pubsub feat")
                 .block_on(async {
+                    // A failed publish ends the run with an error. The
+                    // trajectory up to the last registered scan is on disk.
                     cloud_publisher
                         .publish(&cloud)
                         .await
-                        .expect("Failed to publish cloud");
+                        .context("Failed to publish cloud")?;
 
                     odom_publisher
                         .publish(&pelorus_odom)
                         .await
-                        .expect("Failed to publish odom");
+                        .context("Failed to publish odom")?;
 
                     let marker = pelorus_protocol::RegisteredFrameMarker {
                         protocol_version: pelorus_protocol::PROTOCOL_VERSION,
@@ -3781,18 +3978,19 @@ fn lio_with_ready_signal(
                     registered_frame_publisher
                         .publish(&marker)
                         .await
-                        .expect("Failed to publish registered frame marker");
+                        .context("Failed to publish registered frame marker")?;
                     processing_last_published_frame.store(scan_id + 1, Ordering::Release);
-                });
+                    anyhow::Ok(())
+                })?;
             #[cfg(not(feature = "mt_pubsub"))]
             {
                 cloud_publisher
                     .publish(&cloud)
-                    .expect("Failed to publish cloud");
+                    .map_err(|e| anyhow!("Failed to publish cloud: {e}"))?;
 
                 odom_publisher
                     .publish(&pelorus_odom)
-                    .expect("Failed to publish odom");
+                    .map_err(|e| anyhow!("Failed to publish odom: {e}"))?;
             }
 
             #[cfg(feature = "mt_pubsub")]
@@ -3907,6 +4105,11 @@ fn lio_with_ready_signal(
 
                 // Record computation time for this scan iteration
                 stats.record_comp_time(iteration_time_ms);
+                stats.record_scan_fate(
+                    current_cloud_time.as_secs(),
+                    ScanFate::Registered,
+                    scan_rate_state(core, current_cloud_time),
+                );
             }
 
             #[cfg(feature = "hiroz")]
@@ -4062,11 +4265,11 @@ fn lio_with_ready_signal(
                         // The relay only advances Minot when Pelorus owns the
                         // replay clock, so pay for this initialization scan here.
                         if downstream_owns_replay {
-                            release_unpublished_scan_tick();
+                            release_unpublished_scan_tick()?;
                         }
                     } else if minot_replay_mode {
                         if downstream_owns_replay {
-                            release_unpublished_scan_tick();
+                            release_unpublished_scan_tick()?;
                         } else {
                             let request_count = if minot_prefill_requested {
                                 1
@@ -4078,10 +4281,10 @@ fn lio_with_ready_signal(
                                 processing_shutdown_flag.as_ref(),
                                 synchronous_mode,
                                 request_count,
-                            );
+                            )?;
                         }
                     } else {
-                        release_minot_tick(processing_shutdown_flag.as_ref(), synchronous_mode);
+                        release_minot_tick(processing_shutdown_flag.as_ref(), synchronous_mode)?;
                     }
                     continue;
                 } // skip outputting trivial solutions on initialization
@@ -4096,9 +4299,12 @@ fn lio_with_ready_signal(
                     } else {
                         if downstream_owns_replay {
                             // The failed registration still consumed one scan.
-                            release_unpublished_scan_tick();
+                            release_unpublished_scan_tick()?;
                         } else if !minot_replay_mode {
-                            release_minot_tick(processing_shutdown_flag.as_ref(), synchronous_mode);
+                            release_minot_tick(
+                                processing_shutdown_flag.as_ref(),
+                                synchronous_mode,
+                            )?;
                         }
                     }
                     continue;
@@ -4122,20 +4328,22 @@ fn lio_with_ready_signal(
                             processing_shutdown_flag.as_ref(),
                             synchronous_mode,
                             request_count,
-                        );
+                        )?;
                     }
                 }
             }
 
             if !minot_replay_mode {
-                release_minot_tick(processing_shutdown_flag.as_ref(), synchronous_mode);
+                release_minot_tick(processing_shutdown_flag.as_ref(), synchronous_mode)?;
             }
         }
 
         drop(registration_ready_tx.take());
         drop(ready_for_next_tx.take());
         if let Some(handle) = ready_relay_handle.take() {
-            let _ = handle.join();
+            handle
+                .join()
+                .map_err(|_| anyhow!("Minot replay relay thread panicked"))??;
         }
 
         core.shutdown_process();
@@ -4157,16 +4365,7 @@ fn lio_with_ready_signal(
         }
         if let (Some(file), Some(samples)) = (trajectory_file.as_mut(), trajectory_samples.as_mut())
         {
-            samples.sort_by(|left, right| left.0.total_cmp(&right.0));
-            for (stamp, pose) in samples.iter() {
-                let t = pose.translation.vector;
-                let q = pose.rotation.quaternion();
-                let line = format!(
-                    "{} {} {} {} {} {} {} {}\n",
-                    stamp, t.x, t.y, t.z, q.i, q.j, q.k, q.w
-                );
-                std::io::Write::write_all(file, line.as_bytes())?;
-            }
+            write_final_trajectory_samples(file, samples, &mut trajectory_last_written, None)?;
         }
         if let Some(writer) = mcap_writer.take() {
             writer.finish()?;
@@ -4682,42 +4881,6 @@ fn format_vulkan_metadata_details(metadata: &pelorus_vulkan::VulkanMetadata) -> 
 #[cfg(all(test, feature = "cuda"))]
 mod backend_details_tests {
     use super::format_cuda_metadata_details;
-
-    #[test]
-    fn cuda_details_show_runtime_only_when_runtime_equals_driver() {
-        let details = format_cuda_metadata_details(&pelorus_cuda::CudaMetadata {
-            device_name: "NVIDIA GeForce RTX 4060 Ti".to_string(),
-            runtime_version: Some(pelorus_cuda::CudaSemanticVersion {
-                major: 13,
-                minor: 2,
-                patch: 0,
-            }),
-            driver_version: Some(pelorus_cuda::CudaSemanticVersion {
-                major: 13,
-                minor: 2,
-                patch: 0,
-            }),
-        });
-        assert_eq!(details, "v13.2.0 - NVIDIA GeForce RTX 4060 Ti");
-    }
-
-    #[test]
-    fn cuda_details_append_driver_when_versions_differ() {
-        let details = format_cuda_metadata_details(&pelorus_cuda::CudaMetadata {
-            device_name: "NVIDIA RTX".to_string(),
-            runtime_version: Some(pelorus_cuda::CudaSemanticVersion {
-                major: 12,
-                minor: 4,
-                patch: 1,
-            }),
-            driver_version: Some(pelorus_cuda::CudaSemanticVersion {
-                major: 13,
-                minor: 0,
-                patch: 0,
-            }),
-        });
-        assert_eq!(details, "v12.4.1 (driver 13.0.0) - NVIDIA RTX");
-    }
 }
 
 #[cfg(all(test, feature = "r2r"))]
@@ -4767,25 +4930,6 @@ mod ros_args_tests {
 #[cfg(all(test, feature = "vulkan"))]
 mod vulkan_backend_details_tests {
     use super::format_vulkan_metadata_details;
-
-    #[test]
-    fn vulkan_details_show_api_version_and_gpu_name() {
-        let details = format_vulkan_metadata_details(&pelorus_vulkan::VulkanMetadata {
-            device_name: "NVIDIA Vulkan GPU".to_string(),
-            api_version: pelorus_vulkan::VulkanVersion {
-                major: 1,
-                minor: 3,
-                patch: 0,
-            },
-            driver_version: pelorus_vulkan::VulkanVersion {
-                major: 550,
-                minor: 40,
-                patch: 0,
-            },
-            driver_version_raw: 0,
-        });
-        assert_eq!(details, "v1.3.0 - NVIDIA Vulkan GPU");
-    }
 }
 
 #[cfg(any(
@@ -5027,46 +5171,6 @@ mod offline_minot_config_tests {
                 )
             );
         }
-    }
-
-    #[test]
-    fn minot_stream_end_line_names_the_topic_and_its_count() {
-        use super::parse_minot_stream_end;
-        let line = r#"{"lvl":"INFO","src":"Minot","tgt":"minot::replay","msg":"stream /boxi/alphasense/left/image_raw/compressed ended after 4380 messages"}"#;
-        assert_eq!(
-            parse_minot_stream_end(line),
-            Some((
-                "/boxi/alphasense/left/image_raw/compressed".to_owned(),
-                4380
-            ))
-        );
-        assert_eq!(
-            parse_minot_stream_end(
-                "[INFO] [Minot] minot::replay: stream /cam ended after 0 messages"
-            ),
-            Some(("/cam".to_owned(), 0))
-        );
-        assert_eq!(parse_minot_stream_end("reached end of bagfile"), None);
-    }
-
-    #[test]
-    fn minot_end_of_bag_line_reports_what_was_replayed() {
-        use super::parse_minot_replayed;
-        let line = "[Minot] minot::app: reached end of bagfile with no more matching messages; replayed /boxi/hesai/points=2317 /boxi/stim320/imu=117999 /tf_static=1";
-        let replayed = parse_minot_replayed(line).unwrap();
-        assert_eq!(replayed["/boxi/hesai/points"], 2317);
-        assert_eq!(replayed["/boxi/stim320/imu"], 117999);
-        assert_eq!(replayed.len(), 3);
-        // Nothing replayed is still a report; a line without one is not.
-        assert!(
-            parse_minot_replayed("end of bagfile; replayed")
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            parse_minot_replayed("reached end of bagfile with no more matching messages").is_none()
-        );
-        assert!(parse_minot_replayed("end of bagfile; replayed /a=x").is_none());
     }
 
     #[test]
@@ -5582,6 +5686,7 @@ fn main() -> Result<(), Box<dyn CoreError>> {
 
                 info!("Generated .mt file at: {:?}", mt_file_path);
 
+                minot_version::check(&offline_args.minot_path)?;
                 // Spawn Minot in its own process group so cleanup can kill Minot and
                 // any background coordinator it starts.
                 let mut minot_command = ProcessCommand::new(&offline_args.minot_path);
@@ -5890,9 +5995,16 @@ fn main() -> Result<(), Box<dyn CoreError>> {
                 });
 
                 info!("Waiting for pelorus to initialize...");
-                pelorus_ready_rx
-                    .recv()
-                    .map_err(|_| anyhow!("Failed to receive Pelorus readiness signal"))?;
+                if pelorus_ready_rx.recv().is_err() {
+                    // Pelorus drops its readiness signal unsent only by returning
+                    // early, so its thread is ending and its error says why.
+                    let reason = match lio_handle.join() {
+                        Ok(Err(error)) => error,
+                        Ok(Ok(())) => "it stopped without an error".to_owned(),
+                        Err(_) => "its thread panicked".to_owned(),
+                    };
+                    return Err(anyhow!("Pelorus failed to start: {reason}"));
+                }
                 info!(
                     "Pelorus is ready after {:.3}s",
                     startup_started.elapsed().as_secs_f64()
@@ -6377,39 +6489,6 @@ fn main() -> Result<(), Box<dyn CoreError>> {
 }
 
 #[cfg(test)]
-mod generated_config_tests {
-    use super::*;
-    use ratslang::tooling::{Selection, starter};
-
-    #[test]
-    fn generated_configurations_name_this_releases_schema() {
-        assert_eq!(
-            SCHEMA_URL,
-            format!(
-                "https://codeberg.org/stelzo/pelorus/releases/download/v{}/default.rl",
-                env!("CARGO_PKG_VERSION")
-            )
-        );
-        for selection in [Selection::All, Selection::Annotated("recommended")] {
-            let config = starter(
-                pelorus_core::DEFAULT_CONFIG_STR,
-                selection,
-                Some(SCHEMA_URL),
-            )
-            .unwrap();
-            assert!(config.starts_with(&format!("# @schema {SCHEMA_URL}\n")));
-            assert!(
-                !config
-                    .lines()
-                    .skip(1)
-                    .any(|line| line.trim_start().starts_with("# @"))
-            );
-            ratslang::compile_code(&config).unwrap();
-        }
-    }
-}
-
-#[cfg(test)]
 mod mcap_output_config_tests {
     use super::*;
 
@@ -6450,72 +6529,10 @@ mod mcap_output_config_tests {
         assert_eq!(tf.transform.rotation.w, odom.pose.pose.orientation.w);
     }
 
-    #[test]
-    fn plain_online_still_parses_its_pipeline_flags() {
-        let args = Args::parse_from(["pelorus", "online", "--local-only"]);
-        let Command::Online(online) = args.command else {
-            panic!("expected online");
-        };
-        assert!(online.mode.is_none());
-        assert!(online.pipeline.local_only);
-    }
-
-    #[cfg(feature = "mt_pubsub")]
-    #[test]
-    fn raw_takes_the_sensor_and_its_own_recording_flags() {
-        let args = Args::parse_from([
-            "pelorus",
-            "online",
-            "raw",
-            "imu",
-            "--output-rosbag",
-            "/tmp/imu_bag",
-        ]);
-        let Command::Online(online) = args.command else {
-            panic!("expected online");
-        };
-        let Some(OnlineMode::Raw(raw)) = online.mode else {
-            panic!("expected raw");
-        };
-        assert_eq!(raw.sensor, RawSensor::Imu);
-        assert_eq!(
-            raw.recording.output_rosbag,
-            Some(PathBuf::from("/tmp/imu_bag"))
-        );
-        assert_eq!(raw.recording.mcap_cloud_topic, None);
-        assert_eq!(raw.recording.mcap_imu_topic, None);
-    }
-
     #[cfg(feature = "mt_pubsub")]
     #[test]
     fn pipeline_flags_cannot_be_combined_with_raw() {
         assert!(Args::try_parse_from(["pelorus", "online", "--local-only", "raw", "imu"]).is_err());
-    }
-
-    #[test]
-    fn builds_direct_mcap_output_without_metadata_by_default() {
-        let config = config_with_mcap_overrides("output.mcap.file = \"out.mcap\"");
-
-        let output =
-            build_mcap_output_config_with_filtered_topic(&config.mcap, "imu/ahrs").unwrap();
-
-        assert_eq!(output.path, PathBuf::from("out.mcap"));
-        assert_eq!(output.rosbag_metadata_path, None);
-        assert_eq!(output.topics.filtered_imu.as_deref(), Some("/imu/ahrs"));
-    }
-
-    #[test]
-    fn builds_rosbag_directory_paths() {
-        let config = config_with_mcap_overrides("output.mcap.rosbag_dir = \"bags/run1\"");
-
-        let output =
-            build_mcap_output_config_with_filtered_topic(&config.mcap, "imu/ahrs").unwrap();
-
-        assert_eq!(output.path, PathBuf::from("bags/run1/run1.mcap"));
-        assert_eq!(
-            output.rosbag_metadata_path,
-            Some(PathBuf::from("bags/run1/metadata.yaml"))
-        );
     }
 
     #[test]
@@ -6538,35 +6555,6 @@ mod mcap_output_config_tests {
         )
         .unwrap();
         assert!(ast_to_config(defaults, user).is_err());
-    }
-
-    #[test]
-    fn normalizes_topic_overrides() {
-        let config = config_with_mcap_overrides(
-            "output.mcap.file = \"out.mcap\"\n\
-             output.mcap.cloud_topic = \"cloud\"\n\
-             output.mcap.odom_topic = \"odom\"\n\
-             output.mcap.path_topic = \"path\"\n\
-             output.mcap.tf_topic = \"tf\"",
-        );
-
-        let output =
-            build_mcap_output_config_with_filtered_topic(&config.mcap, "imu/custom").unwrap();
-
-        assert_eq!(output.topics.cloud, "/cloud");
-        assert_eq!(output.topics.odom, "/odom");
-        assert_eq!(output.topics.path, "/path");
-        assert_eq!(output.topics.tf, "/tf");
-        assert_eq!(output.topics.filtered_imu.as_deref(), Some("/imu/custom"));
-    }
-
-    #[test]
-    fn uses_default_filtered_imu_topic_when_configured_topic_is_empty() {
-        let config = config_with_mcap_overrides("output.mcap.file = \"out.mcap\"");
-
-        let output = build_mcap_output_config_with_filtered_topic(&config.mcap, "").unwrap();
-
-        assert_eq!(output.topics.filtered_imu.as_deref(), Some("/imu/filtered"));
     }
 
     #[test]

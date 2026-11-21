@@ -28,6 +28,15 @@ hashbrown.workspace = true
 spin.workspace = true
 libm.workspace = true
 
+[build-dependencies]
+# The build script resolves default.rl with the crate's own configuration code.
+anyhow = { workspace = true, features = ["std"] }
+nalgebra = { workspace = true, features = ["std"] }
+ratslang.workspace = true
+serde = { workspace = true, features = ["std"] }
+postcard.workspace = true
+log.workspace = true
+
 [features]
 default = ["std"]
 # Load `.rl` configurations, measure time with the system clock and use std types.

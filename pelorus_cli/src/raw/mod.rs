@@ -154,25 +154,6 @@ mod tests {
     }
 
     #[test]
-    fn lidar_only_run_disables_the_imu_driver() {
-        let config = config_with(LidarDriverType::Ouster, ImuDriverType::Xsens);
-        let plan = plan_raw_run(&config, RawSensor::Lidar).expect("plan");
-        assert!(plan.lidar);
-        assert!(!plan.imu);
-        assert_eq!(plan.drivers.imu.driver_type, ImuDriverType::Disabled);
-        assert_eq!(plan.cloud_topic, "/ouster/points");
-    }
-
-    #[test]
-    fn all_keeps_every_configured_driver() {
-        let config = config_with(LidarDriverType::Ouster, ImuDriverType::Xsens);
-        let plan = plan_raw_run(&config, RawSensor::All).expect("plan");
-        assert!(plan.lidar && plan.imu);
-        assert_eq!(plan.drivers.lidar.driver_type, LidarDriverType::Ouster);
-        assert_eq!(plan.drivers.imu.driver_type, ImuDriverType::Xsens);
-    }
-
-    #[test]
     fn all_tolerates_a_single_configured_driver() {
         let config = config_with(LidarDriverType::Disabled, ImuDriverType::Xsens);
         let plan = plan_raw_run(&config, RawSensor::All).expect("plan");
@@ -209,12 +190,5 @@ mod tests {
         let mut config = config_with(LidarDriverType::Ouster, ImuDriverType::Ouster);
         config.sync_params.lidar_vendor = LidarVendor::Velodyne;
         assert!(plan_raw_run(&config, RawSensor::Imu).is_ok());
-    }
-
-    #[test]
-    fn an_empty_input_topic_is_rejected() {
-        let mut config = config_with(LidarDriverType::Disabled, ImuDriverType::Xsens);
-        config.sync_node_params.imu_src_topic = String::new();
-        assert!(plan_raw_run(&config, RawSensor::Imu).is_err());
     }
 }

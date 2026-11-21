@@ -90,7 +90,7 @@ impl SequentialSource {
     pub fn next(&mut self, timeout: Duration) -> anyhow::Result<Option<SequentialMessage>> {
         enum Received {
             Cloud(crate::IncomingMtPointCloud),
-            Imu(Imu),
+            Imu(Box<Imu>),
             Wheel(Box<Odometry>),
             Timeout,
             Closed,
@@ -115,7 +115,7 @@ impl SequentialSource {
                 // order Minot sent them.
                 biased;
                 cloud = next_mt_cloud(cloud, *local_only) => cloud.map_or(Received::Closed, Received::Cloud),
-                imu = imu_next => imu.map_or(Received::Closed, Received::Imu),
+                imu = imu_next => imu.map_or(Received::Closed, |msg| Received::Imu(Box::new(msg))),
                 odom = wheel.next() => odom.map_or(Received::Closed, |odom| Received::Wheel(Box::new(odom))),
                 () = tokio::time::sleep(timeout) => Received::Timeout,
             }
@@ -125,7 +125,7 @@ impl SequentialSource {
                 let (header, cloud) = mt_cloud_source(msg)?;
                 Some(SequentialMessage::Cloud { header, cloud })
             }
-            Received::Imu(msg) => Some(SequentialMessage::Imu(imu_to_sync(msg))),
+            Received::Imu(msg) => Some(SequentialMessage::Imu(imu_to_sync(*msg))),
             Received::Wheel(msg) => Some(SequentialMessage::Wheel(mt_odom_to_sync(
                 *msg,
                 self.wheel_frame_to_imu,

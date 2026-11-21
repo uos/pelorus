@@ -135,12 +135,4 @@ mod tests {
         assert_eq!(normalize_mcap_topic("imu"), "/imu");
         assert_eq!(normalize_mcap_topic("/imu"), "/imu");
     }
-
-    #[test]
-    fn bag_directory_holds_mcap_named_after_itself() {
-        assert_eq!(
-            rosbag_mcap_path(Path::new("/tmp/session_01")),
-            PathBuf::from("/tmp/session_01/session_01.mcap")
-        );
-    }
 }

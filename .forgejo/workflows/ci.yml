@@ -197,7 +197,7 @@ jobs:
       - name: Check no dependency of the no_std build turns on std
         run: |
           set -euo pipefail
-          if cargo tree -p pelorus_nostd_check -e features --prefix none | grep -F 'feature "std"'; then
+          if cargo tree -p pelorus_nostd_check -e normal,features --prefix none | grep -F 'feature "std"'; then
             echo "A dependency of the no_std build turns on std, so it would use std's float maths." >&2
             exit 1
           fi

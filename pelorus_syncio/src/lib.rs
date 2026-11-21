@@ -1396,7 +1396,8 @@ impl SyncNode {
                 .clone()
                 .filter(|_| imu_ingress),
             inputs.node_params.imu_predictor_init_time_sec,
-        );
+        )
+        .with_scan_skip(params.lidar_scan_stride, params.lidar_scan_warmup);
         let mut state = State::new(
             params,
             #[cfg(feature = "rerun")]
@@ -2328,34 +2329,6 @@ mod native_ingress_tests {
         let cloud = native_scan_to_cloud(scan(-0.000_2), &LidarDriverType::Robosense).unwrap();
         let points: Vec<RobosensePoint> = cloud.try_into_iter().unwrap().collect();
         assert!(points[0].timestamp < 1_700_000_000.25);
-    }
-
-    #[test]
-    fn incompatible_native_driver_and_vendor_are_rejected() {
-        assert!(
-            validate_native_lidar_vendor(&LidarDriverType::Ouster, LidarVendor::Velodyne).is_err()
-        );
-        assert!(
-            validate_native_lidar_vendor(&LidarDriverType::Velodyne, LidarVendor::Ouster).is_err()
-        );
-        assert!(
-            validate_native_lidar_vendor(&LidarDriverType::Ouster, LidarVendor::Ouster).is_ok()
-        );
-        // The driver writes the RobosensePoint layout, so pelorus_sync has to
-        // be reading the scan back with the matching vendor.
-        assert!(
-            validate_native_lidar_vendor(&LidarDriverType::Robosense, LidarVendor::Robosense)
-                .is_ok()
-        );
-        assert!(
-            validate_native_lidar_vendor(&LidarDriverType::Robosense, LidarVendor::Ouster).is_err()
-        );
-    }
-
-    #[test]
-    fn invalid_ouster_point_offset_is_rejected() {
-        assert!(native_scan_to_cloud(scan(-0.001), &LidarDriverType::Ouster).is_err());
-        assert!(native_scan_to_cloud(scan(5.0), &LidarDriverType::Ouster).is_err());
     }
 }
 

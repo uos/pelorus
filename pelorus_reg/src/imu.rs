@@ -6,12 +6,13 @@ use nalgebra::*;
 use pelorus_core::log_debouncer::should_log_once_default;
 use pelorus_core::{
     COV_IMU_BIAS_DEFAULT, COV_IMU_RAW_DEFAULT, ImuMsg, ImuParameters, KinematicModel, PointXYZIT,
-    Stamp, adaptive_execution::ExecutionMode,
+    Stamp, adaptive_execution::ExecutionMode, double,
 };
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;
 
 use crate::eqf::Eqf;
+use crate::standstill::StandstillDetector;
 pub type SE3 = crate::eqf::SE3;
 pub type SO3 = crate::eqf::SO3;
 
@@ -19,6 +20,11 @@ pub type SO3 = crate::eqf::SO3;
 const COV1: Real = 0.00001;
 const COV2: Real = 0.0001;
 const COV3: Real = 0.001;
+
+// Conservative eligibility limits, not a proof that the platform is stationary.
+const STARTUP_GYRO_RATE_LIMIT: Real = 0.05; // rad/s
+const MOVING_START_GRAVITY_VARIANCE: Real = 1.0; // (m/s^2)^2, deliberately uncertain
+const STARTUP_ACCEL_VARIANCE_LIMIT: Real = 0.01; // (m/s^2)^2
 
 pub struct ImuProcessing {
     ekf_inited: bool,
@@ -41,6 +47,10 @@ pub struct ImuProcessing {
     pub ekf_cov_acc: Matrix3<Real>,
     pub ekf_cov_gyr: Matrix3<Real>,
     pub wheel_odom_cov_override: Option<Real>,
+    /// Judges standstill when zero-velocity updates are enabled.
+    standstill: Option<StandstillDetector>,
+    /// Variance of the zero-velocity measurement, in (m/s)^2.
+    standstill_variance: Real,
 }
 
 #[cfg(feature = "threads")]
@@ -91,6 +101,8 @@ impl Default for ImuProcessing {
             angvel_last: Vector3::zeros(),
             acc_s_last: Vector3::zeros(),
             imu_state: crate::eqf::StateIKFom::default(),
+            standstill: None,
+            standstill_variance: 0.0,
         }
     }
 }
@@ -190,6 +202,10 @@ impl ImuProcessing {
         s.cov_gyr_bias = params.cov_gyr_bias;
         s.cov_acc_bias = params.cov_acc_bias;
         s.wheel_odom_cov_override = params.wheel_odom_cov_override;
+        if params.standstill.enabled {
+            s.standstill = Some(StandstillDetector::new(params.standstill));
+            s.standstill_variance = params.standstill.velocity_std * params.standstill.velocity_std;
+        }
 
         s.lidar_to_imu_r = *lidar_to_imu.rotation.to_rotation_matrix().matrix();
         s.lidar_to_imu_t = lidar_to_imu.translation.vector;
@@ -199,6 +215,28 @@ impl ImuProcessing {
         s.lidar_to_base_t = lidar_to_base.translation.vector;
 
         s
+    }
+
+    /// When the current standstill began, `None` while moving or without
+    /// zero-velocity updates.
+    pub fn standstill_since(&self) -> Option<Stamp> {
+        self.standstill.as_ref().and_then(StandstillDetector::since)
+    }
+
+    /// The registered scan stamped `time` measured `speed` in m/s, which may
+    /// arm the standstill detection.
+    pub fn registered_speed(&mut self, time: Stamp, speed: f64) {
+        if let Some(detector) = self.standstill.as_mut() {
+            detector.registered(time, speed);
+        }
+    }
+
+    /// End the current standstill, because a registration found the platform
+    /// moved.
+    pub fn end_standstill(&mut self) {
+        if let Some(detector) = self.standstill.as_mut() {
+            detector.end();
+        }
     }
 
     pub fn set_lidar_to_imu(&mut self, lidar_to_imu: &Isometry3<Real>) {
@@ -235,7 +273,27 @@ impl ImuProcessing {
             n += 1.0;
         }
 
-        ekf.state.bg = self.mean_gyr;
+        // A rotating startup is not a zero-rate observation. Only use the
+        // initial mean as bias when this short window is plausibly quiet.
+        // Slow constant motion remains indistinguishable from bias using IMU alone.
+        let quiet_gyro = msgs
+            .iter()
+            .all(|m| m.gyro().norm() <= STARTUP_GYRO_RATE_LIMIT);
+        let accel_variance = msgs.iter().fold(Vector3::zeros(), |sum, m| {
+            let delta = m.acc() - self.mean_acc;
+            sum + delta.component_mul(&delta)
+        }) / msgs.len() as Real;
+        let quiet_accel = accel_variance
+            .iter()
+            .all(|v| *v <= STARTUP_ACCEL_VARIANCE_LIMIT);
+        if quiet_gyro && quiet_accel {
+            ekf.state.bg = self.mean_gyr;
+        } else {
+            ekf.state.bg = Vector3::zeros();
+            warn!(
+                "IMU startup is not quiet; keeping zero gyro-bias prior instead of treating rotation as bias"
+            );
+        }
         ekf.state.offset_t_l_i = self.lidar_to_imu_t;
         ekf.state.offset_r_l_i = SO3::try_from_mat(&self.lidar_to_imu_r).unwrap();
 
@@ -276,9 +334,15 @@ impl ImuProcessing {
         ekf.cov[(20, 20)] = COV3;
 
         // grav covariance (21-23)
-        ekf.cov[(21, 21)] = COV1;
-        ekf.cov[(22, 22)] = COV1;
-        ekf.cov[(23, 23)] = COV1;
+        // Startup acceleration is not a precise gravity observation under motion.
+        let gravity_cov = if quiet_gyro && quiet_accel {
+            COV1
+        } else {
+            MOVING_START_GRAVITY_VARIANCE
+        };
+        ekf.cov[(21, 21)] = gravity_cov;
+        ekf.cov[(22, 22)] = gravity_cov;
+        ekf.cov[(23, 23)] = gravity_cov;
 
         self.last_imu = msgs[msgs.len() - 1].clone();
 
@@ -403,6 +467,20 @@ impl ImuProcessing {
                 _ = self.predict(ekf, avr_x, angvel_avr, dt_to_tail);
                 // Enforce kinematic constraints after final prediction
                 ekf.correct_kinematics(kinematic, tail.gyro(), constraint_std);
+            }
+
+            if let Some(detector) = self.standstill.as_mut()
+                && ekf.last_time == tail_stamp
+            {
+                let gyro = tail.gyro() - ekf.state.bg;
+                let accel = tail.acc() * (GRAVITY / mean_acc);
+                if detector.observe(
+                    tail_stamp,
+                    gyro.map(double).into(),
+                    accel.map(double).into(),
+                ) {
+                    ekf.correct_zero_velocity(self.standstill_variance);
+                }
             }
 
             self.imu_state = ekf.state;
@@ -625,5 +703,52 @@ impl ImuProcessing {
             accel_bias: ekf.state.ba,
             gyro_bias: ekf.state.bg,
         })
+    }
+}
+
+#[cfg(test)]
+mod startup_bias_tests {
+    use super::*;
+    fn initialize(samples: Vec<ImuMsg>) -> Eqf {
+        let mut imu = ImuProcessing::default();
+        let mut ekf = Eqf::new(9.81, Isometry3::identity());
+        imu.initialize(&samples, &mut ekf);
+        ekf
+    }
+    fn samples(gyro: [Real; 3]) -> Vec<ImuMsg> {
+        (0..40)
+            .map(|i| ImuMsg {
+                stamp: Stamp::from_secs(1.0 + i as f64 / 400.0).to_msg(),
+                linear_acceleration: [0.0, 0.0, 9.81],
+                angular_velocity: gyro,
+                ..Default::default()
+            })
+            .collect()
+    }
+    #[test]
+    fn quiet_start_preserves_bias_estimate() {
+        let expected = Vector3::new(0.003, -0.002, 0.001);
+        let ekf = initialize(samples([expected.x, expected.y, expected.z]));
+        assert!((ekf.state.bg - expected).norm() < 1e-12);
+        for i in 21..24 {
+            assert_eq!(ekf.cov[(i, i)], COV1);
+        }
+    }
+    #[test]
+    fn rotating_start_does_not_become_gyro_bias() {
+        let ekf = initialize(samples([0.52, -0.09, -0.17]));
+        assert_eq!(ekf.state.bg, Vector3::zeros());
+        for i in 21..24 {
+            assert_eq!(ekf.cov[(i, i)], MOVING_START_GRAVITY_VARIANCE);
+        }
+        assert!((ekf.state.grav.norm() - 9.81).abs() < 1e-10);
+    }
+    #[test]
+    fn accelerating_start_does_not_seed_bias() {
+        let mut input = samples([0.003, 0.0, 0.0]);
+        for (i, m) in input.iter_mut().enumerate() {
+            m.linear_acceleration[0] = if i % 2 == 0 { 1.0 } else { -1.0 };
+        }
+        assert_eq!(initialize(input).state.bg, Vector3::zeros());
     }
 }

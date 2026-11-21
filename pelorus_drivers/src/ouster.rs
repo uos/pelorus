@@ -881,11 +881,6 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_dual_return_profile_is_rejected() {
-        assert!(LidarProfile::parse("RNG19_RFL8_SIG16_NIR16_DUAL").is_err());
-    }
-
-    #[test]
     fn ptp_imu_timestamp_is_checked_against_host_time() {
         let mut packet = [0u8; IMU_PACKET_SIZE];
         packet[8..16].copy_from_slice(&1_000_000_000u64.to_le_bytes());

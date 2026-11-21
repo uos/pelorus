@@ -236,6 +236,15 @@ sensor_drivers {
 
 # Where point clouds come from and what Pelorus may assume about them.
 lidar {
+  # Keep every Nth eligible cloud after the first scan_warmup clouds.
+  # Skipped callbacks do not pause IMU prediction or run preprocessing.
+  # @min 1
+  scan_stride = 1
+  # Clouds that are always kept and registered before scan_stride starts
+  # skipping.
+  # @min 0
+  scan_warmup = 0
+
   driver {
     # Disabled | Velodyne | Ouster | Robosense
     # Disabled keeps the existing external point-cloud input configured by lidar.topic.
@@ -524,6 +533,12 @@ imu {
   # How long to collect IMU measurements before the first scan is processed.
   # These samples give the filter its initial gravity direction, so the platform
   # has to stand still for at least this long after start-up.
+  # The gyro-bias mean is accepted only for a plausibly quiet window (all gyro
+  # rates <= 0.05 rad/s and per-axis acceleration std <= 0.1 m/s^2). Otherwise
+  # its prior stays zero and the initial gravity variance is relaxed to 1.0
+  # (m/s^2)^2, letting lidar-inertial updates refine the uncertain gravity estimate.
+  # Quiet startup retains its 0.00001 gravity variance. These guards cannot prove
+  # stationarity or distinguish a slow steady turn from sensor bias.
   # @type time
   initial_setup = 100ms
 
@@ -584,6 +599,48 @@ imu {
   # @enum createorientationonly, filteraccelerationandcreateorientation, filteraccelerationonly, disable
   # @enum_case insensitive
   ahrs_filtering.method = Disable
+
+  # Hold the velocity at zero while the platform stands still and skip
+  # registering scans meanwhile. Saves compute on vehicles and robots that
+  # stop. Keep it off for handheld devices.
+  # @type boolean
+  standstill = false
+  standstill {
+    # IMU window the detector judges.
+    # @type time
+    # @min_exclusive 0s
+    window = 200ms
+
+    # Largest angular rate RMS in the window, in rad/s.
+    # @type number
+    # @min_exclusive 0
+    gyro_threshold = 0.03
+
+    # Largest acceleration RMS about the window mean, in m/s^2.
+    # @type number
+    # @min_exclusive 0
+    accel_threshold = 0.6
+
+    # Change of the mean acceleration that ends a standstill, in m/s^2.
+    # @type number
+    # @min_exclusive 0
+    accel_change = 0.2
+
+    # Speed the scans must stay below for a second before a standstill, in m/s.
+    # @type number
+    # @min_exclusive 0
+    start_speed = 0.1
+
+    # Standard deviation of the zero-velocity measurement, in m/s.
+    # @type number
+    # @min_exclusive 0
+    velocity_std = 0.005
+
+    # Longest time without a registered scan while standing still.
+    # @type time
+    # @min_exclusive 0s
+    lidar_interval = 1s
+  }
 
   # Magnitude of gravity in m/s^2, used as the starting point for the filter.
   # 9.81 is close enough everywhere on Earth. The filter refines it from there.

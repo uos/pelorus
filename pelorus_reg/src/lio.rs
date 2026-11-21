@@ -55,6 +55,14 @@ pub struct LioScan {
     pub twist_covariance: [Real; 36],
 }
 
+/// Why a scan coasted on the IMU instead of being registered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoastReason {
+    /// The platform stands still and the zero-velocity updates hold the
+    /// state. See [`crate::standstill`].
+    Standstill,
+}
+
 /// Outcome of [`LioCore::step`].
 #[derive(Debug)]
 pub enum LioStep {
@@ -62,6 +70,18 @@ pub enum LioStep {
     /// The scan only extended the map, for example during initialization.
     MapOnly {
         scan_id: u64,
+    },
+    /// The scan was deskewed but the IMU bridges it, so it skipped the
+    /// registration and the state stays on the IMU prediction. See
+    /// [`crate::standstill`].
+    Coasted {
+        scan_id: u64,
+        /// IMU messages of the scan interval, which the IMU-rate outputs
+        /// still need.
+        imu_buffer: Vec<ImuMsg>,
+        /// End of the scan.
+        time: pelorus_core::Stamp,
+        reason: CoastReason,
     },
     Failed {
         scan_id: u64,
@@ -97,7 +117,19 @@ pub struct LioCore {
     persistent_cloud_buf: LocatedBufferView<PointXYZIT>,
     /// The deskewed cloud of the last step on the CPU. The CPU backend registers it.
     ram_cloud: LocatedBufferView<PointXYZIT>,
+    /// Longest time without a registered scan while standing still, in
+    /// seconds, when standing still lets scans coast.
+    standstill_interval: Option<f64>,
+    /// Stamp of the last registered scan.
+    last_registered: Option<pelorus_core::Stamp>,
+    /// End stamp of the previous scan, where the interval of the current one
+    /// begins.
+    previous_scan_end: Option<pelorus_core::Stamp>,
 }
+
+/// A registration during a standstill that moves the predicted pose further
+/// than this, in metres, ends the standstill.
+const STANDSTILL_MOTION: f64 = 0.05;
 
 impl LioCore {
     pub fn new(config: LioConfig, pipeline: Pipeline) -> Self {
@@ -169,7 +201,6 @@ impl LioCore {
         };
 
         Self {
-            config,
             pipeline,
             map,
             active_backend,
@@ -187,6 +218,15 @@ impl LioCore {
             persistent_cuda_cloud_buf_idx: 0,
             persistent_cloud_buf,
             ram_cloud: LocatedBufferView::Ram(Vec::new()),
+            // Without an IMU no zero-velocity update holds the state.
+            standstill_interval: {
+                let standstill = config.imu_params.standstill;
+                (standstill.enabled && !config.imu_params.lidar_only)
+                    .then(|| pelorus_core::double(standstill.lidar_interval))
+            },
+            last_registered: None,
+            previous_scan_end: None,
+            config,
         }
     }
 
@@ -373,6 +413,20 @@ impl LioCore {
 
         self.last_scan_time = Some(pelorus_core::Stamp::from_msg(&orig_time));
 
+        let standing_still = self.standing_still(current_cloud_time);
+        self.previous_scan_end = Some(current_cloud_time);
+        if !should_map_only && standing_still {
+            if let Some(ready) = ready_for_next {
+                ready.ready(scan_id);
+            }
+            return LioStep::Coasted {
+                scan_id,
+                imu_buffer,
+                time: current_cloud_time,
+                reason: CoastReason::Standstill,
+            };
+        }
+
         let init_guess_lidar = self.init_guess_lidar(&end_of_frame_guess);
 
         let registration_result = {
@@ -438,6 +492,31 @@ impl LioCore {
         }
         self.origin = origin;
 
+        self.last_registered = Some(current_cloud_time);
+        if self.config.imu_params.standstill.enabled {
+            let mut map = self.map.lock();
+            // How far the registration moved the IMU prediction.
+            let correction_translation = pelorus_core::double(
+                (init_guess_lidar.inverse() * register_pose.pose)
+                    .translation
+                    .vector
+                    .norm(),
+            );
+            if map.imu_processing.standstill_since().is_some()
+                && correction_translation > STANDSTILL_MOTION
+            {
+                // The zero-velocity updates held a pose the platform has left.
+                log::debug!(
+                    "standstill: ended by a registration that moved the pose {:.3}m",
+                    correction_translation
+                );
+                map.imu_processing.end_standstill();
+            }
+            let speed = pelorus_core::double(map.ekf.state.vel.norm());
+            map.imu_processing
+                .registered_speed(current_cloud_time, speed);
+        }
+
         let old_t_world = self.t_world;
         self.t_world = if self.config.base_link_frame.is_some() {
             register_pose.base_pose
@@ -477,6 +556,29 @@ impl LioCore {
             pose_covariance,
             twist_covariance,
         }))
+    }
+
+    /// When the current standstill began. `None` while moving or without
+    /// zero-velocity updates.
+    pub fn standstill_since(&self) -> Option<pelorus_core::Stamp> {
+        if !self.config.imu_params.standstill.enabled {
+            return None;
+        }
+        self.map.lock().imu_processing.standstill_since()
+    }
+
+    /// Whether the scan ending at `time` lies within a standstill and may
+    /// coast on the zero-velocity updates.
+    fn standing_still(&self, time: pelorus_core::Stamp) -> bool {
+        let (Some(interval), Some(begin), Some(last)) = (
+            self.standstill_interval,
+            self.previous_scan_end,
+            self.last_registered,
+        ) else {
+            return false;
+        };
+        let since = self.map.lock().imu_processing.standstill_since();
+        since.is_some_and(|since| since <= begin) && (time.0 - last.0) as f64 * 1e-9 < interval
     }
 
     /// The lidar pose to start the registration from.

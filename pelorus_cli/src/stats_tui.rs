@@ -15,9 +15,41 @@ use std::time::Instant;
 use mt_log::{LogBuffer, LogLevel, Logger};
 use pelorus_core::LidarVendor;
 pub use pelorus_tui::TuiStats;
-use pelorus_tui::{Key, KeyAction, KeyPress, StatsView};
+use pelorus_tui::{GAP_BUCKETS, Key, KeyAction, KeyPress, StatsView};
 
 const MAX_TRAJECTORY_POINTS: usize = 10000;
+/// Seconds of registration rate history the scan rate view can show.
+const RATE_HISTORY_SECONDS: usize = 600;
+/// Weight of a new scan period in the running period estimate.
+const SCAN_PERIOD_WEIGHT: f64 = 0.1;
+
+/// What the odometry did with a scan.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ScanFate {
+    Registered,
+    /// Coasted on the zero-velocity updates of a standstill.
+    CoastedStandstill,
+}
+
+/// The state of the odometry's scan selection when a scan was handled.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScanRateState {
+    /// How long the current standstill lasts, in seconds.
+    pub standstill_s: Option<f64>,
+    pub standstill_enabled: bool,
+}
+
+/// Running bookkeeping behind [`pelorus_tui::ScanRateStats`].
+#[derive(Default)]
+struct ScanRateTracker {
+    last_scan: Option<f64>,
+    /// Running period of the scans, in seconds.
+    period: Option<f64>,
+    first_registered: Option<f64>,
+    last_registered: Option<f64>,
+    /// The second of sensor time the newest history entry counts.
+    current_second: Option<i64>,
+}
 
 /// The log buffer the pane draws, filled by the logger installed below.
 static LOG_BUFFER: std::sync::OnceLock<Arc<LogBuffer>> = std::sync::OnceLock::new();
@@ -117,6 +149,7 @@ pub struct SharedStats {
     scan_timestamps: Arc<Mutex<Vec<Instant>>>,
     scan_data_timestamps: Arc<Mutex<Vec<f64>>>,
     trajectory: Arc<Mutex<Vec<[f64; 3]>>>,
+    scan_rate: Arc<Mutex<ScanRateTracker>>,
 
     #[cfg(target_os = "linux")]
     last_cpu: Arc<Mutex<Option<(u64, u64, u64)>>>,
@@ -153,6 +186,7 @@ impl SharedStats {
             scan_timestamps: Arc::new(Mutex::new(Vec::new())),
             scan_data_timestamps: Arc::new(Mutex::new(Vec::new())),
             trajectory: Arc::new(Mutex::new(Vec::with_capacity(MAX_TRAJECTORY_POINTS))),
+            scan_rate: Arc::new(Mutex::new(ScanRateTracker::default())),
             #[cfg(target_os = "linux")]
             last_cpu: Arc::new(Mutex::new(None)),
             #[cfg(target_os = "macos")]
@@ -255,6 +289,63 @@ impl SharedStats {
 
         let mut stats = self.inner.lock().unwrap();
         stats.measured_sensor_rate_hz = measured_rate;
+    }
+
+    /// Count what the odometry did with the scan stamped `stamp_sec`, in
+    /// seconds of sensor time.
+    pub fn record_scan_fate(&self, stamp_sec: f64, fate: ScanFate, state: ScanRateState) {
+        let mut tracker = self.scan_rate.lock().unwrap();
+        let mut stats = self.inner.lock().unwrap();
+        let rate = &mut stats.scan_rate;
+        rate.standstill_s = state.standstill_s;
+        rate.standstill_enabled = state.standstill_enabled;
+        if tracker.last_scan.is_some_and(|last| stamp_sec <= last) {
+            return;
+        }
+        if let Some(last) = tracker.last_scan {
+            let gap = stamp_sec - last;
+            tracker.period = Some(match tracker.period {
+                Some(period) => period + SCAN_PERIOD_WEIGHT * (gap - period),
+                None => gap,
+            });
+        }
+        tracker.last_scan = Some(stamp_sec);
+        rate.scans += 1;
+
+        // One history entry per second of sensor time, with empty seconds kept.
+        let second = stamp_sec.floor() as i64;
+        match tracker.current_second {
+            Some(current) if second > current => {
+                let empty = ((second - current - 1) as usize).min(RATE_HISTORY_SECONDS);
+                rate.rate_history.extend(core::iter::repeat_n(0, empty + 1));
+            }
+            Some(_) => {}
+            None => rate.rate_history.push(0),
+        }
+        tracker.current_second = Some(tracker.current_second.map_or(second, |c| c.max(second)));
+        let excess = rate.rate_history.len().saturating_sub(RATE_HISTORY_SECONDS);
+        rate.rate_history.drain(..excess);
+
+        match fate {
+            ScanFate::CoastedStandstill => rate.coasted_standstill += 1,
+            ScanFate::Registered => {
+                rate.registered += 1;
+                if let Some(count) = rate.rate_history.last_mut() {
+                    *count += 1;
+                }
+                if let (Some(last), Some(period)) = (tracker.last_registered, tracker.period)
+                    && period > 0.0
+                {
+                    let periods = ((stamp_sec - last) / period).round().max(1.0) as usize;
+                    rate.gap_histogram[periods.min(GAP_BUCKETS) - 1] += 1;
+                }
+                let first = *tracker.first_registered.get_or_insert(stamp_sec);
+                tracker.last_registered = Some(stamp_sec);
+                if stamp_sec > first {
+                    rate.mean_rate_hz = (rate.registered - 1) as f64 / (stamp_sec - first);
+                }
+            }
+        }
     }
 
     pub fn update_pose(

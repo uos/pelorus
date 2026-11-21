@@ -133,6 +133,21 @@ impl RealtimePredictorHandle {
         })
     }
 
+    /// Release the barrier for a consumed scan that produced no correction
+    /// (startup map accumulation or failed registration). Such a scan must not
+    /// leave live IMU prediction paused forever.
+    pub fn discarded(&self) {
+        let previous = self
+            .pending_corrections
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                Some(n.saturating_sub(1))
+            })
+            .unwrap_or(0);
+        if previous <= 1 {
+            self.paused.store(false, Ordering::Release);
+        }
+    }
+
     fn snapshot(registration: &RegistrationState) -> CorrectedSnapshot {
         CorrectedSnapshot {
             state: registration.ekf.state,
@@ -431,5 +446,78 @@ impl WorkerState {
             pose_covariance: output_pose_covariance(&self.ekf, &lidar_to_output),
             twist_covariance: output_twist_covariance(&self.ekf, &pose, &self.imu.ekf_cov_gyr),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn map_only_startup_does_not_block_live_imu_odometry() {
+        let mut config = LioConfig::default();
+        config.sync_params.imu.gravity = 9.81;
+        config.imu_params.initial_rotation_lidar_to_imu = nalgebra::Matrix3::identity();
+        config.imu_params.kinematic_model = pelorus_core::KinematicModel::Full3D;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1024);
+        let (out_tx, out_rx) = std::sync::mpsc::sync_channel(1024);
+        let paused = Arc::new(AtomicBool::new(true));
+        let pending = Arc::new(AtomicUsize::new(0));
+        let predictor = RealtimePredictorHandle {
+            command_tx: tx.clone(),
+            paused: Arc::clone(&paused),
+            pending_corrections: Arc::clone(&pending),
+        };
+        let barrier = predictor.lidar_barrier_callback();
+        barrier();
+        assert_eq!(pending.load(Ordering::Acquire), 1);
+        predictor.discarded();
+        assert_eq!(pending.load(Ordering::Acquire), 0);
+        barrier();
+        let handle = thread::spawn(move || worker(rx, out_tx, None, paused, pending, config));
+        let mut imu = ImuMsg {
+            stamp: pelorus_core::Stamp::from_secs(1.0).to_msg(),
+            linear_acceleration: [0.0, 0.0, 9.81],
+            ..Default::default()
+        };
+        let ekf = Eqf::new(9.81, Isometry3::identity());
+        let snapshot = CorrectedSnapshot {
+            state: ekf.state,
+            covariance: ekf.cov,
+            anchor: ekf.anchor,
+            extrinsic_est: false,
+            initialized: true,
+            last_time: pelorus_core::Stamp::from_secs(1.0),
+            context: ImuPredictionContext {
+                last_imu: imu.clone(),
+                mean_acc: Vector3::new(0.0, 0.0, 9.81),
+                angvel_last: Vector3::zeros(),
+                ekf_inited: true,
+            },
+            origin: Origin::default(),
+        };
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(0);
+        tx.send(Command::Corrected(snapshot, done_tx)).unwrap();
+        done_rx.recv().unwrap();
+        for i in 1..=400 {
+            imu.stamp = pelorus_core::Stamp::from_secs(1.0 + i as f64 / 400.0).to_msg();
+            tx.send(Command::Imu(imu.clone())).unwrap();
+            let prediction = out_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("live IMU prediction without any LiDAR command");
+            assert_eq!(
+                pelorus_core::Stamp::from_msg(&prediction.stamp),
+                pelorus_core::Stamp::from_msg(&imu.stamp)
+            );
+            assert!(
+                prediction
+                    .pose
+                    .translation
+                    .vector
+                    .iter()
+                    .all(|v| v.is_finite())
+            );
+        }
+        tx.send(Command::Shutdown).unwrap();
+        handle.join().unwrap();
     }
 }

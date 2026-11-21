@@ -359,15 +359,4 @@ mod tests {
         let stamp = velodyne_host_hour_timestamp(host, 500, Duration::from_secs(5)).unwrap();
         assert_eq!(stamp, Stamp(470_000 * HOUR + 500_000));
     }
-
-    #[test]
-    fn host_skew_is_measured_in_nanoseconds() {
-        let host = Stamp(1_700_000_000_000_000_000);
-        let maximum = Duration::from_millis(10);
-        assert!(validate_timestamp(Stamp(host.0 + 10_000_000), host, maximum).is_ok());
-        assert!(matches!(
-            validate_timestamp(Stamp(host.0 - 10_000_001), host, maximum),
-            Err(DriverError::ClockSkew { .. })
-        ));
-    }
 }

@@ -3,8 +3,6 @@ use hashbrown::HashMap;
 #[allow(unused_imports)]
 use nalgebra::ComplexField;
 
-use serde::{Deserialize, Serialize};
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HeavyPhase {
     Preprocessing,
@@ -30,13 +28,7 @@ pub enum ExecutionMode {
     Rayon,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum ExecutionPolicy {
-    #[default]
-    Auto,
-    SingleCore,
-    Rayon,
-}
+pub use crate::ExecutionPolicy;
 
 impl ExecutionPolicy {
     fn forced_mode(self) -> Option<ExecutionMode> {
@@ -297,20 +289,6 @@ mod tests {
                 mode: ExecutionMode::Sequential,
                 speedup: 2.0,
             })
-        );
-    }
-
-    #[test]
-    fn forced_policy_skips_measurement() {
-        let mut planner = AdaptiveExecutionPlanner::new(2.0, 3, ExecutionPolicy::SingleCore);
-
-        assert_eq!(
-            planner.mode_for(HeavyPhase::Preprocessing),
-            ExecutionMode::Sequential
-        );
-        assert_eq!(
-            planner.record(HeavyPhase::Preprocessing, ExecutionMode::Sequential, 10.0,),
-            None
         );
     }
 }

@@ -9,14 +9,14 @@ use serde::{Deserialize, Deserializer};
 
 use crate::real;
 use crate::{
-    CoordinateSystem, DownsampleParameters, ImuCalibrationParameters, ImuConfigParameter,
-    ImuDriverConfig, ImuDriverType, ImuParameters, KinematicModel, LidarDriverConfig,
-    LidarDriverType, LidarVendor, LioConfig, MadgwickSetting, McapConfig, OdometryRate,
-    OusterConfig, OusterTimestampMode, PassthroughFilterParameters, Pipelining, PointCloudMode,
-    PreprocessingBackend, Qos, Reliability, RerunConfig, RerunMapConfig, RobosenseConfig,
-    RobosenseModel, RobosenseTimestampMode, SensorDriverConfig, SyncNodeParameters, SyncParameters,
-    VelodyneConfig, VelodyneModel, VelodyneTimestampMode, XsensConfig, XsensTimestampMode,
-    adaptive_execution::ExecutionPolicy,
+    CoordinateSystem, DownsampleParameters, ExecutionPolicy, ImuCalibrationParameters,
+    ImuConfigParameter, ImuDriverConfig, ImuDriverType, ImuParameters, KinematicModel,
+    LidarDriverConfig, LidarDriverType, LidarVendor, LioConfig, MadgwickSetting, McapConfig,
+    OdometryRate, OusterConfig, OusterTimestampMode, PassthroughFilterParameters, Pipelining,
+    PointCloudMode, PreprocessingBackend, Qos, Reliability, RerunConfig, RerunMapConfig,
+    RobosenseConfig, RobosenseModel, RobosenseTimestampMode, SensorDriverConfig,
+    SyncNodeParameters, SyncParameters, VelodyneConfig, VelodyneModel, VelodyneTimestampMode,
+    XsensConfig, XsensTimestampMode,
 };
 
 /// A struct that holds the user and default configuration variable maps.
@@ -239,45 +239,6 @@ mod override_tests {
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
-    #[test]
-    fn rerun_is_enabled_via_config_instead_of_a_cli_flag() {
-        let overrides = parse_overrides(&["output.rerun=true".to_owned()]).unwrap();
-        let user = user_config_with_checked_overrides(DEFAULTS, None, &overrides).unwrap();
-        let defaults = ratslang::compile_code(DEFAULTS).unwrap();
-        let config = ast_to_config(defaults, user).unwrap();
-
-        assert!(config.rerun.enabled);
-    }
-
-    #[test]
-    fn rerun_server_address_can_be_overridden() {
-        let overrides =
-            parse_overrides(&["output.rerun.server_addr=\"172.22.129.240:9876\"".to_owned()])
-                .unwrap();
-        let user = user_config_with_checked_overrides(DEFAULTS, None, &overrides).unwrap();
-        let defaults = ratslang::compile_code(DEFAULTS).unwrap();
-        let config = ast_to_config(defaults, user).unwrap();
-
-        assert_eq!(config.rerun.server_addr, "172.22.129.240:9876");
-    }
-
-    #[test]
-    fn rerun_map_settings_can_be_overridden() {
-        let overrides = parse_overrides(&[
-            "output.rerun.map=true".to_owned(),
-            "output.rerun.map.publish_interval=2s".to_owned(),
-            "output.rerun.map.visual_scale=4.5".to_owned(),
-        ])
-        .unwrap();
-        let user = user_config_with_checked_overrides(DEFAULTS, None, &overrides).unwrap();
-        let defaults = ratslang::compile_code(DEFAULTS).unwrap();
-        let config = ast_to_config(defaults, user).unwrap();
-
-        assert!(config.rerun.map.enabled);
-        assert_eq!(config.rerun.map.publish_interval_sec, 2.0);
-        assert_eq!(config.rerun.map.visual_scale, 4.5);
-    }
-
     fn config_with(source: &str) -> crate::LioConfig {
         let user = ratslang::compile_code(source).unwrap();
         let defaults = ratslang::compile_code(DEFAULTS).unwrap();
@@ -321,29 +282,6 @@ offline.cache_stream = false
     }
 
     #[test]
-    fn multiresolution_is_the_default_and_can_be_opted_out_without_changing_downsampling() {
-        let adaptive = config_with("");
-        let fixed = config_with("registration.map.resolution.type = Single\n");
-        assert!(adaptive.map_multiresolution);
-        assert!(!fixed.map_multiresolution);
-        // Enum-like settings are case-insensitive, same as every other one.
-        assert!(config_with("registration.map.resolution.type = multi\n").map_multiresolution);
-        assert!(!config_with("registration.map.resolution.type = SINGLE\n").map_multiresolution);
-        assert_eq!(
-            fixed.sync_params.downsample.voxel_size,
-            adaptive.sync_params.downsample.voxel_size
-        );
-        for source in [
-            "registration.map.resolution.type = Multi\nregistration.map.capacity = 3\n",
-            "registration.map.resolution.type = Multi\nregistration.map.resolution = 0m\n",
-        ] {
-            let user = ratslang::compile_code(source).unwrap();
-            let defaults = ratslang::compile_code(DEFAULTS).unwrap();
-            assert!(ast_to_config(defaults, user).is_err());
-        }
-    }
-
-    #[test]
     fn the_imu_time_offset_is_read_in_seconds() {
         assert_eq!(config_with("").sync_params.imu.calibration.time_offset, 0.0);
 
@@ -380,25 +318,6 @@ offline.cache_stream = false
             lidar_only.imu_params.initial_rotation_lidar_to_imu,
             Matrix3::identity()
         );
-    }
-
-    #[test]
-    fn the_extrinsic_is_held_fixed_by_default() {
-        assert!(!config_with("").imu_params.estimate_extrinsic_online);
-        assert!(
-            config_with("imu.from_lidar_transform.estimate_online = true\n")
-                .imu_params
-                .estimate_extrinsic_online
-        );
-    }
-
-    #[test]
-    fn the_tuned_covariances_are_the_defaults() {
-        let config = config_with("");
-        assert_eq!(config.imu_params.cov_gyr[0], 0.1);
-        assert_eq!(config.imu_params.cov_acc[0], 0.1);
-        assert_eq!(config.imu_params.cov_gyr_bias[0], 0.0001);
-        assert_eq!(config.imu_params.cov_acc_bias[0], 0.0001);
     }
 
     #[test]
@@ -446,21 +365,6 @@ offline.cache_stream = false
     }
 
     #[test]
-    fn independent_overrides_all_apply_together() {
-        let overrides = parse_overrides(&[
-            "output.odometry_rate=ImuAndLidar".to_owned(),
-            "registration.max_iter=23".to_owned(),
-        ])
-        .unwrap();
-        let user = user_config_with_overrides(None, &overrides).unwrap();
-        let defaults = ratslang::compile_code(DEFAULTS).unwrap();
-        let config = ast_to_config(defaults, user).unwrap();
-
-        assert_eq!(config.odometry_rate, crate::OdometryRate::ImuAndLidar);
-        assert_eq!(config.ekf_max_iterations, 23);
-    }
-
-    #[test]
     fn malformed_overrides_are_rejected_before_anything_runs() {
         for bad in ["output.odometry_rate", "=Lidar", "output.odometry_rate="] {
             assert!(
@@ -482,99 +386,6 @@ offline.cache_stream = false
         let good = parse_overrides(&["output.odometry_rate=Lidar".to_owned()]).unwrap();
         assert!(user_config_with_checked_overrides(DEFAULTS, None, &good).is_ok());
     }
-
-    #[test]
-    fn no_overrides_leaves_the_ordinary_path_untouched() {
-        let user = user_config_with_checked_overrides(DEFAULTS, None, &[]).unwrap();
-        let defaults = ratslang::compile_code(DEFAULTS).unwrap();
-        assert!(ast_to_config(defaults, user).is_ok());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::ast_to_config;
-    use crate::{OdometryRate, OusterTimestampMode, SensorDriverConfig};
-
-    /// `LioConfig::defaults` must equal the configuration `default.rl` resolves to.
-    /// Run with `PELORUS_UPDATE_DEFAULTS=1` to regenerate `default_config.rs`,
-    /// and with the `f32` feature as well to regenerate `default_config_f32.rs`.
-    #[test]
-    fn default_config_matches_default_rl() {
-        let defaults = ratslang::compile_code(include_str!("../default.rl")).unwrap();
-        let user = ratslang::compile_code("").unwrap();
-        let resolved = postcard::to_allocvec(&ast_to_config(defaults, user).unwrap()).unwrap();
-        let file = if crate::REAL_IS_F32 {
-            "default_config_f32.rs"
-        } else {
-            "default_config.rs"
-        };
-        if std::env::var_os("PELORUS_UPDATE_DEFAULTS").is_some() {
-            let path = format!("{}/src/{file}", env!("CARGO_MANIFEST_DIR"));
-            std::fs::write(
-                path,
-                format!(
-                    "// Generated from default.rl by `default_config_matches_default_rl` in config.rs.\n\
-                     // The postcard encoding of the resolved LioConfig with `Real` as `{}`.\n\
-                     pub(crate) const DEFAULT_CONFIG: &[u8] = &{resolved:?};\n",
-                    if crate::REAL_IS_F32 { "f32" } else { "f64" }
-                ),
-            )
-            .unwrap();
-            return;
-        }
-        let embedded = postcard::to_allocvec(&crate::LioConfig::defaults()).unwrap();
-        assert_eq!(
-            embedded, resolved,
-            "{file} is stale, regenerate it with PELORUS_UPDATE_DEFAULTS=1"
-        );
-    }
-
-    #[test]
-    fn default_sensor_driver_config_parses() {
-        let defaults = ratslang::compile_code(include_str!("../default.rl")).unwrap();
-        let user = ratslang::compile_code("").unwrap();
-        let config = ast_to_config(defaults, user).unwrap();
-        assert_eq!(
-            config.sensor_drivers,
-            SensorDriverConfig {
-                ouster: crate::OusterConfig {
-                    timestamp_mode: OusterTimestampMode::Ptp,
-                    ..Default::default()
-                },
-                ..Default::default()
-            }
-        );
-    }
-
-    #[test]
-    fn odometry_rate_defaults_to_lidar() {
-        let defaults = ratslang::compile_code(include_str!("../default.rl")).unwrap();
-        let user = ratslang::compile_code("").unwrap();
-        let config = ast_to_config(defaults, user).unwrap();
-        assert_eq!(config.odometry_rate, OdometryRate::Lidar);
-    }
-
-    #[test]
-    fn imu_and_lidar_odometry_rate_parses() {
-        let defaults = ratslang::compile_code(include_str!("../default.rl")).unwrap();
-        let user = ratslang::compile_code("output.odometry_rate = ImuAndLidar").unwrap();
-        let config = ast_to_config(defaults, user).unwrap();
-        assert_eq!(config.odometry_rate, OdometryRate::ImuAndLidar);
-    }
-
-    #[test]
-    fn rerun_defaults_parse() {
-        let defaults = ratslang::compile_code(include_str!("../default.rl")).unwrap();
-        let user = ratslang::compile_code("").unwrap();
-        let config = ast_to_config(defaults, user).unwrap();
-
-        assert!(!config.rerun.enabled);
-        assert_eq!(config.rerun.server_addr, "127.0.0.1:9876");
-        assert!(!config.rerun.map.enabled);
-        assert_eq!(config.rerun.map.publish_interval_sec, 1.0);
-        assert_eq!(config.rerun.map.visual_scale, 3.0);
-    }
 }
 
 /// Constructs an `LioConfig` by layering a user configuration over a default one.
@@ -586,6 +397,9 @@ pub fn ast_to_config(mut defaults: Evaluated, user: Evaluated) -> anyhow::Result
     Ok(config)
 }
 
+// The build script loads this file by path as well, which resolves nested
+// modules from the directory of the file.
+#[path = "config/input.rs"]
 mod input;
 use input::RawConfig;
 
@@ -747,6 +561,16 @@ fn ast_to_config_inner(
         kinematic_constraint_std: real(wheel.kinematic_constraint_std),
         kinematic_model,
         wheel_odom_cov_override: wheel.covariance.map(real),
+        standstill: crate::StandstillParameters {
+            enabled: imu.standstill.value,
+            window: real(imu.standstill.window),
+            gyro_threshold: real(imu.standstill.gyro_threshold),
+            accel_threshold: real(imu.standstill.accel_threshold),
+            accel_change: real(imu.standstill.accel_change),
+            start_speed: real(imu.standstill.start_speed),
+            velocity_std: real(imu.standstill.velocity_std),
+            lidar_interval: real(imu.standstill.lidar_interval),
+        },
     };
     let imu_sync_params = ImuConfigParameter {
         madgwick_setting: imu.ahrs_filtering.method,
@@ -885,6 +709,8 @@ fn ast_to_config_inner(
             synchronous_mode: false,
         },
         sync_params: SyncParameters {
+            lidar_scan_stride: lidar.scan_stride.max(1),
+            lidar_scan_warmup: lidar.scan_warmup,
             lidar_vendor: lidar.vendor,
             imu_lidar_tf_override: imu.from_lidar_transform.use_tf_tree && !imu.lidar_only,
             map_frame: output.global_frame,

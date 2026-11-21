@@ -163,7 +163,23 @@ pub(super) struct RawImuQos {
 }
 
 #[derive(Deserialize)]
+pub(super) struct RawStandstill {
+    #[serde(rename = "$value")]
+    pub(super) value: bool,
+    #[serde(deserialize_with = "seconds")]
+    pub(super) window: f64,
+    pub(super) gyro_threshold: f64,
+    pub(super) accel_threshold: f64,
+    pub(super) accel_change: f64,
+    pub(super) start_speed: f64,
+    pub(super) velocity_std: f64,
+    #[serde(deserialize_with = "seconds")]
+    pub(super) lidar_interval: f64,
+}
+
+#[derive(Deserialize)]
 pub(super) struct RawImu {
+    pub(super) standstill: RawStandstill,
     pub(super) ahrs_filtering: RawImuAhrsFiltering,
     pub(super) calibration: RawImuCalibration,
     pub(super) covariance_acceleration: f64,
@@ -240,6 +256,8 @@ pub(super) struct RawLidarDriver {
 
 #[derive(Deserialize)]
 pub(super) struct RawLidar {
+    pub(super) scan_stride: usize,
+    pub(super) scan_warmup: usize,
     pub(super) as_sync: bool,
     pub(super) covariance: f64,
     pub(super) driver: RawLidarDriver,
