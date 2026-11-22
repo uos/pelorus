@@ -3147,6 +3147,16 @@ fn lio_with_ready_signal(
             }
             None => None,
         };
+        // Running totals of every timed stage per scan, next to the processing
+        // times: the stamp, then `stage=calls,microseconds` for each stage.
+        #[cfg(feature = "processing-time-export")]
+        let mut stage_time_file = export_processing_time_for_worker.as_ref().and_then(|path| {
+            let path = format!("{path}.stages");
+            std::fs::File::create(&path)
+                .inspect_err(|e| log::error!("Failed to create stage time file {path}: {e}"))
+                .ok()
+                .map(std::io::BufWriter::new)
+        });
         #[cfg(feature = "processing-time-export")]
         let mut processing_time_file = match export_processing_time_for_worker {
             Some(path_str) => {
@@ -4080,6 +4090,15 @@ fn lio_with_ready_signal(
                     format!("{} {processing_time_ns}\n", current_cloud_time.as_secs());
 
                 std::io::Write::write_all(processing_time_file, content_to_write.as_bytes())?;
+            }
+            #[cfg(feature = "processing-time-export")]
+            if let Some(stage_time_file) = stage_time_file.as_mut() {
+                let mut line = current_cloud_time.as_secs().to_string();
+                for (stage, calls, total) in core.eval().totals() {
+                    line.push_str(&format!(" {stage}={calls},{}", total.as_micros()));
+                }
+                line.push('\n');
+                std::io::Write::write_all(stage_time_file, line.as_bytes())?;
             }
 
             const NAME: &str = "Pelorus";

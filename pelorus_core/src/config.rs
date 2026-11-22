@@ -677,6 +677,7 @@ fn ast_to_config_inner(
         map_multiresolution: map.resolution.r#type,
         dist_update_sensitivity: map.distribution_update_sensitivity,
         ekf_max_iterations: registration.max_iter,
+        correspondence_searches: registration.correspondence_searches,
         lidar_odom_cov: real(lidar.covariance),
         show_tui: terminal.ui,
         debug_fps,

@@ -417,6 +417,9 @@ pub struct LioConfig {
     pub sync_node_params: SyncNodeParameters,
     pub neighbor_max_range: Real,
     pub ekf_max_iterations: usize,
+    /// Filter iterations per scan that search correspondences. The later
+    /// iterations reuse the matches of the last search.
+    pub correspondence_searches: usize,
     pub dist_update_sensitivity: f32,
     pub rerun: RerunConfig,
     pub mcap: McapConfig,

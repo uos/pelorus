@@ -289,6 +289,15 @@ impl RuntimeEvaluator {
         self.resume();
     }
 
+    /// Every task that finished at least once, with how often it ran and its
+    /// summed time.
+    pub fn totals(&self) -> impl Iterator<Item = (&str, u64, Duration)> {
+        self.evaluations
+            .iter()
+            .filter(|e| e.num_measurements > 0)
+            .map(|e| (e.name.as_str(), e.num_measurements, e.sum_time))
+    }
+
     pub fn get_last_total_time_ms(&self) -> Option<Real> {
         for e in self.evaluations.iter() {
             if e.name == "total" && e.num_measurements > 0 {

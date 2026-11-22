@@ -17,8 +17,8 @@ type Grid = (i32, i32, i32);
 const MISS_SHARDS: usize = 16;
 
 /// Fits of cells that are absent from a level, valid until the next map update.
-/// The iterated correction queries the same absent cells up to max_iter + 1 times
-/// per scan, and the fit only depends on the key and the unchanged map.
+/// The iterated correction queries the same absent cells once per correspondence
+/// search, and the fit only depends on the key and the unchanged map.
 struct MissCache {
     shards: [RwLock<FxHashMap<Grid, Option<PlaneMatch>>>; MISS_SHARDS],
 }

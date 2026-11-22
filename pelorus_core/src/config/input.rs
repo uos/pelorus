@@ -450,6 +450,7 @@ pub(super) struct RawRegistrationMap {
 pub(super) struct RawRegistration {
     pub(super) map: RawRegistrationMap,
     pub(super) max_iter: usize,
+    pub(super) correspondence_searches: usize,
     #[serde(deserialize_with = "metres")]
     pub(super) neighbors_max_range: f64,
 }

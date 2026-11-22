@@ -38,6 +38,13 @@ registration {
   # @min 0
   max_iter = 4
 
+  # Filter iterations per scan that search the map for matching points. The
+  # later iterations reuse these matches, which saves time at no measurable
+  # cost in accuracy. Raise it if the motion prediction is often far off.
+  # @type integer
+  # @min 1
+  correspondence_searches = 1
+
   # Largest distance at which a map voxel is still considered a neighbor of a
   # point. The default is fine unless you reduce map.resolution by a lot.
   # @type length

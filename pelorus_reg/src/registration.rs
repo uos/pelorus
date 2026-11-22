@@ -43,6 +43,9 @@ pub struct RegistrationSettings {
     pub gravity: Real,
     pub laser_point_noise_cov: Real,
     pub ekf_max_iterations: usize,
+    /// Filter iterations per scan that search correspondences. The later
+    /// iterations reuse the matches of the last search.
+    pub correspondence_searches: usize,
     pub parallelism_decision_threshold_stddevs: Real,
     pub parallelism_decision_samples_per_mode: usize,
     pub parallelism_execution_policy: pelorus_core::adaptive_execution::ExecutionPolicy,
@@ -55,6 +58,7 @@ impl RegistrationSettings {
             gravity,
             laser_point_noise_cov,
             ekf_max_iterations,
+            correspondence_searches: 1,
             parallelism_decision_threshold_stddevs: 2.0,
             parallelism_decision_samples_per_mode: 20,
             parallelism_execution_policy: pelorus_core::adaptive_execution::ExecutionPolicy::Auto,
@@ -74,6 +78,7 @@ pub struct RegistrationState {
     pub map: IVoxHashMap,
     pub laser_point_noise_cov: Real,
     pub ekf_max_iterations: usize,
+    pub correspondence_searches: usize,
     pub base_to_lidar: Isometry3<Real>,
     pub planes_cpu_buffer: Vec<PointXYZINormal>,
     pub planes_gpu_buffer: Option<GpuPlanesBuffer>,
@@ -214,6 +219,7 @@ impl RegistrationState {
             gravity,
             laser_point_noise_cov,
             ekf_max_iterations,
+            correspondence_searches,
             parallelism_decision_threshold_stddevs,
             parallelism_decision_samples_per_mode,
             parallelism_execution_policy,
@@ -253,6 +259,7 @@ impl RegistrationState {
             map,
             laser_point_noise_cov,
             ekf_max_iterations,
+            correspondence_searches,
             base_to_lidar: *base_to_lidar,
             planes_cpu_buffer: Vec::new(),
             planes_gpu_buffer: None,
@@ -682,6 +689,13 @@ impl RegistrationState {
             self.ekf.set_anchor(anchor_pos);
             let anchor = self.ekf.anchor;
 
+            // The first iterations search correspondences, the later ones reuse
+            // the matches of the last search and only recompute the residuals.
+            let correspondence_searches = self.correspondence_searches.max(1);
+            let mut model_iteration = 0usize;
+            // Whether a search of this scan left matches to reuse.
+            let mut searched = false;
+
             #[cfg(feature = "webgpu")]
             if let Some(gpu) = webgpu.as_deref_mut() {
                 let prepared = match cloud {
@@ -708,12 +722,24 @@ impl RegistrationState {
                             h: &mut faer::Col<crate::eqf::Real>,
                             h_x: &mut faer::Mat<crate::eqf::Real>,
                             num_measurements: &mut usize| {
-                    eval_cb_inner
-                        .write()
-                        .start("ekf_correct/model/planes")
-                        .unwrap();
+                    let iteration = model_iteration;
+                    model_iteration += 1;
+                    let reuse = searched && iteration >= correspondence_searches;
+                    if reuse {
+                        eval_cb_inner
+                            .write()
+                            .start("ekf_correct/model/reuse")
+                            .unwrap();
+                    } else {
+                        eval_cb_inner
+                            .write()
+                            .start("ekf_correct/model/planes")
+                            .unwrap();
+                    }
                     #[cfg(feature = "webgpu")]
-                    let used_webgpu = if let Some(gpu) = webgpu.as_deref_mut() {
+                    let used_webgpu = if reuse {
+                        false
+                    } else if let Some(gpu) = webgpu.as_deref_mut() {
                         let pose = Isometry3::from_parts(
                             Translation3::from(ekf_state.pos),
                             *ekf_state.rot.quaternion(),
@@ -763,9 +789,10 @@ impl RegistrationState {
                         }
                     }
 
-                    // Recompute planes on every EqF iteration - correspondence must be
-                    // updated as the state estimate changes.
+                    // A search matches the points at the current state estimate. A reuse
+                    // keeps the matches of the last search.
                     let planes: &mut Vec<PointXYZINormal> = match backend {
+                        _ if reuse => unsafe { &mut *planes_cpu_buffer_ptr },
                         ActiveBackend::Cpu if used_webgpu => unsafe { &mut *planes_cpu_buffer_ptr },
                         ActiveBackend::Cpu => {
                             #[allow(irrefutable_let_patterns)]
@@ -1030,7 +1057,14 @@ impl RegistrationState {
                         }
                     };
 
-                    eval_actual.stop("ekf_correct/model/planes").unwrap();
+                    eval_actual
+                        .stop(if reuse {
+                            "ekf_correct/model/reuse"
+                        } else {
+                            "ekf_correct/model/planes"
+                        })
+                        .unwrap();
+                    searched = !planes.is_empty();
 
                     if planes.is_empty() {
                         *valid = false;

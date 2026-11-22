@@ -61,6 +61,7 @@ impl Pipeline {
                 gravity: config.sync_params.imu.gravity,
                 laser_point_noise_cov: config.lidar_odom_cov,
                 ekf_max_iterations: config.ekf_max_iterations,
+                correspondence_searches: config.correspondence_searches,
                 parallelism_decision_threshold_stddevs: config
                     .sync_params
                     .parallelism_decision_threshold_stddevs,
