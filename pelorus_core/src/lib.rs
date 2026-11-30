@@ -506,6 +506,79 @@ impl PointXYZITimestamp<5> for OusterPoint {
     }
 }
 
+/// The fields of a sensor_msgs/LaserScan that its points follow from, borrowed
+/// from whichever message type the scan arrives in.
+pub struct LaserScanView<'a> {
+    pub angle_min: f32,
+    pub angle_increment: f32,
+    pub time_increment: f32,
+    pub scan_time: f32,
+    pub range_min: f32,
+    pub range_max: f32,
+    pub ranges: &'a [f32],
+    pub intensities: &'a [f32],
+}
+
+/// Seconds from one beam to the next in the array. Negative when the array
+/// runs backwards in time. Drivers that leave `time_increment` at zero still
+/// report the revolution time, which the angle step divides.
+fn laser_scan_beam_time(scan: &LaserScanView) -> f64 {
+    let increment = f64::from(scan.time_increment);
+    if increment != 0.0 || scan.scan_time <= 0.0 {
+        return increment;
+    }
+    f64::from(scan.scan_time) * f64::from(scan.angle_increment).abs() / core::f64::consts::TAU
+}
+
+/// Seconds from the header stamp to the earliest beam. The stamp marks
+/// `ranges[0]` and beam `i` follows `i * time_increment` later, so with a
+/// negative `time_increment` the earliest beam is the last one, before the stamp.
+pub fn laser_scan_start(scan: &LaserScanView) -> f64 {
+    let beam_time = laser_scan_beam_time(scan);
+    if beam_time < 0.0 {
+        beam_time * scan.ranges.len().saturating_sub(1) as f64
+    } else {
+        0.0
+    }
+}
+
+/// A `(sec, nanosec)` stamp moved by `seconds`.
+pub fn shift_stamp(sec: i32, nanosec: u32, seconds: f64) -> (i32, u32) {
+    let nanos =
+        i64::from(sec) * 1_000_000_000 + i64::from(nanosec) + (seconds * 1e9).round() as i64;
+    (
+        nanos.div_euclid(1_000_000_000) as i32,
+        nanos.rem_euclid(1_000_000_000) as u32,
+    )
+}
+
+/// The points of a 2D laser scan, in Ouster layout: `t` is the time in
+/// nanoseconds since the earliest beam, which [`laser_scan_start`] places
+/// relative to the header stamp. The scan is deskewed like any other. Beams
+/// without a valid return are left out.
+pub fn laser_scan_points(scan: &LaserScanView) -> Vec<OusterPoint> {
+    let beam_time = laser_scan_beam_time(scan);
+    let start = laser_scan_start(scan);
+    scan.ranges
+        .iter()
+        .enumerate()
+        .filter(|(_, range)| {
+            range.is_finite() && **range >= scan.range_min && **range <= scan.range_max
+        })
+        .map(|(beam, &range)| {
+            let angle = scan.angle_min + beam as f32 * scan.angle_increment;
+            let (sin, cos) = angle.sin_cos();
+            OusterPoint {
+                x: range * cos,
+                y: range * sin,
+                z: 0.0,
+                intensity: scan.intensities.get(beam).copied().unwrap_or(0.0),
+                t: ((beam as f64 * beam_time - start) * 1e9).round() as u32,
+            }
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Default, PointConvertible, Copy)]
 #[repr(C)]
 pub struct OusterPointNoIntensity {
@@ -842,6 +915,60 @@ impl core::fmt::Display for Stamp {
 impl From<TimeMsg> for Stamp {
     fn from(t: TimeMsg) -> Self {
         Self::from_msg(&t)
+    }
+}
+
+#[cfg(test)]
+mod laser_scan_tests {
+    use super::*;
+
+    #[test]
+    fn negative_time_increment_runs_backwards_from_the_stamp() {
+        let ranges = [1.0_f32; 6];
+        let scan = LaserScanView {
+            angle_min: 0.0,
+            angle_increment: 0.1,
+            time_increment: -0.025,
+            scan_time: 0.15,
+            range_min: 0.1,
+            range_max: 10.0,
+            ranges: &ranges,
+            intensities: &[],
+        };
+        // ranges[0] is the newest beam at the stamp, the last one is 125 ms older.
+        assert!((laser_scan_start(&scan) + 0.125).abs() < 1e-6);
+        let times: Vec<u32> = laser_scan_points(&scan).iter().map(|p| p.t).collect();
+        for (beam, t) in times.iter().enumerate() {
+            // Within the f32 precision of the increment.
+            let expected = 125_000_000 - beam as u32 * 25_000_000;
+            assert!(t.abs_diff(expected) <= 3, "beam {beam} at {t} ns");
+        }
+        assert_eq!(shift_stamp(10, 100_000_000, -0.125), (9, 975_000_000));
+        assert_eq!(shift_stamp(10, 900_000_000, 0.2), (11, 100_000_000));
+    }
+
+    #[test]
+    fn beam_time_follows_scan_time_without_time_increment() {
+        let ranges = [1.0_f32; 4];
+        let scan = LaserScanView {
+            angle_min: 0.0,
+            // 1000 beams per revolution.
+            angle_increment: core::f32::consts::TAU / 1000.0,
+            time_increment: 0.0,
+            scan_time: 0.1,
+            range_min: 0.1,
+            range_max: 10.0,
+            ranges: &ranges,
+            intensities: &[],
+        };
+        let times: Vec<u32> = laser_scan_points(&scan).iter().map(|p| p.t).collect();
+        // 100 us per beam, within the f32 precision of the angle step.
+        for (beam, t) in times.iter().enumerate() {
+            assert!(
+                t.abs_diff(beam as u32 * 100_000) <= 1,
+                "beam {beam} at {t} ns"
+            );
+        }
     }
 }
 

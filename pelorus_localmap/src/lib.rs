@@ -64,7 +64,45 @@ pub struct IVoxHashMap {
     scan_number: usize,
     livodish: localmap::Livodish,
     multiresolution: Option<multiresolution::MultiResolutionMap>,
+    /// Normal of the scan plane of a planar lidar. Set, the map fits lines in
+    /// that plane instead of planes.
+    planar_up: Option<Vector3<f32>>,
     rng: rand_pcg::Pcg64Mcg,
+}
+
+/// The line through a distribution seen within a scan plane with normal `up`:
+/// its normal within the plane, its direction, and the variance along and
+/// across it. A planar lidar observes the walls it crosses as such lines.
+pub(crate) fn planar_line(
+    covariance: &Matrix3<f32>,
+    up: &Vector3<f32>,
+) -> Option<(Vector3<f32>, Vector3<f32>, f32, f32)> {
+    // Two unit vectors spanning the scan plane.
+    let helper = if up.x.abs() < 0.9 {
+        Vector3::x()
+    } else {
+        Vector3::y()
+    };
+    let e1 = up.cross(&helper).try_normalize(1e-6)?;
+    let e2 = up.cross(&e1);
+    let a = e1.dot(&(covariance * e1));
+    let b = e1.dot(&(covariance * e2));
+    let c = e2.dot(&(covariance * e2));
+    if !(a.is_finite() && b.is_finite() && c.is_finite()) {
+        return None;
+    }
+    let half_gap = (0.25 * (a - c) * (a - c) + b * b).sqrt();
+    let along = 0.5 * (a + c) + half_gap;
+    let across = (0.5 * (a + c) - half_gap).max(0.0);
+    // Eigenvector of the larger eigenvalue, from whichever row is better conditioned.
+    let (u, v) = if (along - a).abs() > (along - c).abs() {
+        (b, along - a)
+    } else {
+        (along - c, b)
+    };
+    let direction = (e1 * u + e2 * v).try_normalize(1e-12)?;
+    let normal = up.cross(&direction);
+    Some((normal, direction, along, across))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -430,6 +468,7 @@ impl IVoxHashMap {
             scan_number: 0,
             livodish: Livodish::new(capacity, sensitivity, resolution / 4.0),
             multiresolution: None,
+            planar_up: None,
             #[cfg(not(feature = "os-rng-seed"))]
             rng: rand_pcg::Pcg64Mcg::seed_from_u64(SAMPLING_SEED),
             #[cfg(feature = "os-rng-seed")]
@@ -443,13 +482,22 @@ impl IVoxHashMap {
             self.is_empty(),
             "enable multiresolution before inserting points"
         );
-        self.multiresolution = Some(multiresolution::MultiResolutionMap::new(
-            self.resolution,
-            capacity,
-            sensitivity,
-        ));
+        let mut map =
+            multiresolution::MultiResolutionMap::new(self.resolution, capacity, sensitivity);
+        map.set_planar(self.planar_up);
+        self.multiresolution = Some(map);
         // Release the unused fixed-map storage: capacity is a total cell budget.
         self.livodish = Livodish::new(0, sensitivity, self.resolution / 4.0);
+    }
+
+    /// Fit lines within the scan plane with normal `up`, for a planar lidar.
+    /// The fitted planes stand perpendicular to the scan plane through these
+    /// lines, so they constrain only the motion within the scan plane.
+    pub fn set_planar(&mut self, up: Vector3<f32>) {
+        self.planar_up = up.try_normalize(1e-6);
+        if let Some(map) = &mut self.multiresolution {
+            map.set_planar(self.planar_up);
+        }
     }
 
     /// The step the map moves by exactly: one cell of its coarsest level.
@@ -795,6 +843,17 @@ impl IVoxHashMap {
 
         if merged_dist.point_count < 3 {
             return None;
+        }
+
+        if let Some(up) = &self.planar_up {
+            let (normal, _, along, across) = planar_line(&merged_dist.covariance, up)?;
+            // The same limits as the multiresolution map's line fit.
+            let max_thickness = 0.15 * self.resolution;
+            if along < 1e-4 || across > max_thickness * max_thickness || across > 0.1 * along {
+                return None;
+            }
+            let d = -normal.dot(&merged_dist.mean.coords);
+            return Some([normal.x, normal.y, normal.z, d]);
         }
 
         let eigenvalues = Self::symmetric_eigen_3x3(&merged_dist.covariance);

@@ -189,6 +189,12 @@ pub fn run(config: LioConfig, options: RawOptions, shutdown: Arc<AtomicBool>) ->
     }
 
     // Raw output uses the encoding expected by the configured input subscriber.
+    // The in-process drivers measure 3D clouds, which a laser scan cannot carry.
+    if matches!(plan.cloud_mode, PointCloudMode::LaserScan) {
+        anyhow::bail!(
+            "`pelorus raw` publishes the 3D clouds of the in-process drivers and cannot serve `lidar.subscriber_mode = LaserScan`."
+        );
+    }
     let compressed = matches!(plan.cloud_mode, PointCloudMode::Compressed);
     #[cfg(not(feature = "compressed-pointcloud"))]
     if compressed {

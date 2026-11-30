@@ -3684,7 +3684,6 @@ impl SyncCore {
             has_point_timestamps(lidar_vendor) && !livox_use_header_span;
         let (lidar_begin_time, imu_span_end_time) = match lidar_vendor {
             LidarVendor::Livox if livox_use_header_span => (lidar_time, lidar_time),
-            LidarVendor::LivoxMid360 => (lidar_time.add_secs(-lidar_end_time), lidar_time),
             LidarVendor::NoTimestamp => (lidar_time, lidar_time),
             _ => (
                 lidar_time.add_secs(lidar_begin_time),

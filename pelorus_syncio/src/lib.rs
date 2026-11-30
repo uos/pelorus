@@ -133,6 +133,123 @@ pub fn compress_cloud(
     })
 }
 
+pub use pelorus_core::{LaserScanView, laser_scan_points};
+
+/// A [`LaserScanView`] of any message with the sensor_msgs/LaserScan fields.
+#[macro_export]
+macro_rules! laser_scan_view {
+    ($scan:expr) => {
+        $crate::LaserScanView {
+            angle_min: $scan.angle_min,
+            angle_increment: $scan.angle_increment,
+            time_increment: $scan.time_increment,
+            scan_time: $scan.scan_time,
+            range_min: $scan.range_min,
+            range_max: $scan.range_max,
+            ranges: &$scan.ranges,
+            intensities: &$scan.intensities,
+        }
+    };
+}
+
+/// A 2D laser scan as a planar cloud. The header is the scan's, its stamp
+/// moved to the earliest beam.
+pub fn laser_scan_cloud(
+    scan: &LaserScanView,
+    header: ros_pointcloud2::ros::HeaderMsg,
+) -> anyhow::Result<ros_pointcloud2::PointCloud2Msg> {
+    let mut cloud = ros_pointcloud2::PointCloud2Msg::try_from_vec(laser_scan_points(scan))
+        .map_err(|error| anyhow::anyhow!("Failed to convert the laser scan: {error:?}"))?;
+    let (sec, nanosec) = pelorus_core::shift_stamp(
+        header.stamp.sec,
+        header.stamp.nanosec,
+        pelorus_core::laser_scan_start(scan),
+    );
+    cloud.header = ros_pointcloud2::ros::HeaderMsg {
+        stamp: ros_pointcloud2::ros::TimeMsg { sec, nanosec },
+        ..header
+    };
+    Ok(cloud)
+}
+
+/// The header of a laser scan for its cloud.
+#[cfg(any(feature = "ros2-client", feature = "r2r", feature = "hiroz"))]
+fn laser_scan_header(sec: i32, nanosec: u32, frame_id: &str) -> ros_pointcloud2::ros::HeaderMsg {
+    ros_pointcloud2::ros::HeaderMsg {
+        seq: 0,
+        stamp: ros_pointcloud2::ros::TimeMsg { sec, nanosec },
+        frame_id: frame_id.to_owned(),
+    }
+}
+
+/// The lidar input of the ros2-client backend: a cloud, or a laser scan that
+/// arrives already turned into one.
+#[cfg(feature = "ros2-client")]
+enum Ros2CloudSubscriber {
+    Cloud(ros2_client::Subscription<PointCloud2>),
+    Scan(ros2_client::Subscription<ros2_interfaces_jazzy_serde::sensor_msgs::msg::LaserScan>),
+}
+
+#[cfg(feature = "ros2-client")]
+impl Ros2CloudSubscriber {
+    fn take(&self) -> anyhow::Result<Option<PointCloud2>> {
+        match self {
+            Self::Cloud(subscriber) => Ok(subscriber
+                .take()
+                .map_err(|e| anyhow!("{e}"))?
+                .map(|(cloud, _)| cloud)),
+            Self::Scan(subscriber) => subscriber
+                .take()
+                .map_err(|e| anyhow!("{e}"))?
+                .map(|(scan, _)| {
+                    let header = laser_scan_header(
+                        scan.header.stamp.sec,
+                        scan.header.stamp.nanosec,
+                        &scan.header.frame_id,
+                    );
+                    laser_scan_cloud(&laser_scan_view!(scan), header)
+                        .map(impl_ros2_interfaces_jazzy_serde::from_pointcloud2_msg)
+                })
+                .transpose(),
+        }
+    }
+}
+
+#[cfg(feature = "hiroz")]
+type HirozSub<T> =
+    <hiroz::pubsub::ZSubBuilder<T, hiroz::msg::NativeCdrSerdes<T>> as hiroz::Builder>::Output;
+
+/// The lidar input of the hiroz backend: a cloud, or a laser scan that arrives
+/// already turned into one.
+#[cfg(feature = "hiroz")]
+enum HirozCloudSubscriber {
+    Cloud(HirozSub<PointCloud2>),
+    Scan(HirozSub<hiroz_msgs::sensor_msgs::LaserScan>),
+}
+
+#[cfg(feature = "hiroz")]
+impl HirozCloudSubscriber {
+    /// The next cloud. Only a failed receive is an error, since the caller
+    /// stops on it. A scan that cannot be converted is logged and skipped.
+    async fn async_recv(&self) -> anyhow::Result<PointCloud2> {
+        match self {
+            Self::Cloud(subscriber) => subscriber.async_recv().await.map_err(|e| anyhow!("{e}")),
+            Self::Scan(subscriber) => loop {
+                let scan = subscriber.async_recv().await.map_err(|e| anyhow!("{e}"))?;
+                let header = laser_scan_header(
+                    scan.header.stamp.sec,
+                    scan.header.stamp.nanosec,
+                    &scan.header.frame_id,
+                );
+                match laser_scan_cloud(&laser_scan_view!(scan), header) {
+                    Ok(cloud) => return Ok(impl_hiroz::from_pointcloud2_msg(cloud)),
+                    Err(e) => error!("{e}"),
+                }
+            },
+        }
+    }
+}
+
 #[cfg(feature = "compressed-pointcloud")]
 pub fn decompress_cloud(
     cloud: CompressedPointCloud2,
@@ -228,6 +345,7 @@ impl PreprocessingPointCloud for ArchivedPointCloud {
 enum IncomingMtPointCloud {
     Owned(PointCloud2),
     Archived(mt_pubsub::ArchivedMessage<PointCloud2>),
+    LaserScan(ros2_interfaces_jazzy_rkyv::sensor_msgs::msg::LaserScan),
     #[cfg(feature = "compressed-pointcloud")]
     Compressed(CompressedPointCloud2),
 }
@@ -235,6 +353,7 @@ enum IncomingMtPointCloud {
 #[cfg(feature = "mt_pubsub")]
 enum MtCloudSubscriber {
     PointCloud2(mt_pubsub::Subscriber<PointCloud2>),
+    LaserScan(mt_pubsub::Subscriber<ros2_interfaces_jazzy_rkyv::sensor_msgs::msg::LaserScan>),
     #[cfg(feature = "compressed-pointcloud")]
     Compressed(mt_pubsub::Subscriber<CompressedPointCloud2>),
 }
@@ -265,6 +384,49 @@ use ros2_interfaces_jazzy_serde::{
 use std::sync::{Arc, Mutex};
 
 pub use pelorus_sync::ImuInitCallback;
+
+#[cfg(test)]
+mod laser_scan_tests {
+    use super::*;
+
+    /// The scan fields as every backend's message type has them.
+    struct LaserScanFields {
+        angle_min: f32,
+        angle_increment: f32,
+        time_increment: f32,
+        scan_time: f32,
+        range_min: f32,
+        range_max: f32,
+        ranges: Vec<f32>,
+        intensities: Vec<f32>,
+    }
+
+    #[test]
+    fn laser_scan_beams_become_timed_points_in_the_scan_plane() {
+        let scan = LaserScanFields {
+            angle_min: 0.0,
+            angle_increment: core::f32::consts::FRAC_PI_2,
+            time_increment: 0.025,
+            scan_time: 0.1,
+            range_min: 0.5,
+            range_max: 30.0,
+            ranges: vec![2.0, f32::INFINITY, 0.2, 4.0, 31.0, f32::NAN],
+            intensities: vec![7.0, 0.0, 0.0, 9.0, 0.0, 0.0],
+        };
+        let points = laser_scan_points(&laser_scan_view!(scan));
+        // Out of range, infinite and NaN beams are left out.
+        assert_eq!(points.len(), 2);
+        let first = points[0];
+        assert!((first.x - 2.0).abs() < 1e-6 && first.y.abs() < 1e-6 && first.z == 0.0);
+        assert_eq!((first.t, first.intensity), (0, 7.0));
+        // Beam 3 points at 270 degrees, measured 75 ms after the first.
+        let last = points[1];
+        assert!(last.x.abs() < 1e-5 && (last.y + 4.0).abs() < 1e-5);
+        // The message carries the increment as f32, which is 1 ns off here.
+        assert!(last.t.abs_diff(75_000_000) <= 1, "t {}", last.t);
+        assert_eq!(last.intensity, 9.0);
+    }
+}
 
 #[cfg(test)]
 mod startup_tf_tests {
@@ -568,6 +730,14 @@ async fn mt_cloud_subscriber(
         PointCloudMode::Compressed => Err(anyhow!(
             "Compressed point-cloud input requires the 'compressed-pointcloud' feature"
         )),
+        PointCloudMode::LaserScan => Ok(MtCloudSubscriber::LaserScan(
+            node.create_subscriber(
+                node_params.cloud_src_topic.clone(),
+                10,
+                qos_to_mt(node_params.cloud_qos),
+            )
+            .await?,
+        )),
     }
 }
 
@@ -585,6 +755,9 @@ async fn next_mt_cloud(
             .map(IncomingMtPointCloud::Archived),
         MtCloudSubscriber::PointCloud2(subscriber) => {
             subscriber.next().await.map(IncomingMtPointCloud::Owned)
+        }
+        MtCloudSubscriber::LaserScan(subscriber) => {
+            subscriber.next().await.map(IncomingMtPointCloud::LaserScan)
         }
         #[cfg(feature = "compressed-pointcloud")]
         MtCloudSubscriber::Compressed(subscriber) => subscriber
@@ -618,6 +791,18 @@ fn mt_cloud_source(
                 }
             };
             (header, Box::new(ArchivedPointCloud { message }))
+        }
+        IncomingMtPointCloud::LaserScan(scan) => {
+            let header = ros_pointcloud2::ros::HeaderMsg {
+                seq: 0,
+                stamp: ros_pointcloud2::ros::TimeMsg {
+                    sec: scan.header.stamp.sec,
+                    nanosec: scan.header.stamp.nanosec,
+                },
+                frame_id: scan.header.frame_id.clone(),
+            };
+            let msg = laser_scan_cloud(&laser_scan_view!(scan), header)?;
+            (msg.header.clone(), Box::new(msg))
         }
         #[cfg(feature = "compressed-pointcloud")]
         IncomingMtPointCloud::Compressed(message) => {
@@ -1431,29 +1616,67 @@ impl SyncNode {
         ))]
         let imu_tf_frame: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
+        #[cfg(any(feature = "ros2-client", feature = "r2r", feature = "hiroz"))]
+        let laser_scan = matches!(
+            node_params.cloud_subscriber_mode,
+            pelorus_core::PointCloudMode::LaserScan
+        );
+
         #[cfg(feature = "ros2-client")]
-        let cloud_subscriber = node
-            .create_subscription::<PointCloud2>(
-                &node
-                    .create_topic(
-                        &ros2_client::Name::new(
-                            &split_namespace_topic(&node_params.cloud_src_topic).0,
-                            split_namespace_topic(&node_params.cloud_src_topic)
-                                .1
-                                .trim_start_matches("/"),
-                        )
-                        .unwrap(),
-                        ros2_client::MessageTypeName::new("sensor_msgs", "PointCloud2"),
-                        &qos_to_ros2(node_params.cloud_qos),
-                    )
-                    .unwrap(),
-                Some(qos_to_ros2(node_params.cloud_qos)),
+        let cloud_subscriber = {
+            let name = ros2_client::Name::new(
+                &split_namespace_topic(&node_params.cloud_src_topic).0,
+                split_namespace_topic(&node_params.cloud_src_topic)
+                    .1
+                    .trim_start_matches("/"),
             )
             .unwrap();
+            let qos = qos_to_ros2(node_params.cloud_qos);
+            let message_type = if laser_scan {
+                "LaserScan"
+            } else {
+                "PointCloud2"
+            };
+            let topic = node
+                .create_topic(
+                    &name,
+                    ros2_client::MessageTypeName::new("sensor_msgs", message_type),
+                    &qos,
+                )
+                .unwrap();
+            if laser_scan {
+                Ros2CloudSubscriber::Scan(node.create_subscription(&topic, Some(qos)).unwrap())
+            } else {
+                Ros2CloudSubscriber::Cloud(node.create_subscription(&topic, Some(qos)).unwrap())
+            }
+        };
 
+        // A laser scan arrives already turned into a cloud.
         #[cfg(feature = "r2r")]
-        let cloud_subscriber = node
-            .subscribe::<PointCloud2>(&node_params.cloud_src_topic, node_params.cloud_qos.into())?;
+        let cloud_subscriber: futures_lite::stream::Boxed<PointCloud2> = if laser_scan {
+            node.subscribe::<r2r::sensor_msgs::msg::LaserScan>(
+                &node_params.cloud_src_topic,
+                node_params.cloud_qos.into(),
+            )?
+            .filter_map(|scan| {
+                let header = laser_scan_header(
+                    scan.header.stamp.sec,
+                    scan.header.stamp.nanosec,
+                    &scan.header.frame_id,
+                );
+                laser_scan_cloud(&laser_scan_view!(scan), header)
+                    .map(impl_r2r::from_pointcloud2_msg)
+                    .inspect_err(|e| error!("{e}"))
+                    .ok()
+            })
+            .boxed()
+        } else {
+            node.subscribe::<PointCloud2>(
+                &node_params.cloud_src_topic,
+                node_params.cloud_qos.into(),
+            )?
+            .boxed()
+        };
 
         #[cfg(feature = "mt_pubsub")]
         let mut cloud_subscriber = rt.block_on(mt_cloud_subscriber(node, node_params))?;
@@ -1464,10 +1687,23 @@ impl SyncNode {
                 "Creating Hiroz cloud subscriber: topic={}, qos={:?}",
                 node_params.cloud_src_topic, node_params.cloud_qos
             );
-            node.create_sub::<PointCloud2>(&node_params.cloud_src_topic)
-                .with_qos(qos_to_hiroz(node_params.cloud_qos))
-                .build()
-                .map_err(|e| anyhow!("Failed to create Hiroz cloud subscriber: {e}"))?
+            if laser_scan {
+                HirozCloudSubscriber::Scan(
+                    node.create_sub::<hiroz_msgs::sensor_msgs::LaserScan>(
+                        &node_params.cloud_src_topic,
+                    )
+                    .with_qos(qos_to_hiroz(node_params.cloud_qos))
+                    .build()
+                    .map_err(|e| anyhow!("Failed to create Hiroz laser scan subscriber: {e}"))?,
+                )
+            } else {
+                HirozCloudSubscriber::Cloud(
+                    node.create_sub::<PointCloud2>(&node_params.cloud_src_topic)
+                        .with_qos(qos_to_hiroz(node_params.cloud_qos))
+                        .build()
+                        .map_err(|e| anyhow!("Failed to create Hiroz cloud subscriber: {e}"))?,
+                )
+            }
         };
 
         #[cfg(feature = "r2r")]
@@ -1559,7 +1795,7 @@ impl SyncNode {
                         error!("Could not read cloud: {e}");
                         std::thread::sleep(std::time::Duration::from_millis(1));
                     }
-                    Ok(Some((msg, _msg_info))) => {
+                    Ok(Some(msg)) => {
                         // error!("received cloud message");
                         // TODO if config says we are system time, we can also the source timestamp of dds
                         /*if let Some(source_timestamp) = msg_info.source_timestamp() {

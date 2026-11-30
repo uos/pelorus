@@ -179,6 +179,8 @@ pub(super) struct RawStandstill {
 
 #[derive(Deserialize)]
 pub(super) struct RawImu {
+    #[serde(deserialize_with = "name_planarleveling")]
+    pub(super) planar_leveling: PlanarLeveling,
     pub(super) standstill: RawStandstill,
     pub(super) ahrs_filtering: RawImuAhrsFiltering,
     pub(super) calibration: RawImuCalibration,
@@ -262,7 +264,7 @@ pub(super) struct RawLidar {
     pub(super) covariance: f64,
     pub(super) driver: RawLidarDriver,
     pub(super) qos: RawImuQos,
-    #[serde(deserialize_with = "name_pointcloudmode")]
+    #[serde(deserialize_with = "name_lidarsubscribermode")]
     pub(super) subscriber_mode: PointCloudMode,
     pub(super) topic: String,
     #[serde(deserialize_with = "name_lidarvendor")]
@@ -539,6 +541,22 @@ named!(name_pointcloudmode, PointCloudMode, {
     V0 => PointCloudMode::Compressed,
     #[serde(rename = "pointcloud2")]
     V1 => PointCloudMode::PointCloud2,
+});
+
+named!(name_planarleveling, PlanarLeveling, {
+    #[serde(rename = "start")]
+    V0 => PlanarLeveling::Start,
+    #[serde(rename = "disable")]
+    V1 => PlanarLeveling::Disable,
+});
+
+named!(name_lidarsubscribermode, PointCloudMode, {
+    #[serde(rename = "compressed")]
+    V0 => PointCloudMode::Compressed,
+    #[serde(rename = "pointcloud2")]
+    V1 => PointCloudMode::PointCloud2,
+    #[serde(rename = "laserscan")]
+    V2 => PointCloudMode::LaserScan,
 });
 
 named!(name_lidarvendor, LidarVendor, {

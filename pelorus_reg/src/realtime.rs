@@ -44,6 +44,7 @@ struct CorrectedSnapshot {
     anchor: nalgebra::Vector3<f64>,
     extrinsic_est: bool,
     initialized: bool,
+    planar: Option<crate::eqf::Planar>,
     last_time: pelorus_core::Stamp,
     context: ImuPredictionContext,
     /// The computation frame the state is in.
@@ -155,6 +156,7 @@ impl RealtimePredictorHandle {
             anchor: registration.ekf.anchor,
             extrinsic_est: registration.ekf.extrinsic_est,
             initialized: registration.ekf.initialized,
+            planar: registration.ekf.planar,
             last_time: registration.ekf.last_time,
             context: registration.imu_processing.prediction_context(),
             origin: registration.origin,
@@ -372,6 +374,7 @@ impl WorkerState {
         self.ekf.anchor = snapshot.anchor;
         self.ekf.extrinsic_est = snapshot.extrinsic_est;
         self.ekf.initialized = snapshot.initialized;
+        self.ekf.planar = snapshot.planar;
         self.ekf.last_time = snapshot.last_time;
         self.imu.restore_prediction_context(&snapshot.context);
         self.seeded = snapshot.context.ekf_inited;
@@ -486,6 +489,7 @@ mod tests {
             anchor: ekf.anchor,
             extrinsic_est: false,
             initialized: true,
+            planar: None,
             last_time: pelorus_core::Stamp::from_secs(1.0),
             context: ImuPredictionContext {
                 last_imu: imu.clone(),

@@ -119,6 +119,7 @@ impl RegistrationState {
         // the covariance stays as it is.
         self.ekf.state.pos -= metres;
         self.ekf.anchor -= metres;
+        self.ekf.shift_planar(&metres);
         self.imu_processing.shift(&metres);
         self.map.shift_origin(cells);
         for (axis, cells) in shift.iter().enumerate() {
@@ -1304,6 +1305,17 @@ impl crate::Registration for RegistrationState {
         self.base_to_lidar = base_to_lidar;
         self.ekf.base_to_lidar = base_to_lidar;
         self.imu_processing.set_base_to_lidar(&base_to_lidar);
+        // The world frame starts as the base frame, so the scan plane's normal
+        // in it is the lidar's z axis seen from the base.
+        if let Some(planar) = self.ekf.planar {
+            debug_assert!(
+                !self.ekf.initialized,
+                "the base frame of a planar lidar is set before the filter starts"
+            );
+            let up = base_to_lidar.rotation * Vector3::z();
+            self.ekf.planar = Some(crate::eqf::Planar::new(up, planar.leveling()));
+            self.map.set_planar(up.cast());
+        }
     }
 }
 

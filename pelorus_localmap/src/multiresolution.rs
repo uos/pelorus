@@ -428,6 +428,8 @@ pub(crate) struct MultiResolutionMap {
     sensitivity: f32,
     // A metric thickness limit, independent of the selected support scale.
     max_thickness: f32,
+    /// Normal of the scan plane of a planar lidar, see [`crate::IVoxHashMap::set_planar`].
+    planar_up: Option<Vector3<f32>>,
 }
 
 /// Borrowed moments and original grid keys for one level of the map pyramid.
@@ -477,7 +479,12 @@ impl MultiResolutionMap {
             }),
             sensitivity,
             max_thickness: resolution * 0.15,
+            planar_up: None,
         }
+    }
+
+    pub fn set_planar(&mut self, up: Option<Vector3<f32>>) {
+        self.planar_up = up;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -610,6 +617,9 @@ impl MultiResolutionMap {
         if !distribution.covariance.iter().all(|v| v.is_finite()) {
             return None;
         }
+        if let Some(up) = &self.planar_up {
+            return self.fit_line(distribution, level, up);
+        }
         let (eigenvalues, eigenvectors) = plane_eigen(distribution.covariance);
         let [small, middle, large] = [0, 1, 2];
         let thickness = eigenvalues[small].max(0.0);
@@ -637,6 +647,32 @@ impl MultiResolutionMap {
             mean: distribution.mean,
             tangents,
             extents,
+        })
+    }
+
+    /// A line within the scan plane, as the plane through it that stands
+    /// perpendicular to the scan plane.
+    fn fit_line(
+        &self,
+        distribution: VoxelDistribution,
+        level: u8,
+        up: &Vector3<f32>,
+    ) -> Option<PlaneMatch> {
+        let (normal, direction, along, across) = crate::planar_line(&distribution.covariance, up)?;
+        if along < 1e-4 {
+            return None;
+        }
+        if across > self.max_thickness.powi(2) || across > 0.1 * along {
+            return None;
+        }
+        let d = -normal.dot(&distribution.mean.coords);
+        Some(PlaneMatch {
+            plane: [normal.x, normal.y, normal.z, d],
+            level,
+            mean: distribution.mean,
+            // Bounded along the line only. Across the scan plane the cell bounds it.
+            tangents: [*up, direction],
+            extents: [f32::MAX, 3.0 * along.sqrt() + self.levels[0].resolution],
         })
     }
 
@@ -673,6 +709,53 @@ impl MultiResolutionMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wall crossed by a planar lidar: points on a line within the scan plane.
+    fn wall_line() -> Vec<PointXYZIT> {
+        let direction = Vector3::new(0.8_f32, 0.6, 0.0);
+        (0..400)
+            .map(|i| {
+                let t = i as f32 * 0.02 - 4.0;
+                // A slight scatter across the line, as range noise.
+                let across = if i % 2 == 0 { 0.004 } else { -0.004 };
+                PointXYZIT {
+                    x: 1.0 + direction.x * t - direction.y * across,
+                    y: 2.0 + direction.y * t + direction.x * across,
+                    z: 0.0,
+                    ..Default::default()
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn planar_lidar_matches_a_line_as_an_upright_plane() {
+        let mut map = MultiResolutionMap::new(0.5, 2048, 0.01);
+        map.set_planar(Some(Vector3::z()));
+        map.add(&wall_line(), &Isometry3::identity(), 0);
+        let query = Point3::new(
+            1.0 + 0.8 * 0.53 + 0.6 * 0.05,
+            2.0 + 0.6 * 0.53 - 0.8 * 0.05,
+            0.0,
+        );
+        let plane = map.query(&query).expect("a line match").plane;
+        let normal = Vector3::new(plane[0], plane[1], plane[2]);
+        assert!(
+            normal.z.abs() < 1e-4,
+            "normal {normal:?} leaves the scan plane"
+        );
+        assert!((normal.dot(&Vector3::new(-0.6, 0.8, 0.0)).abs() - 1.0).abs() < 1e-3);
+        // The signed distance of the query is its 5 cm offset from the line.
+        let distance = normal.dot(&query.coords) + plane[3];
+        assert!((distance.abs() - 0.05).abs() < 0.01, "distance {distance}");
+    }
+
+    #[test]
+    fn line_has_no_plane_without_the_planar_fit() {
+        let mut map = MultiResolutionMap::new(0.5, 2048, 0.01);
+        map.add(&wall_line(), &Isometry3::identity(), 0);
+        assert!(map.query(&Point3::new(1.0, 2.0, 0.0)).is_none());
+    }
 
     #[test]
     fn sparse_plane_fixtures_select_each_pyramid_level() {

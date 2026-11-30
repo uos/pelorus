@@ -8,7 +8,7 @@ use crate::{
     registration::{RegistrationSettings, RegistrationState},
 };
 use either::Either;
-use nalgebra::{Isometry3, Translation3};
+use nalgebra::{Isometry3, Translation3, Vector3};
 #[cfg(feature = "threads")]
 use pelorus_core::SyncProcessedCloud;
 use pelorus_core::{
@@ -51,6 +51,12 @@ impl Pipeline {
         if config.map_multiresolution {
             ivox.enable_multiresolution(config.map_capacity, config.dist_update_sensitivity);
         }
+        if config.lidar_planar {
+            // The world frame starts as the base frame, so the scan plane's
+            // normal in it is the lidar's z axis seen from the base.
+            let up = config.base_to_lidar.rotation * Vector3::z();
+            ivox.set_planar(up.cast());
+        }
 
         let mut map = RegistrationState::new(
             ivox,
@@ -72,6 +78,12 @@ impl Pipeline {
             },
             None,
         );
+        if config.lidar_planar {
+            map.ekf.planar = Some(crate::eqf::Planar::new(
+                config.base_to_lidar.rotation * Vector3::z(),
+                config.imu_params.planar_leveling,
+            ));
+        }
 
         if config.imu_params.lidar_only {
             let synthetic = crate::lidar_only::SyntheticImu::new(

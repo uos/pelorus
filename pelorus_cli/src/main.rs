@@ -2135,7 +2135,9 @@ fn lio_with_ready_signal(
             PointCloudMode::Compressed => pelorus_protocol::CloudEncoding::CompressedPointCloud2,
             #[cfg(not(feature = "compressed-pointcloud"))]
             PointCloudMode::Compressed => pelorus_protocol::CloudEncoding::BASELINE,
-            PointCloudMode::PointCloud2 => pelorus_protocol::CloudEncoding::PointCloud2,
+            PointCloudMode::PointCloud2 | PointCloudMode::LaserScan => {
+                pelorus_protocol::CloudEncoding::PointCloud2
+            }
         };
         let state = Arc::new(std::sync::Mutex::new(
             pelorus_protocol::DownstreamGate::new(preferred_cloud_encoding),
@@ -5000,7 +5002,14 @@ fn build_offline_minot_config(
     imu_topic: &str,
     lidar_only: bool,
 ) -> String {
-    build_offline_minot_config_with_topics(bagfile_path, lidar_topic, imu_topic, lidar_only, &[])
+    build_offline_minot_config_with_topics(
+        bagfile_path,
+        lidar_topic,
+        "Cloud",
+        imu_topic,
+        lidar_only,
+        &[],
+    )
 }
 
 /// [`build_offline_minot_config`] plus extra bag topics.
@@ -5012,6 +5021,7 @@ fn build_offline_minot_config(
 fn build_offline_minot_config_with_topics(
     bagfile_path: &str,
     lidar_topic: &str,
+    lidar_type: &str,
     imu_topic: &str,
     lidar_only: bool,
     forwarded: &[ForwardedTopic],
@@ -5053,7 +5063,7 @@ _bag.{{
   cloud.{{
     _topic = "{lidar_topic}"
     _short = "l"
-    _type = Cloud
+    _type = {lidar_type}
   }}{tf_sensors}{extra_sensors}
 }}
 _start_locked = false
@@ -5075,7 +5085,7 @@ _bag.{{
   cloud.{{
     _topic = "{lidar_topic}"
     _short = "l"
-    _type = Cloud
+    _type = {lidar_type}
   }}
   imu.{{
     _topic = "{imu_topic}"
@@ -5157,6 +5167,7 @@ mod offline_minot_config_tests {
             let config = build_offline_minot_config_with_topics(
                 "/tmp/input.mcap",
                 "/lidar/points",
+                "Cloud",
                 "/imu/data",
                 lidar_only,
                 &forwarded,
@@ -5184,6 +5195,7 @@ mod offline_minot_config_tests {
                 build_offline_minot_config_with_topics(
                     "/tmp/input.mcap",
                     "/lidar/points",
+                    "Cloud",
                     "/imu/data",
                     lidar_only,
                     &[]
@@ -5626,9 +5638,15 @@ fn main() -> Result<(), Box<dyn CoreError>> {
             let bagfile_label = bagfile_path.clone();
             shared_stats.set_bagfile(bagfile_label);
 
+            // Minot sends a laser scan as such, Pelorus turns it into points.
+            let lidar_type = match config.sync_node_params.cloud_subscriber_mode {
+                PointCloudMode::LaserScan => "LaserScan",
+                _ => "Cloud",
+            };
             let mt_content = build_offline_minot_config_with_topics(
                 &bagfile_path,
                 lidar_topic,
+                lidar_type,
                 imu_topic,
                 config.imu_params.lidar_only,
                 &offline_args.forward_topics,

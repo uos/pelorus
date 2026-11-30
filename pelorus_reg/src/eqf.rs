@@ -29,7 +29,7 @@ use log::{error, warn};
 use nalgebra::ComplexField;
 use nalgebra::{DMatrix, Vector3}; // Keep Vector3 for sophus_lie interface
 use pelorus_core::{
-    KinematicModel, OdomMsg, Stamp, log_debouncer::should_log_once_default,
+    KinematicModel, OdomMsg, PlanarLeveling, Stamp, log_debouncer::should_log_once_default,
     timing::RuntimeEvaluator,
 };
 
@@ -414,6 +414,60 @@ pub struct Eqf {
     pub h_x: Mat<Real>, // measurement Jacobian matrix (m x 12, sparse - only first 12 cols non-zero)
     pub k_h: Mat<Real>, // K * H (24 x 24)
     pub base_to_lidar: nalgebra::Isometry3<Real>,
+    /// Set for a planar lidar: the filter then estimates only the pose within
+    /// the scan plane.
+    pub planar: Option<Planar>,
+}
+
+/// The motion a planar lidar can correct: position and velocity within the
+/// scan plane and the rotation about its normal. Everything else the filter
+/// keeps fixed, so nothing it cannot correct is left to drift.
+#[derive(Clone, Copy, Debug)]
+pub struct Planar {
+    /// Normal of the scan plane in the world frame.
+    pub up: Vector3<Real>,
+    /// Height of the IMU along `up`, taken from the first projected state.
+    height: Option<Real>,
+    /// Turns the IMU's readings so that the gravity it measured at the start
+    /// lies along the scan plane's normal. A level platform has gravity along
+    /// the normal, so this removes the tilt the IMU is mounted with. Taken
+    /// from the first projected state.
+    level: Option<nalgebra::Matrix3<Real>>,
+    /// Level the IMU at the start. Otherwise the readings stay as the
+    /// configured extrinsic has them.
+    level_at_start: bool,
+}
+
+impl Planar {
+    pub fn new(up: Vector3<Real>, leveling: PlanarLeveling) -> Self {
+        Self {
+            up: up.normalize(),
+            height: None,
+            level: None,
+            level_at_start: leveling == PlanarLeveling::Start,
+        }
+    }
+
+    pub fn leveling(&self) -> PlanarLeveling {
+        if self.level_at_start {
+            PlanarLeveling::Start
+        } else {
+            PlanarLeveling::Disable
+        }
+    }
+
+    /// Whether the IMU is leveled with the gravity of the startup window.
+    pub fn levels_at_start(&self) -> bool {
+        self.level_at_start
+    }
+
+    /// An IMU reading turned by the mounting tilt.
+    fn leveled(&self, v: Vector3<Real>) -> Vector3<Real> {
+        match &self.level {
+            Some(level) => level * v,
+            None => v,
+        }
+    }
 }
 
 /// Which states a scalar constraint may correct.
@@ -629,6 +683,7 @@ impl Eqf {
             state: StateIKFom::new(g),
             cov: Mat::<Real>::identity(24, 24),
             initialized: false,
+            planar: None,
             anchor: Vector3::zeros(),
             extrinsic_est: false,
             last_time: Stamp::ZERO,
@@ -669,6 +724,112 @@ impl Eqf {
     }
 
     pub fn predict(&mut self, dt: Real, q: &Mat<Real>, i_in: &InputIKFom) {
+        // The first projection levels the IMU, which the first input needs.
+        if self
+            .planar
+            .as_ref()
+            .is_some_and(|planar| planar.level.is_none())
+        {
+            self.project_planar();
+        }
+        let planar_input;
+        let i_in = match &self.planar {
+            Some(planar) => {
+                planar_input = self.planar_input(planar, i_in);
+                &planar_input
+            }
+            None => i_in,
+        };
+        self.predict_unrestricted(dt, q, i_in);
+        self.project_planar();
+    }
+
+    /// The IMU input restricted to the scan plane: the rotation rate about its
+    /// normal and the acceleration within it.
+    fn planar_input(&self, planar: &Planar, i_in: &InputIKFom) -> InputIKFom {
+        let rot = self.state.rot.matrix();
+        let up_imu = rot.transpose() * planar.up;
+        let gyro =
+            self.state.bg + up_imu * up_imu.dot(&(planar.leveled(i_in.gyro) - self.state.bg));
+        // Along the normal, the specific force that cancels gravity, so that the
+        // velocity stays within the plane.
+        let hold = self.state.ba - rot.transpose() * self.state.grav;
+        let measured = planar.leveled(i_in.acc) - hold;
+        let acc = hold + measured - up_imu * up_imu.dot(&measured);
+        InputIKFom::new(acc, gyro)
+    }
+
+    /// Moves the state onto the scan plane and removes the uncertainty of
+    /// everything a planar lidar cannot correct.
+    pub fn project_planar(&mut self) {
+        let Some(planar) = self.planar.as_mut() else {
+            return;
+        };
+        if !self.initialized {
+            return;
+        }
+        let up = planar.up;
+        let height = *planar.height.get_or_insert(up.dot(&self.state.pos));
+        if planar.level.is_none() {
+            // The gravity the IMU measured at the start, against the normal as
+            // the IMU sees it. From here on gravity lies along the normal.
+            let rot_t = self.state.rot.matrix().transpose();
+            let measured_up = -(rot_t * self.state.grav);
+            let level = nalgebra::Rotation3::rotation_between(&measured_up, &(rot_t * up))
+                .filter(|_| planar.level_at_start)
+                .map_or_else(nalgebra::Matrix3::identity, |r| r.into_inner());
+            planar.level = Some(level);
+            self.state.grav = -up * self.state.grav.norm();
+        }
+
+        // Turn the lidar's z axis back onto the scan plane normal. This keeps
+        // the rotation about the normal and removes roll and pitch.
+        let lidar_up = self.state.rot.matrix() * self.state.offset_r_l_i.matrix() * Vector3::z();
+        let axis = lidar_up.cross(&up);
+        let sin = axis.norm();
+        if sin > 1e-12 {
+            let angle = nalgebra::RealField::atan2(sin, lidar_up.dot(&up));
+            self.state.rot = SO3::exp(axis / sin * angle).group_mul(self.state.rot);
+        }
+        let in_plane = |v: Vector3<Real>| v - up * up.dot(&v);
+        self.state.pos = in_plane(self.state.pos) + up * height;
+        self.state.vel = in_plane(self.state.vel);
+        let rot = self.state.rot.matrix();
+        self.state.bg = rot.transpose() * (up * up.dot(&(rot * self.state.bg)));
+        self.state.ba = rot.transpose() * in_plane(rot * self.state.ba);
+
+        // The same restriction on the error coordinates, which are all in the
+        // world frame: P = T P T^T.
+        let mut t = Mat::<Real>::zeros(24, 24);
+        let normal = up * up.transpose();
+        let plane = nalgebra::Matrix3::identity() - normal;
+        let mut block = |start: usize, m: &nalgebra::Matrix3<Real>| {
+            for r in 0..3 {
+                for c in 0..3 {
+                    t[(start + r, start + c)] = m[(r, c)];
+                }
+            }
+        };
+        block(0, &plane);
+        block(3, &normal);
+        block(6, &nalgebra::Matrix3::identity());
+        block(9, &nalgebra::Matrix3::identity());
+        block(12, &plane);
+        block(15, &normal);
+        block(18, &plane);
+        self.cov = &t * &self.cov * t.transpose();
+    }
+
+    /// Follows a move of the computation frame by `metres`.
+    pub fn shift_planar(&mut self, metres: &Vector3<Real>) {
+        if let Some(planar) = self.planar.as_mut()
+            && let Some(height) = planar.height.as_mut()
+        {
+            *height -= planar.up.dot(metres);
+        }
+    }
+
+    fn predict_unrestricted(&mut self, dt: Real, q: &Mat<Real>, i_in: &InputIKFom) {
         self.last_time = self.last_time.add_secs(dt);
 
         let f = get_f(&self.state, i_in);
@@ -1043,6 +1204,15 @@ impl Eqf {
             }
         };
 
+        // A planar filter only knows the rotation about the scan plane's normal.
+        let gyro_measurement = match &self.planar {
+            Some(planar) => {
+                let up_imu = r_iw * planar.up;
+                up_imu * up_imu.dot(&planar.leveled(gyro_measurement))
+            }
+            None => gyro_measurement,
+        };
+
         // Velocity of reference point in Base frame
         // v_ref_base = R_BI * ( R_WI^T * v_i_world + omega_i_imu x p_i_ref )
         let v_ref_base = r_bi * (r_iw * v_i_world + gyro_measurement.cross(&p_i_ref));
@@ -1065,7 +1235,11 @@ impl Eqf {
                     Gain::LockPose,
                 );
 
-                // vertical (z) constraint
+                // vertical (z) constraint. A planar filter holds the vertical
+                // velocity at zero already.
+                if self.planar.is_some() {
+                    return;
+                }
                 let mut h_vert = Col::<Real>::zeros(24);
                 // Jacobian H = d(v_ref_base.z) / d(v_i_world) = e_z^T * R_BI * R_WI^T = row 2 of R_BW
                 for j in 0..3 {
@@ -1080,7 +1254,11 @@ impl Eqf {
                 );
             }
             KinematicModel::Holonomic2D => {
-                // Only vertical (z) constraint: robot stays on ground
+                // Only vertical (z) constraint: robot stays on ground. A planar
+                // filter holds the vertical velocity at zero already.
+                if self.planar.is_some() {
+                    return;
+                }
                 let mut h_vert = Col::<Real>::zeros(24);
                 for j in 0..3 {
                     h_vert[12 + j] = r_bw[(2, j)];
@@ -1349,6 +1527,7 @@ impl Eqf {
             &self.anchor,
         );
         self.reset_covariance_after_update(&state_propagated, &dx_total);
+        self.project_planar();
         eval.stop("ekf_correct/cov").unwrap();
     }
 }
@@ -1377,6 +1556,93 @@ mod tests {
         let mut filter = Eqf::new(9.81, Isometry3::identity());
         filter.initialized = true;
         filter
+    }
+
+    #[test]
+    fn planar_filter_keeps_only_the_motion_in_the_scan_plane() {
+        {
+            let mut filter = initialized_filter();
+            filter.planar = Some(Planar::new(Vector3::z(), PlanarLeveling::Start));
+            filter.state.pos = Vector3::new(1.0, 2.0, 0.5);
+            let q = Mat::<Real>::identity(12, 12) * faer::Scale(real(0.01));
+            // Rotation about a tilted axis, and a vertical acceleration on top of gravity.
+            let input = InputIKFom {
+                acc: Vector3::new(1.0, 0.5, 9.81 + 2.0),
+                gyro: Vector3::new(0.3, -0.2, 0.5),
+            };
+            let dt: Real = 0.01;
+            for _ in 0..100 {
+                filter.predict(dt, &q, &input);
+            }
+            let up = filter.state.rot.matrix() * Vector3::z();
+            assert!((up - Vector3::z()).norm() < 1e-9, "tilted to {up:?}");
+            let yaw = filter.state.rot.matrix()[(1, 0)].atan2(filter.state.rot.matrix()[(0, 0)]);
+            assert!((yaw - 0.5).abs() < 1e-6, "yaw {yaw}");
+            assert!((filter.state.pos.z - 0.5).abs() < 1e-9);
+            assert!(filter.state.vel.z.abs() < 1e-9);
+            // The horizontal acceleration moves it within the plane.
+            assert!(filter.state.vel.norm() > 0.5);
+            // Height, roll, pitch and vertical velocity carry no uncertainty.
+            for i in [2, 3, 4, 14] {
+                for j in 0..24 {
+                    assert!(filter.cov[(i, j)].abs() < 1e-12, "cov[({i}, {j})]");
+                }
+            }
+            assert!(filter.cov[(5, 5)] > 0.0 && filter.cov[(0, 0)] > 0.0);
+        }
+    }
+
+    #[test]
+    fn planar_filter_ignores_the_tilt_the_imu_is_mounted_with() {
+        let mut filter = initialized_filter();
+        filter.planar = Some(Planar::new(Vector3::z(), PlanarLeveling::Start));
+        // The IMU sits tilted by 3 degrees on a level platform that turns in place.
+        let imu_up =
+            nalgebra::Rotation3::from_axis_angle(&Vector3::x_axis(), real(3.0_f64.to_radians()))
+                * Vector3::z();
+        filter.state.grav = -imu_up * 9.81;
+        let q = Mat::<Real>::identity(12, 12) * faer::Scale(real(1e-6));
+        let input = InputIKFom {
+            acc: imu_up * 9.81,
+            gyro: imu_up,
+        };
+        for _ in 0..300 {
+            filter.predict(0.01, &q, &input);
+        }
+        // Without the leveling, gravity's share in the tilted plane would
+        // accelerate it by about 0.5 m/s^2 once it has turned.
+        assert!(
+            filter.state.vel.norm() < 1e-6,
+            "velocity {:?}",
+            filter.state.vel
+        );
+        let yaw = filter.state.rot.matrix()[(1, 0)].atan2(filter.state.rot.matrix()[(0, 0)]);
+        assert!((yaw - 3.0).abs() < 1e-3, "yaw {yaw}");
+    }
+
+    #[test]
+    fn disabled_planar_leveling_keeps_the_configured_tilt() {
+        let mut filter = initialized_filter();
+        filter.planar = Some(Planar::new(Vector3::z(), PlanarLeveling::Disable));
+        // The same tilted IMU as above, turning in place.
+        let imu_up =
+            nalgebra::Rotation3::from_axis_angle(&Vector3::x_axis(), real(3.0_f64.to_radians()))
+                * Vector3::z();
+        filter.state.grav = -imu_up * 9.81;
+        let q = Mat::<Real>::identity(12, 12) * faer::Scale(real(1e-6));
+        let input = InputIKFom {
+            acc: imu_up * 9.81,
+            gyro: imu_up,
+        };
+        for _ in 0..300 {
+            filter.predict(0.01, &q, &input);
+        }
+        // Not leveled, gravity's share in the tilted plane moves it.
+        assert!(
+            filter.state.vel.norm() > 0.1,
+            "velocity {:?}",
+            filter.state.vel
+        );
     }
 
     #[test]

@@ -13,8 +13,8 @@ use crate::{
     ImuConfigParameter, ImuDriverConfig, ImuDriverType, ImuParameters, KinematicModel,
     LidarDriverConfig, LidarDriverType, LidarVendor, LioConfig, MadgwickSetting, McapConfig,
     OdometryRate, OusterConfig, OusterTimestampMode, PassthroughFilterParameters, Pipelining,
-    PointCloudMode, PreprocessingBackend, Qos, Reliability, RerunConfig, RerunMapConfig,
-    RobosenseConfig, RobosenseModel, RobosenseTimestampMode, SensorDriverConfig,
+    PlanarLeveling, PointCloudMode, PreprocessingBackend, Qos, Reliability, RerunConfig,
+    RerunMapConfig, RobosenseConfig, RobosenseModel, RobosenseTimestampMode, SensorDriverConfig,
     SyncNodeParameters, SyncParameters, VelodyneConfig, VelodyneModel, VelodyneTimestampMode,
     XsensConfig, XsensTimestampMode,
 };
@@ -519,6 +519,13 @@ fn ast_to_config_inner(
             startup_timeout_secs: ouster.timestamp.startup_timeout,
         },
     };
+    // A laser scan is planar, and Pelorus turns it into a cloud in Ouster layout.
+    let planar = matches!(lidar.subscriber_mode, PointCloudMode::LaserScan);
+    let lidar_vendor = if planar {
+        LidarVendor::Ouster
+    } else {
+        lidar.vendor
+    };
     let kinematic_model = match wheel.kinematic_model {
         KinematicModel::Ackermann { .. } => KinematicModel::Ackermann {
             imu_to_rear_axle: wheel.ackermann.imu_to_rear_axle.cast(),
@@ -559,6 +566,7 @@ fn ast_to_config_inner(
         cov_gyr_bias: Vector3::repeat(real(imu.covariance_gyroscope_bias)),
         cov_acc_bias: Vector3::repeat(real(imu.covariance_acceleration_bias)),
         kinematic_constraint_std: real(wheel.kinematic_constraint_std),
+        planar_leveling: imu.planar_leveling,
         kinematic_model,
         wheel_odom_cov_override: wheel.covariance.map(real),
         standstill: crate::StandstillParameters {
@@ -675,6 +683,7 @@ fn ast_to_config_inner(
         map_resolution: real(map.resolution.value),
         map_capacity: map.capacity,
         map_multiresolution: map.resolution.r#type,
+        lidar_planar: planar,
         dist_update_sensitivity: map.distribution_update_sensitivity,
         ekf_max_iterations: registration.max_iter,
         correspondence_searches: registration.correspondence_searches,
@@ -694,7 +703,7 @@ fn ast_to_config_inner(
         )
         .cast(),
         base_to_lidar_tf_override: output.base_link.from_lidar_transform.use_tf_tree,
-        cpu_only: parallelism.cpu_only,
+        cpu_only: parallelism.cpu_only || planar,
         sync_node_params: SyncNodeParameters {
             wheel_qos: wheel.qos.reliability,
             wheel_src_topic: wheel.topic,
@@ -712,7 +721,7 @@ fn ast_to_config_inner(
         sync_params: SyncParameters {
             lidar_scan_stride: lidar.scan_stride.max(1),
             lidar_scan_warmup: lidar.scan_warmup,
-            lidar_vendor: lidar.vendor,
+            lidar_vendor,
             imu_lidar_tf_override: imu.from_lidar_transform.use_tf_tree && !imu.lidar_only,
             map_frame: output.global_frame,
             imu: imu_sync_params,
@@ -721,7 +730,7 @@ fn ast_to_config_inner(
                     * map.resolution.value) as f32,
                 bypass_output_downsample: preprocessing.downsample.bypass_output_downsample,
                 point_skip: preprocessing.downsample.point_skip,
-                backend: if parallelism.cpu_only {
+                backend: if parallelism.cpu_only || planar {
                     PreprocessingBackend::Cpu
                 } else {
                     preprocessing.downsample.backend

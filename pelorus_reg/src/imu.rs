@@ -293,6 +293,13 @@ impl ImuProcessing {
             warn!(
                 "IMU startup is not quiet; keeping zero gyro-bias prior instead of treating rotation as bias"
             );
+            // 2D mode keeps the gravity of this window as level for the whole
+            // run, so a moving start tilts it for good.
+            if ekf.planar.is_some_and(|planar| planar.levels_at_start()) {
+                warn!(
+                    "The IMU was not at rest during imu.initial_setup. 2D mode levels the IMU with the gravity of this window for the whole run. Let the platform stand still for longer at startup, or set imu.planar_leveling = Disable if the recording starts in motion."
+                );
+            }
         }
         ekf.state.offset_t_l_i = self.lidar_to_imu_t;
         ekf.state.offset_r_l_i = SO3::try_from_mat(&self.lidar_to_imu_r).unwrap();

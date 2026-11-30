@@ -102,6 +102,27 @@ pub struct RawPointCloud<'a> {
     pub is_dense: bool,
 }
 
+/// A 2D laser scan for [`Handle::add_laser_scan`], with the fields of a
+/// `sensor_msgs/LaserScan`. The timestamp marks the first beam.
+pub struct LaserScan<'a> {
+    pub timestamp_sec: i32,
+    pub timestamp_nanosec: u32,
+    pub angle_min: f32,
+    pub angle_increment: f32,
+    /// Seconds from one beam to the next, as in `sensor_msgs/LaserScan`. Each
+    /// point is deskewed with its beam's time. Negative lists the beams
+    /// backwards in time, zero takes the beam time from `scan_time` and the
+    /// angle step.
+    pub time_increment: f32,
+    /// Seconds per revolution.
+    pub scan_time: f32,
+    pub range_min: f32,
+    pub range_max: f32,
+    pub ranges: &'a [f32],
+    /// One per range, or empty.
+    pub intensities: &'a [f32],
+}
+
 /// An IMU measurement for [`Handle::add_imu`].
 ///
 /// All covariance arrays are row-major.
@@ -317,6 +338,41 @@ fn xyzit_cloud_msg(sec: i32, nanosec: u32, points: &[[f32; 5]]) -> PointCloud2Ms
         let p = points[i];
         (p[0], p[1], p[2], p[3], p[4] as u32)
     })
+}
+
+fn laser_scan_cloud_msg(scan: &LaserScan<'_>) -> PointCloud2Msg {
+    let view = pelorus_core::LaserScanView {
+        angle_min: scan.angle_min,
+        angle_increment: scan.angle_increment,
+        time_increment: scan.time_increment,
+        scan_time: scan.scan_time,
+        range_min: scan.range_min,
+        range_max: scan.range_max,
+        ranges: scan.ranges,
+        intensities: scan.intensities,
+    };
+    let points = pelorus_core::laser_scan_points(&view);
+    let (sec, nanosec) = pelorus_core::shift_stamp(
+        scan.timestamp_sec,
+        scan.timestamp_nanosec,
+        pelorus_core::laser_scan_start(&view),
+    );
+    build_cloud_msg(sec, nanosec, points.len(), |i| {
+        let p = points[i];
+        (p.x, p.y, p.z, p.intensity, p.t)
+    })
+}
+
+/// A laser scan needs the 2D mode its configuration selects.
+fn require_planar(planar: bool) -> Result<(), Error> {
+    if planar {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(
+            "Laser scans need lidar.subscriber_mode = LaserScan in the configuration"
+        )
+        .into())
+    }
 }
 
 fn xyzt_cloud_msg(sec: i32, nanosec: u32, points: &[[f32; 4]]) -> PointCloud2Msg {
@@ -572,6 +628,8 @@ pub struct Handle {
     callback: SharedOdometryCallback,
     processing: Option<thread::JoinHandle<()>>,
     shutdown: Arc<AtomicBool>,
+    /// The configuration selects 2D mode, which laser scans need.
+    planar: bool,
 }
 
 #[cfg(feature = "threads")]
@@ -596,6 +654,7 @@ impl Handle {
     ) -> Result<Self, Error> {
         let (config, pipeline) =
             prepare_config(load_config(config_path)?, device_specific_pointcloud2);
+        let planar = config.lidar_planar;
         let admission = ScanAdmission::new(
             (!config.imu_params.lidar_only).then(|| pipeline.build_init_callback()),
             config.sync_node_params.imu_predictor_init_time_sec,
@@ -633,6 +692,7 @@ impl Handle {
             callback,
             processing: Some(processing),
             shutdown,
+            planar,
         })
     }
 
@@ -714,6 +774,16 @@ impl Handle {
         points: &[[f32; 4]],
     ) -> Result<u64, Error> {
         self.send_cloud(xyzt_cloud_msg(timestamp_sec, timestamp_nanosec, points))
+    }
+
+    /// Add a 2D laser scan. The configuration has to set
+    /// `lidar.subscriber_mode = LaserScan`, which makes Pelorus estimate the
+    /// position and heading within the scan plane.
+    ///
+    /// Returns the scan ID assigned to this scan, or `0` for a dropped scan.
+    pub fn add_laser_scan(&self, scan: LaserScan<'_>) -> Result<u64, Error> {
+        require_planar(self.planar)?;
+        self.send_cloud(laser_scan_cloud_msg(&scan))
     }
 
     /// Add a raw PointCloud2-formatted point cloud.
@@ -1103,6 +1173,12 @@ impl Odometer {
         points: &[[f32; 4]],
     ) -> u64 {
         self.add_cloud(xyzt_cloud_msg(timestamp_sec, timestamp_nanosec, points))
+    }
+
+    /// Add a 2D laser scan. See [`Handle::add_laser_scan`].
+    pub fn add_laser_scan(&mut self, scan: LaserScan<'_>) -> Result<u64, Error> {
+        require_planar(self.config().lidar_planar)?;
+        Ok(self.add_cloud(laser_scan_cloud_msg(&scan)))
     }
 
     /// Add a raw PointCloud2-formatted point cloud. See

@@ -410,11 +410,14 @@ lidar {
   # selects an in-process driver.
   topic = "/ouster/points"
 
-  # PointCloud2 | Compressed
-  # Selects the input message type when using mt_pubsub. Compressed requires the
-  # default-enabled `compressed-pointcloud` Cargo feature. Other communication
-  # backends always subscribe to PointCloud2.
-  # @enum compressed, pointcloud2
+  # PointCloud2 | Compressed | LaserScan
+  # The input message type. PointCloud2 and Compressed carry a 3D cloud, and
+  # Compressed requires mt_pubsub and the default-enabled `compressed-pointcloud`
+  # Cargo feature. LaserScan reads a 2D scanner's sensor_msgs/msg/LaserScan.
+  # Pelorus then estimates only the position and heading within the scan plane
+  # and keeps height and tilt at their start values, so the platform has to stay
+  # level. vendor is ignored and registration runs on the CPU.
+  # @enum compressed, pointcloud2, laserscan
   # @enum_case insensitive
   subscriber_mode = PointCloud2
 
@@ -548,6 +551,17 @@ imu {
   # stationarity or distinguish a slow steady turn from sensor bias.
   # @type time
   initial_setup = 100ms
+
+  # Start | Disable
+  # With a 2D scanner (lidar.subscriber_mode = LaserScan), how the IMU is
+  # leveled, so that the tilt it is mounted with does not leak gravity into the
+  # motion. Start takes the gravity measured during initial_setup as level,
+  # which needs the platform to stand still and level then, and warns if it
+  # did not. Disable leaves the tilt to the configured lidar-to-IMU rotation,
+  # for recordings that start in motion.
+  # @enum start, disable
+  # @enum_case insensitive
+  planar_leveling = Start
 
   # @recommended
   from_lidar_transform {
@@ -746,10 +760,12 @@ wheel {
   # carried in the Odometry message is used instead.
   # covariance = 0.001
 
-  # Standard deviation of the kinematic constraints applied during undistortion.
+  # Standard deviation, in m/s, of the sideways and vertical speed the platform
+  # still has at its reference point under kinematic_model. Tyres slip and
+  # suspensions move, so a car reaches about 0.1 m/s even at its rear axle.
   # Lower values constrain harder.
   # @type number
-  kinematic_constraint_std = 0.001
+  kinematic_constraint_std = 0.1
 
   # @recommended
   # Full3D | Differential | Holonomic2D | Ackermann

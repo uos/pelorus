@@ -70,6 +70,10 @@ pub struct ImuParameters {
     pub kinematic_constraint_std: Real,
     pub kinematic_model: KinematicModel,
     pub wheel_odom_cov_override: Option<Real>,
+    /// With a 2D scanner, whether the IMU is leveled with the gravity it
+    /// measured during the startup window.
+    #[serde(default)]
+    pub planar_leveling: PlanarLeveling,
     /// Refine the configured lidar-to-IMU extrinsic during filtering.
     pub estimate_extrinsic_online: bool,
     /// Ignore the IMU and propagate at a constant twist instead.
@@ -130,12 +134,24 @@ impl Default for ImuParameters {
             initial_rotation_lidar_to_imu: Matrix3::identity(),
             estimate_extrinsic_online: false,
             lidar_only: false,
-            kinematic_constraint_std: 0.05,
+            kinematic_constraint_std: 0.1,
             kinematic_model: KinematicModel::Differential,
             wheel_odom_cov_override: None,
+            planar_leveling: PlanarLeveling::Start,
             standstill: StandstillParameters::default(),
         }
     }
+}
+
+/// How a 2D scanner's IMU is leveled, so that the tilt it is mounted with
+/// does not leak gravity into the motion.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Copy, Serialize, Deserialize)]
+pub enum PlanarLeveling {
+    /// With the gravity measured during the startup window, taken as level.
+    #[default]
+    Start,
+    /// Not at all. The configured lidar-to-IMU rotation alone tilts the IMU.
+    Disable,
 }
 
 #[derive(Clone, Debug, PartialEq, Copy, Serialize, Deserialize)]
@@ -269,6 +285,8 @@ pub enum PointCloudMode {
     Compressed,
     #[default]
     PointCloud2,
+    /// A 2D sensor_msgs/LaserScan, turned into a planar cloud. Input only.
+    LaserScan,
 }
 
 /// Controls which estimator updates are published as odometry.
@@ -411,6 +429,10 @@ pub struct LioConfig {
     /// Experimental CPU map with geometry-selected support at four resolutions.
     #[serde(default)]
     pub map_multiresolution: bool,
+    /// The lidar is a 2D scanner (lidar.subscriber_mode = LaserScan). The map
+    /// fits lines in its scan plane and the filter estimates the pose in it.
+    #[serde(default)]
+    pub lidar_planar: bool,
     pub imu_params: ImuParameters,
     pub lidar_odom_cov: Real,
     pub sync_params: SyncParameters,
