@@ -10,6 +10,7 @@ extern crate alloc;
 ))]
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
+#[cfg(any(feature = "rat", feature = "mt_pubsub"))]
 use anyhow::Context;
 #[allow(unused_imports)]
 use anyhow::Error;
@@ -5640,7 +5641,7 @@ fn main() -> Result<(), Box<dyn CoreError>> {
 
             // Minot sends a laser scan as such, Pelorus turns it into points.
             let lidar_type = match config.sync_node_params.cloud_subscriber_mode {
-                PointCloudMode::LaserScan => "LaserScan",
+                pelorus_core::PointCloudMode::LaserScan => "LaserScan",
                 _ => "Cloud",
             };
             let mt_content = build_offline_minot_config_with_topics(
