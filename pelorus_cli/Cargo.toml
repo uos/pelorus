@@ -42,7 +42,7 @@ r2r = { workspace = true, optional = true }
 mt_pubsub = { workspace = true, optional = true }
 mt_service = { workspace = true, optional = true }
 mt_log.workspace = true
-pelorus_protocol.workspace = true
+pelorus_protocol = { workspace = true, optional = true }
 hiroz = { workspace = true, optional = true }
 hiroz-msgs = { workspace = true, optional = true }
 hiroz-protocol = { workspace = true, optional = true }
@@ -52,7 +52,7 @@ mt_rat = { workspace = true, optional = true }
 rustc-hash = { workspace = true, features = ["std"] }
 ratslang.workspace = true
 petname.workspace = true
-colorous.workspace = true
+colorous = { workspace = true, optional = true }
 ratatui = { workspace = true, features = ["crossterm"] }
 pelorus_tui.workspace = true
 crossterm.workspace = true
@@ -118,6 +118,7 @@ mt_pubsub = [
   "dep:mt_service",
   "dep:tokio",
   "dep:ros2-interfaces-jazzy-rkyv",
+  "dep:pelorus_protocol",
   "pelorus_syncio/mt_pubsub",
 ]
 
@@ -201,7 +202,7 @@ large-processing-queue = [
 
 # Compile Rerun visualization support. Activate it at runtime with `output.rerun = true`.
 # Connection and map settings live under `output.rerun` in the config.
-rerun = ["dep:rerun", "pelorus_syncio/rerun"]
+rerun = ["dep:rerun", "dep:colorous", "pelorus_syncio/rerun"]
 
 # Skips publishing any visualizations that take too much compute resources (e.g. iterating a point cloud)
 no-viz = []
@@ -214,7 +215,7 @@ no-viz = []
 dev = ["offline", "rerun"]
 
 # Use variable syncing for triggers
-rat = ["dep:mt_rat", "dep:tokio", "dep:semver", "pelorus_syncio/rat"]
+rat = ["dep:mt_rat", "dep:tokio", "dep:semver", "dep:pelorus_protocol", "pelorus_syncio/rat"]
 
 # Use native ROS2 as pub/sub system
 ros2-client = ["dep:ros2-client", "pelorus_syncio/ros2-client"]
