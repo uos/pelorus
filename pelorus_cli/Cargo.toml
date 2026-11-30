@@ -231,7 +231,7 @@ ratslang.workspace = true
 [package.metadata.deb]
 name = "pelorus"
 maintainer = "stelzo <stelzo@steado.de>"
-depends = "minot (>= 0.15.2), minot (<< 0.16.0~), dedrunk, marina"
+depends = "minot (>= 0.16.0), minot (<< 0.17.0~), dedrunk, marina"
 section = "science"
 priority = "optional"
 assets = [["target/release/pelorus", "usr/bin/pelorus", "755"]]
@@ -243,7 +243,7 @@ assets = [
 ]
 
 [package.metadata.generate-rpm.requires]
-minot = ">= 0.15.2, < 0.16.0"
+minot = ">= 0.16.0, < 0.17.0"
 
 [package.metadata.multivers.x86_64]
 cpus = [
