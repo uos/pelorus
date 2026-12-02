@@ -11,41 +11,28 @@ use serde::{Deserialize, Serialize};
 use crate::Real;
 
 /// How parallel work runs. See `adaptive_execution`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExecutionPolicy {
-    #[default]
     Auto,
     SingleCore,
     Rayon,
 }
 
 #[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    PartialOrd,
-    Ord,
-    Default,
-    serde::Serialize,
-    serde::Deserialize,
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
 pub enum MadgwickSetting {
     CreateOrientationOnly,
     FilterAccelerationOnly,
-    #[default]
     FilterAccelerationAndCreateOrientation,
     Disable,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, Copy)]
+#[derive(Debug, Clone, Serialize, Deserialize, Copy)]
 pub enum LidarVendor {
     Velodyne,
     Livox,
     LivoxMid360,
-    #[default]
     Ouster,
     /// microseconds?
     Robosense,
@@ -56,9 +43,6 @@ pub enum LidarVendor {
 }
 
 // const MAX_INI_COUNT: usize = 100; # unused, using time instead
-pub const COV_IMU_RAW_DEFAULT: Real = 0.001;
-pub const COV_IMU_BIAS_DEFAULT: Real = 0.0001;
-
 #[derive(Clone, Debug, Copy, Serialize, Deserialize)]
 pub struct ImuParameters {
     pub cov_acc: Vector3<Real>,
@@ -72,20 +56,18 @@ pub struct ImuParameters {
     pub wheel_odom_cov_override: Option<Real>,
     /// With a 2D scanner, whether the IMU is leveled with the gravity it
     /// measured during the startup window.
-    #[serde(default)]
     pub planar_leveling: PlanarLeveling,
     /// Refine the configured lidar-to-IMU extrinsic during filtering.
     pub estimate_extrinsic_online: bool,
     /// Ignore the IMU and propagate at a constant twist instead.
     pub lidar_only: bool,
     /// Zero-velocity updates while the platform stands still.
-    #[serde(default)]
     pub standstill: StandstillParameters,
 }
 
 /// When the platform counts as standing still, and what follows from it: a
 /// zero-velocity update of the filter and scans that coast on it.
-#[derive(Clone, Debug, Copy, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, Copy, Serialize, Deserialize)]
 pub struct StandstillParameters {
     pub enabled: bool,
     /// Length of the IMU window the detector judges, in seconds.
@@ -107,48 +89,11 @@ pub struct StandstillParameters {
     pub lidar_interval: Real,
 }
 
-impl Default for ImuParameters {
-    fn default() -> Self {
-        Self {
-            cov_acc: Vector3::new(
-                COV_IMU_RAW_DEFAULT,
-                COV_IMU_RAW_DEFAULT,
-                COV_IMU_RAW_DEFAULT,
-            ),
-            cov_gyr: Vector3::new(
-                COV_IMU_RAW_DEFAULT,
-                COV_IMU_RAW_DEFAULT,
-                COV_IMU_RAW_DEFAULT,
-            ),
-            cov_gyr_bias: Vector3::new(
-                COV_IMU_BIAS_DEFAULT,
-                COV_IMU_BIAS_DEFAULT,
-                COV_IMU_BIAS_DEFAULT,
-            ),
-            cov_acc_bias: Vector3::new(
-                COV_IMU_BIAS_DEFAULT,
-                COV_IMU_BIAS_DEFAULT,
-                COV_IMU_BIAS_DEFAULT,
-            ),
-            initial_translation_lidar_to_imu: Vector3::default(),
-            initial_rotation_lidar_to_imu: Matrix3::identity(),
-            estimate_extrinsic_online: false,
-            lidar_only: false,
-            kinematic_constraint_std: 0.1,
-            kinematic_model: KinematicModel::Differential,
-            wheel_odom_cov_override: None,
-            planar_leveling: PlanarLeveling::Start,
-            standstill: StandstillParameters::default(),
-        }
-    }
-}
-
 /// How a 2D scanner's IMU is leveled, so that the tilt it is mounted with
 /// does not leak gravity into the motion.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Copy, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Copy, Serialize, Deserialize)]
 pub enum PlanarLeveling {
     /// With the gravity measured during the startup window, taken as level.
-    #[default]
     Start,
     /// Not at all. The configured lidar-to-IMU rotation alone tilts the IMU.
     Disable,
@@ -166,11 +111,9 @@ pub enum KinematicModel {
     Ackermann { imu_to_rear_axle: Vector3<Real> },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncParameters {
-    #[serde(default)]
     pub lidar_scan_stride: usize,
-    #[serde(default)]
     pub lidar_scan_warmup: usize,
     pub imu: ImuConfigParameter,
     pub downsample: DownsampleParameters,
@@ -190,7 +133,7 @@ pub struct SyncParameters {
     pub parallelism_execution_policy: ExecutionPolicy,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImuCalibrationParameters {
     pub imu_intrinsics_calib_file_path: Option<String>,
     pub imu_calibrate_gyros: bool,
@@ -205,7 +148,7 @@ pub struct UndistortParameters {
     pub lidar_to_imu: Isometry3<Real>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownsampleParameters {
     pub voxel_size: f32,
     pub bypass_output_downsample: bool,
@@ -213,14 +156,13 @@ pub struct DownsampleParameters {
     pub backend: PreprocessingBackend,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Copy, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Copy, Serialize, Deserialize)]
 pub enum PreprocessingBackend {
     Cpu,
-    #[default]
     Backend,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImuConfigParameter {
     pub gravity: Real,
     pub imu_lidar_tf_override: bool,
@@ -228,7 +170,7 @@ pub struct ImuConfigParameter {
     pub calibration: ImuCalibrationParameters,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PassthroughFilterParameters {
     pub min: Vector3<f32>,
     pub max: Vector3<f32>,
@@ -249,7 +191,7 @@ pub struct PassthroughFilterParameters {
     pub invert_intensity: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncNodeParameters {
     pub wheel_src_topic: String,
     pub cloud_src_topic: String,
@@ -290,10 +232,9 @@ pub enum PointCloudMode {
 }
 
 /// Controls which estimator updates are published as odometry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OdometryRate {
     /// Publish only lidar-corrected states (legacy behavior).
-    #[default]
     Lidar,
     /// Publish live IMU predictions and lidar-corrected states.
     ImuAndLidar,
@@ -305,16 +246,6 @@ pub struct RerunConfig {
     pub enabled: bool,
     pub server_addr: String,
     pub map: RerunMapConfig,
-}
-
-impl Default for RerunConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            server_addr: String::from("127.0.0.1:9876"),
-            map: RerunMapConfig::default(),
-        }
-    }
 }
 
 /// Settings for the MCAP/ROS 2 bag output, not the live pub/sub topics.
@@ -338,7 +269,7 @@ pub struct McapConfig {
 
 /// Files Pelorus writes while it runs. `None` writes nothing; an empty path
 /// is named after the current time.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExportConfig {
     pub trajectory: Option<String>,
     pub latency: Option<String>,
@@ -356,30 +287,6 @@ pub struct OfflineConfig {
     pub cache_stream: bool,
 }
 
-impl Default for OfflineConfig {
-    fn default() -> Self {
-        Self {
-            keep_open: false,
-            open_router: false,
-            cache_stream: true,
-        }
-    }
-}
-
-impl Default for McapConfig {
-    fn default() -> Self {
-        Self {
-            cloud_topic: String::from("/registered"),
-            odom_topic: String::from("/odom"),
-            path_topic: String::from("/path"),
-            tf_topic: String::from("/tf"),
-            file: None,
-            rosbag_dir: None,
-            rosbag_metadata: None,
-        }
-    }
-}
-
 /// Settings for the periodic map snapshot sent to Rerun.
 /// Renders one ellipsoid per voxel, colored by its relevance score.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -389,22 +296,11 @@ pub struct RerunMapConfig {
     pub visual_scale: f32,
 }
 
-impl Default for RerunMapConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            publish_interval_sec: 1.0,
-            visual_scale: 3.0,
-        }
-    }
-}
-
 /// How Pelorus spreads its work over threads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Pipelining {
     /// Input, preprocessing, synchronization and registration run on their own
     /// threads, so consecutive scans overlap.
-    #[default]
     Pipelined,
     /// One thread receives the input in arrival order and processes each scan
     /// before it takes the next message.
@@ -412,7 +308,7 @@ pub enum Pipelining {
 }
 
 /// Top-level configuration used by both the binary and the FFI layer.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LioConfig {
     pub sensor_drivers: SensorDriverConfig,
     pub show_tui: bool,
@@ -427,11 +323,9 @@ pub struct LioConfig {
     pub map_resolution: Real,
     pub map_capacity: usize,
     /// Experimental CPU map with geometry-selected support at four resolutions.
-    #[serde(default)]
     pub map_multiresolution: bool,
     /// The lidar is a 2D scanner (lidar.subscriber_mode = LaserScan). The map
     /// fits lines in its scan plane and the filter estimates the pose in it.
-    #[serde(default)]
     pub lidar_planar: bool,
     pub imu_params: ImuParameters,
     pub lidar_odom_cov: Real,
@@ -455,24 +349,22 @@ pub struct LioConfig {
     pub pipelining: Pipelining,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SensorDriverConfig {
     pub lidar: LidarDriverConfig,
     pub imu: ImuDriverConfig,
     pub ouster: OusterConfig,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum LidarDriverType {
-    #[default]
     Disabled,
     Velodyne,
     Ouster,
     Robosense,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ImuDriverType {
-    #[default]
     Disabled,
     Xsens,
     Ouster,
@@ -520,13 +412,13 @@ pub enum CoordinateSystem {
     Nwu,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LidarDriverConfig {
     pub driver_type: LidarDriverType,
     pub velodyne: VelodyneConfig,
     pub robosense: RobosenseConfig,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ImuDriverConfig {
     pub driver_type: ImuDriverType,
     pub xsens: XsensConfig,
@@ -545,23 +437,6 @@ pub struct VelodyneConfig {
     pub max_host_skew_secs: f64,
     pub startup_timeout_secs: f64,
 }
-impl Default for VelodyneConfig {
-    fn default() -> Self {
-        Self {
-            model: VelodyneModel::Vlp32c,
-            bind_address: "0.0.0.0".into(),
-            data_port: 2368,
-            position_port: 8308,
-            device_ip: None,
-            frame_id: "velodyne".into(),
-            cut_angle_rad: 0.0,
-            timestamp_mode: VelodyneTimestampMode::Sensor,
-            allow_host_hour_anchor: true,
-            max_host_skew_secs: 0.020,
-            startup_timeout_secs: 15.0,
-        }
-    }
-}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct XsensConfig {
     pub port: String,
@@ -573,21 +448,6 @@ pub struct XsensConfig {
     pub timestamp_mode: XsensTimestampMode,
     pub max_host_skew_secs: f64,
     pub startup_timeout_secs: f64,
-}
-impl Default for XsensConfig {
-    fn default() -> Self {
-        Self {
-            port: "/dev/ttyUSB0".into(),
-            baudrate: 115200,
-            frame_id: "imu".into(),
-            output_rate: 400,
-            coordinate_system: CoordinateSystem::Enu,
-            configure_device: true,
-            timestamp_mode: XsensTimestampMode::Utc,
-            max_host_skew_secs: 0.020,
-            startup_timeout_secs: 15.0,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -601,21 +461,6 @@ pub struct RobosenseConfig {
     pub timestamp_mode: RobosenseTimestampMode,
     pub max_host_skew_secs: f64,
     pub startup_timeout_secs: f64,
-}
-impl Default for RobosenseConfig {
-    fn default() -> Self {
-        Self {
-            model: RobosenseModel::M1,
-            bind_address: "0.0.0.0".into(),
-            msop_port: 6699,
-            difop_port: 7788,
-            device_ip: None,
-            frame_id: "rslidar".into(),
-            timestamp_mode: RobosenseTimestampMode::Sensor,
-            max_host_skew_secs: 0.020,
-            startup_timeout_secs: 15.0,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -631,21 +476,4 @@ pub struct OusterConfig {
     pub timestamp_mode: OusterTimestampMode,
     pub max_host_skew_secs: f64,
     pub startup_timeout_secs: f64,
-}
-impl Default for OusterConfig {
-    fn default() -> Self {
-        Self {
-            hostname: "os.local".into(),
-            metadata_path: None,
-            bind_address: "0.0.0.0".into(),
-            lidar_port: 7502,
-            imu_port: 7503,
-            device_ip: None,
-            lidar_frame_id: "os_sensor".into(),
-            imu_frame_id: "os_imu".into(),
-            timestamp_mode: OusterTimestampMode::Ptp,
-            max_host_skew_secs: 0.020,
-            startup_timeout_secs: 15.0,
-        }
-    }
 }

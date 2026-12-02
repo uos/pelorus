@@ -52,16 +52,21 @@ pub struct RegistrationSettings {
 }
 
 impl RegistrationSettings {
-    /// Settings with the default adaptive execution policy.
+    /// The given filter settings, with everything else from `default.rl`.
     pub fn new(gravity: Real, laser_point_noise_cov: Real, ekf_max_iterations: usize) -> Self {
+        let defaults = pelorus_core::LioConfig::defaults();
         Self {
             gravity,
             laser_point_noise_cov,
             ekf_max_iterations,
-            correspondence_searches: 1,
-            parallelism_decision_threshold_stddevs: 2.0,
-            parallelism_decision_samples_per_mode: 20,
-            parallelism_execution_policy: pelorus_core::adaptive_execution::ExecutionPolicy::Auto,
+            correspondence_searches: defaults.correspondence_searches,
+            parallelism_decision_threshold_stddevs: defaults
+                .sync_params
+                .parallelism_decision_threshold_stddevs,
+            parallelism_decision_samples_per_mode: defaults
+                .sync_params
+                .parallelism_decision_samples_per_mode,
+            parallelism_execution_policy: defaults.sync_params.parallelism_execution_policy,
         }
     }
 }

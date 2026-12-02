@@ -5,8 +5,8 @@ use log::warn;
 use nalgebra::*;
 use pelorus_core::log_debouncer::should_log_once_default;
 use pelorus_core::{
-    COV_IMU_BIAS_DEFAULT, COV_IMU_RAW_DEFAULT, ImuMsg, ImuParameters, KinematicModel, PointXYZIT,
-    Stamp, adaptive_execution::ExecutionMode, double,
+    ImuMsg, ImuParameters, KinematicModel, PointXYZIT, Stamp, adaptive_execution::ExecutionMode,
+    double,
 };
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;
@@ -64,18 +64,11 @@ pub(crate) struct ImuPredictionContext {
 
 impl Default for ImuProcessing {
     fn default() -> Self {
+        let params = ImuParameters::default();
         Self {
             ekf_inited: false,
-            cov_acc: Vector3::new(
-                COV_IMU_RAW_DEFAULT,
-                COV_IMU_RAW_DEFAULT,
-                COV_IMU_RAW_DEFAULT,
-            ),
-            cov_gyr: Vector3::new(
-                COV_IMU_RAW_DEFAULT,
-                COV_IMU_RAW_DEFAULT,
-                COV_IMU_RAW_DEFAULT,
-            ),
+            cov_acc: params.cov_acc,
+            cov_gyr: params.cov_gyr,
             last_imu: crate::ImuMsg::default(),
             mean_acc: Vector3::zeros(),
             mean_gyr: Vector3::zeros(),
@@ -88,16 +81,8 @@ impl Default for ImuProcessing {
             ekf_cov_acc: Matrix3::zeros(),
             ekf_cov_gyr: Matrix3::zeros(),
             wheel_odom_cov_override: None,
-            cov_acc_bias: Vector3::new(
-                COV_IMU_BIAS_DEFAULT,
-                COV_IMU_BIAS_DEFAULT,
-                COV_IMU_BIAS_DEFAULT,
-            ),
-            cov_gyr_bias: Vector3::new(
-                COV_IMU_BIAS_DEFAULT,
-                COV_IMU_BIAS_DEFAULT,
-                COV_IMU_BIAS_DEFAULT,
-            ),
+            cov_acc_bias: params.cov_acc_bias,
+            cov_gyr_bias: params.cov_gyr_bias,
             angvel_last: Vector3::zeros(),
             acc_s_last: Vector3::zeros(),
             imu_state: crate::eqf::StateIKFom::default(),

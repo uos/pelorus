@@ -589,7 +589,7 @@ fn ast_to_config_inner(
             imu_intrinsics_calib_file_path: imu.calibration.parameter_file,
             time_offset: real(imu.calibration.time_offset),
         },
-        ..Default::default()
+        imu_lidar_tf_override: imu.from_lidar_transform.use_tf_tree && !imu.lidar_only,
     };
     let terminal = output.terminal;
     let debug_fps = if terminal.debug {

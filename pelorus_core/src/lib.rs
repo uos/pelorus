@@ -16,6 +16,7 @@ pub mod adaptive_execution;
 pub mod clock;
 #[cfg(feature = "std")]
 pub mod config;
+mod defaults;
 pub mod lie;
 pub mod math;
 pub mod settings;
