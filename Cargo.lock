@@ -3831,7 +3831,7 @@ dependencies = [
 
 [[package]]
 name = "libpelorus-dev"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "libredox"
@@ -5262,7 +5262,7 @@ checksum = "7011d97b484a5ebdc4b1fdb3b12d5e4bbbea56e9d22b688f2e79e04b65a7d8a6"
 
 [[package]]
 name = "pelorus_c"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cbindgen",
  "log",
@@ -5271,7 +5271,7 @@ dependencies = [
 
 [[package]]
 name = "pelorus_cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "cdr",
@@ -5326,7 +5326,7 @@ dependencies = [
 
 [[package]]
 name = "pelorus_core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -5347,7 +5347,7 @@ dependencies = [
 
 [[package]]
 name = "pelorus_cuda"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bindgen 0.73.2",
  "libc",
@@ -5361,14 +5361,14 @@ dependencies = [
 
 [[package]]
 name = "pelorus_docs"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ratslang",
 ]
 
 [[package]]
 name = "pelorus_drivers"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "log",
@@ -5383,11 +5383,11 @@ dependencies = [
 
 [[package]]
 name = "pelorus_glim_odometry"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "pelorus_leszy_qemu"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "critical-section",
  "pelorus_core",
@@ -5399,7 +5399,7 @@ dependencies = [
 
 [[package]]
 name = "pelorus_localmap"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "hashbrown 0.17.2",
@@ -5417,7 +5417,7 @@ dependencies = [
 
 [[package]]
 name = "pelorus_metal"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "libc",
@@ -5433,7 +5433,7 @@ dependencies = [
 
 [[package]]
 name = "pelorus_nostd_check"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cdr",
  "cloudini",
@@ -5450,7 +5450,7 @@ dependencies = [
 
 [[package]]
 name = "pelorus_nostd_probe"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "pelorus_sdk",
  "postcard",
@@ -5458,7 +5458,7 @@ dependencies = [
 
 [[package]]
 name = "pelorus_protocol"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rkyv",
  "serde",
@@ -5466,7 +5466,7 @@ dependencies = [
 
 [[package]]
 name = "pelorus_py"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "env_logger",
  "log",
@@ -5480,7 +5480,7 @@ dependencies = [
 
 [[package]]
 name = "pelorus_reg"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "either",
@@ -5504,7 +5504,7 @@ dependencies = [
 
 [[package]]
 name = "pelorus_sdk"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "cdr",
@@ -5524,7 +5524,7 @@ dependencies = [
 
 [[package]]
 name = "pelorus_sync"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "either",
@@ -5544,7 +5544,7 @@ dependencies = [
 
 [[package]]
 name = "pelorus_syncio"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "cloudini",
@@ -5576,7 +5576,7 @@ dependencies = [
 
 [[package]]
 name = "pelorus_tui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "mt_log",
  "pelorus_core",
@@ -5585,7 +5585,7 @@ dependencies = [
 
 [[package]]
 name = "pelorus_vulkan"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ash",
  "bytemuck",
@@ -5601,7 +5601,7 @@ dependencies = [
 
 [[package]]
 name = "pelorus_wasm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -5623,7 +5623,7 @@ dependencies = [
 
 [[package]]
 name = "pelorus_web"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "console_error_panic_hook",
  "js-sys",
@@ -5638,7 +5638,7 @@ dependencies = [
 
 [[package]]
 name = "pelorus_wgpu"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "bytemuck",
