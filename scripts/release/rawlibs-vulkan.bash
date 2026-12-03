@@ -62,7 +62,7 @@ toml set "$updatetoml" 'package.metadata.deb.name' "$DEB_NAME" >"$tmp"
 mv "$tmp" "$updatetoml"
 tmp=$(mktemp)
 toml set "$updatetoml" 'package.metadata.deb.depends' \
-  'minot (>= 0.16.0), minot (<< 0.17.0~), libvulkan1' >"$tmp"
+  'minot (>= 0.17.0), minot (<< 0.18.0~), libvulkan1' >"$tmp"
 mv "$tmp" "$updatetoml"
 
 cargo deb --package pelorus_cli --features vulkan,rerun

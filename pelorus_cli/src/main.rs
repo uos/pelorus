@@ -3003,7 +3003,7 @@ fn lio_with_ready_signal(
     #[cfg(feature = "mt_pubsub")]
     let _sync_node_alive = sync_node.clone();
     #[cfg(feature = "mt_pubsub")]
-    let _node_alive = Arc::clone(&node);
+    let node_alive = Arc::clone(&node);
     #[cfg(feature = "mt_pubsub")]
     let _tf_broadcaster_alive = Arc::clone(&tf_broadcaster);
     #[cfg(feature = "mt_pubsub")]
@@ -4455,6 +4455,14 @@ fn lio_with_ready_signal(
         }
         while wait_for_shutdown && !shut_down() {
             std::thread::sleep(Duration::from_millis(100));
+        }
+        // A clean end closes the node so its peers do not count it as crashed.
+        // A failed run drops it instead, and its peers see the crash.
+        if processed.is_ok() {
+            finish_rt
+                .as_ref()
+                .expect("rt always exists with mt_pubsub feat")
+                .block_on(node_alive.close());
         }
         #[allow(
             clippy::needless_return,

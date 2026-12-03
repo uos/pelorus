@@ -307,6 +307,8 @@ pub fn run(config: LioConfig, options: RawOptions, shutdown: Arc<AtomicBool>) ->
 
     // Stop transport tasks before shutting down their runtime.
     drop(sink);
+    // Peers see a deliberate close and do not treat the node as crashed.
+    rt.block_on(node.close());
     drop(node);
     rt.shutdown_background();
 
