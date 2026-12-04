@@ -75,12 +75,159 @@ impl RegistrationSettings {
 /// frame follows it. An `f32` resolves 7.6 µm at this distance.
 pub const RECENTER_DISTANCE: Real = 64.0;
 
+#[cfg(any(
+    feature = "cuda",
+    feature = "metal",
+    feature = "vulkan",
+    feature = "webgpu"
+))]
+enum DeviceHeightGrid {
+    #[cfg(feature = "webgpu")]
+    WebGpu,
+    #[cfg(feature = "cuda")]
+    Cuda(pelorus_cuda::CudaHeightGrid),
+    #[cfg(feature = "metal")]
+    Metal(pelorus_metal::MetalHeightGrid),
+    #[cfg(feature = "vulkan")]
+    Vulkan(pelorus_vulkan::VulkanHeightGrid),
+}
+
+#[cfg(any(
+    feature = "cuda",
+    feature = "metal",
+    feature = "vulkan",
+    feature = "webgpu"
+))]
+impl DeviceHeightGrid {
+    fn update(
+        &mut self,
+        tiles: &[DeviceHeightTile],
+        points: &[DeviceHeightObservation],
+        scan: u32,
+        #[cfg(feature = "webgpu")] webgpu: Option<&mut pelorus_wgpu::Correspondence>,
+    ) -> anyhow::Result<()> {
+        match self {
+            #[cfg(feature = "webgpu")]
+            Self::WebGpu => webgpu
+                .ok_or_else(|| anyhow::anyhow!("WebGPU is disabled"))?
+                .update_height_grid(tiles, points, scan),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(grid) => {
+                grid.update(tiles, points, scan);
+                Ok(())
+            }
+            #[cfg(feature = "metal")]
+            Self::Metal(grid) => {
+                grid.update(tiles, points, scan);
+                Ok(())
+            }
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(grid) => {
+                grid.update(tiles, points, scan);
+                Ok(())
+            }
+        }
+    }
+
+    fn uses_host_queries(&self) -> bool {
+        match self {
+            #[cfg(feature = "webgpu")]
+            Self::WebGpu => false,
+            #[cfg(feature = "cuda")]
+            Self::Cuda(grid) => grid.uses_host_queries(),
+            #[cfg(feature = "metal")]
+            Self::Metal(grid) => grid.uses_host_queries(),
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(grid) => grid.uses_host_queries(),
+        }
+    }
+
+    async fn query(
+        &mut self,
+        queries: &[DeviceHeightQuery],
+        results: &mut Vec<[f32; 4]>,
+        #[cfg(feature = "webgpu")] webgpu: Option<&mut pelorus_wgpu::Correspondence>,
+    ) -> anyhow::Result<()> {
+        match self {
+            #[cfg(feature = "webgpu")]
+            Self::WebGpu => {
+                webgpu
+                    .ok_or_else(|| anyhow::anyhow!("WebGPU is disabled"))?
+                    .query_height_grid(queries, results)
+                    .await
+            }
+            #[cfg(feature = "cuda")]
+            Self::Cuda(grid) => {
+                grid.query(queries, results);
+                Ok(())
+            }
+            #[cfg(feature = "metal")]
+            Self::Metal(grid) => {
+                grid.query(queries, results);
+                Ok(())
+            }
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(grid) => {
+                grid.query(queries, results);
+                Ok(())
+            }
+        }
+    }
+
+    fn host_pixels(&mut self) -> Option<&[DeviceHeightPixel]> {
+        match self {
+            #[cfg(feature = "webgpu")]
+            Self::WebGpu => None,
+            #[cfg(feature = "cuda")]
+            Self::Cuda(grid) => grid.host_pixels(),
+            #[cfg(feature = "metal")]
+            Self::Metal(grid) => grid.host_pixels(),
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(grid) => grid.host_pixels(),
+        }
+    }
+}
+
 pub struct RegistrationState {
     /// Where the computation frame of the filter and the map sits in the world.
     pub origin: Origin,
     pub ekf: Eqf,
     pub imu_processing: ImuProcessing,
     pub map: IVoxHashMap,
+    height_grid: Option<HeightGridMap>,
+    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+    height_grid_backend: ActiveBackend,
+    #[cfg(any(
+        feature = "cuda",
+        feature = "metal",
+        feature = "vulkan",
+        feature = "webgpu"
+    ))]
+    device_height_grid: Option<DeviceHeightGrid>,
+    #[cfg(any(
+        feature = "cuda",
+        feature = "metal",
+        feature = "vulkan",
+        feature = "webgpu"
+    ))]
+    height_grid_tiles: Vec<DeviceHeightTile>,
+    #[cfg(any(
+        feature = "cuda",
+        feature = "metal",
+        feature = "vulkan",
+        feature = "webgpu"
+    ))]
+    height_grid_pixels: Vec<DeviceHeightObservation>,
+    #[cfg(all(
+        any(
+            feature = "cuda",
+            feature = "metal",
+            feature = "vulkan",
+            feature = "webgpu"
+        ),
+        feature = "rayon"
+    ))]
+    parallel_height_projection: bool,
     pub laser_point_noise_cov: Real,
     pub ekf_max_iterations: usize,
     pub correspondence_searches: usize,
@@ -96,6 +243,62 @@ pub struct RegistrationState {
 }
 
 impl RegistrationState {
+    #[cfg(feature = "webgpu")]
+    pub(crate) fn enable_webgpu_height_grid(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.height_grid
+                .as_ref()
+                .is_some_and(|grid| grid.tile_count() == 0),
+            "enable WebGPU height storage before processing scans"
+        );
+        anyhow::ensure!(
+            self.device_height_grid.is_none(),
+            "a native height backend is already active"
+        );
+        self.height_grid
+            .as_mut()
+            .unwrap()
+            .enable_device_host_fallback();
+        #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+        {
+            self.height_grid_backend = ActiveBackend::Cpu;
+        }
+        self.device_height_grid = Some(DeviceHeightGrid::WebGpu);
+        Ok(())
+    }
+
+    pub(crate) fn enable_height_grid(&mut self, config: &pelorus_core::LioConfig) {
+        self.height_grid = Some(HeightGridMap::new(
+            config.map_height_grid_informed_sampling,
+            config.map_height_grid_smooth_geometry,
+            config.map_height_grid_intensity_scale,
+        ));
+        #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+        {
+            self.height_grid_backend = ActiveBackend::detect(config);
+        }
+    }
+
+    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+    pub fn pending_height_grid_backend(&self) -> &ActiveBackend {
+        &self.height_grid_backend
+    }
+
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn uses_vulkan_height_grid(&self) -> bool {
+        matches!(self.height_grid_backend, ActiveBackend::Vulkan(_))
+            || matches!(self.device_height_grid, Some(DeviceHeightGrid::Vulkan(_)))
+    }
+
+    pub(crate) fn release_gpu_buffers(&mut self) {
+        self.planes_gpu_buffer = None;
+        #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+        {
+            self.device_height_grid = None;
+            self.height_grid_backend = ActiveBackend::Cpu;
+        }
+    }
+
     pub fn set_lidar_to_imu(&mut self, transform: Isometry3<Real>) {
         assert!(
             !self.ekf.initialized,
@@ -127,6 +330,9 @@ impl RegistrationState {
         self.ekf.shift_planar(&metres);
         self.imu_processing.shift(&metres);
         self.map.shift_origin(cells);
+        if let Some(grid) = &mut self.height_grid {
+            grid.shift(metres.cast());
+        }
         for (axis, cells) in shift.iter().enumerate() {
             self.origin.cells[axis] += cells;
         }
@@ -263,6 +469,41 @@ impl RegistrationState {
             ekf,
             imu_processing: ImuProcessing::new(imu_params, lidar_to_imu, base_to_lidar),
             map,
+            height_grid: None,
+            #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+            height_grid_backend: ActiveBackend::Cpu,
+            #[cfg(any(
+                feature = "cuda",
+                feature = "metal",
+                feature = "vulkan",
+                feature = "webgpu"
+            ))]
+            device_height_grid: None,
+            #[cfg(any(
+                feature = "cuda",
+                feature = "metal",
+                feature = "vulkan",
+                feature = "webgpu"
+            ))]
+            height_grid_tiles: Vec::new(),
+            #[cfg(any(
+                feature = "cuda",
+                feature = "metal",
+                feature = "vulkan",
+                feature = "webgpu"
+            ))]
+            height_grid_pixels: Vec::new(),
+            #[cfg(all(
+                any(
+                    feature = "cuda",
+                    feature = "metal",
+                    feature = "vulkan",
+                    feature = "webgpu"
+                ),
+                feature = "rayon"
+            ))]
+            parallel_height_projection: parallelism_execution_policy
+                != pelorus_core::adaptive_execution::ExecutionPolicy::SingleCore,
             laser_point_noise_cov,
             ekf_max_iterations,
             correspondence_searches,
@@ -320,8 +561,10 @@ impl RegistrationState {
     fn add_to_map(
         &mut self,
         cloud: &LocatedBufferView<PointXYZIT>,
+        full_cloud: Option<&[PointXYZIT]>,
         pose: Isometry3<Real>,
         scan_id: usize,
+        #[cfg(feature = "webgpu")] mut webgpu: Option<&mut pelorus_wgpu::Correspondence>,
     ) -> anyhow::Result<()> {
         #[allow(irrefutable_let_patterns)]
         let LocatedBufferView::Ram(cloud) = cloud else {
@@ -329,6 +572,56 @@ impl RegistrationState {
         };
 
         let mode = self.execution_mode(pelorus_core::adaptive_execution::HeavyPhase::MapUpdate);
+        #[cfg(any(
+            feature = "cuda",
+            feature = "metal",
+            feature = "vulkan",
+            feature = "webgpu"
+        ))]
+        let updated_device = if let (Some(grid), Some(device)) =
+            (&mut self.height_grid, &mut self.device_height_grid)
+        {
+            #[cfg(feature = "rayon")]
+            let parallel_projection = self.parallel_height_projection;
+            #[cfg(not(feature = "rayon"))]
+            let parallel_projection = false;
+            let scan = grid.stage_device_update(
+                full_cloud.unwrap_or(cloud),
+                &pose,
+                mode,
+                parallel_projection,
+                &mut self.height_grid_tiles,
+                &mut self.height_grid_pixels,
+            );
+            // The plane-map update can run while the device integrates the pixels.
+            if let Err(error) = device.update(
+                &self.height_grid_tiles,
+                &self.height_grid_pixels,
+                scan,
+                #[cfg(feature = "webgpu")]
+                webgpu.as_deref_mut(),
+            ) {
+                #[cfg(feature = "webgpu")]
+                if matches!(device, DeviceHeightGrid::WebGpu) {
+                    log::warn!("WebGPU height update disabled: {error:#}");
+                    self.device_height_grid = None;
+                } else {
+                    return Err(error);
+                }
+                #[cfg(not(feature = "webgpu"))]
+                return Err(error);
+            }
+            true
+        } else {
+            false
+        };
+        #[cfg(not(any(
+            feature = "cuda",
+            feature = "metal",
+            feature = "vulkan",
+            feature = "webgpu"
+        )))]
+        let updated_device = false;
         if let Some(normalized_duration) = self
             .map
             .add_with_execution_mode(cloud, &pose, scan_id, mode)
@@ -339,6 +632,9 @@ impl RegistrationState {
                 normalized_duration,
             );
         }
+        if !updated_device && let Some(grid) = &mut self.height_grid {
+            grid.update(full_cloud.unwrap_or(cloud), &pose, mode);
+        }
         Ok(())
     }
 
@@ -348,6 +644,9 @@ impl RegistrationState {
 
     pub fn clear_localmap(&mut self, backend: &ActiveBackend) {
         self.map.clear();
+        if let Some(grid) = &mut self.height_grid {
+            grid.clear();
+        }
         match backend {
             ActiveBackend::Cpu => {}
             #[cfg(feature = "cuda")]
@@ -503,8 +802,35 @@ impl RegistrationState {
         ready_for_next: Option<&dyn crate::ReadyForNext>,
         eval: &mut RuntimeEvaluator,
         backend: &ActiveBackend,
+        #[cfg(feature = "webgpu")] webgpu: Option<&mut pelorus_wgpu::Correspondence>,
+    ) -> anyhow::Result<Option<crate::CloudRegisterResult>> {
+        self.register_and_map_with_full_cloud(
+            scan,
+            None,
+            ready_for_next,
+            eval,
+            backend,
+            #[cfg(feature = "webgpu")]
+            webgpu,
+        )
+        .await
+    }
+
+    pub(crate) async fn register_and_map_with_full_cloud(
+        &mut self,
+        scan: crate::RegistrationScan<'_>,
+        full_cloud: Option<&[PointXYZIT]>,
+        ready_for_next: Option<&dyn crate::ReadyForNext>,
+        eval: &mut RuntimeEvaluator,
+        backend: &ActiveBackend,
         #[cfg(feature = "webgpu")] mut webgpu: Option<&mut pelorus_wgpu::Correspondence>,
     ) -> anyhow::Result<Option<crate::CloudRegisterResult>> {
+        #[cfg(feature = "webgpu")]
+        if matches!(self.device_height_grid, Some(DeviceHeightGrid::WebGpu))
+            && webgpu.as_ref().is_none_or(|gpu| gpu.failure().is_some())
+        {
+            self.device_height_grid = None;
+        }
         let crate::RegistrationScan {
             cloud,
             imu_transform,
@@ -512,6 +838,55 @@ impl RegistrationState {
             scan_id,
             map_only,
         } = scan;
+        #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+        {
+            let backend = ::core::mem::replace(&mut self.height_grid_backend, ActiveBackend::Cpu);
+            let host_queries = cloud.len() < 1536;
+            let device = match backend {
+                #[cfg(feature = "cuda")]
+                ActiveBackend::Cuda(stream) => {
+                    log::info!("Height grid: CUDA pixel storage, update and lookup");
+                    Some(DeviceHeightGrid::Cuda(pelorus_cuda::CudaHeightGrid::new(
+                        stream,
+                        host_queries,
+                    )))
+                }
+                #[cfg(feature = "metal")]
+                ActiveBackend::Metal(stream) => {
+                    // Shared-memory lookup avoids a GPU submission and wait on
+                    // every filter iteration while pixel updates remain on Metal.
+                    let host_queries = host_queries || stream.has_unified_memory();
+                    log::info!("Height grid: Metal pixel storage, update and lookup");
+                    Some(DeviceHeightGrid::Metal(
+                        pelorus_metal::MetalHeightGrid::new(stream, host_queries),
+                    ))
+                }
+                #[cfg(feature = "vulkan")]
+                ActiveBackend::Vulkan(stream) => {
+                    let grid = pelorus_vulkan::VulkanHeightGrid::with_stream(stream, host_queries)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("could not initialize Vulkan height grid")
+                        })?;
+                    log::info!("Height grid: Vulkan pixel storage, update and lookup");
+                    Some(DeviceHeightGrid::Vulkan(grid))
+                }
+                _ => None,
+            };
+            if let Some(device) = device {
+                if device.uses_host_queries() {
+                    log::info!("Height grid: mapped pixel lookup");
+                }
+                self.device_height_grid = Some(device);
+            }
+        }
+        let normalized_cloud = self.height_grid.as_ref().and_then(|grid| {
+            #[allow(irrefutable_let_patterns)]
+            let LocatedBufferView::Ram(points) = cloud else {
+                return None;
+            };
+            grid.normalize_scan_intensity(full_cloud.unwrap_or(points))
+        });
+        let full_cloud = normalized_cloud.as_deref().or(full_cloud);
         let eval_cb = Arc::new(RwLock::new(&mut *eval));
 
         let map_empty = match backend {
@@ -527,7 +902,14 @@ impl RegistrationState {
         if map_only {
             Self::ensure_cloud_matches_backend(backend, cloud)?;
             match backend {
-                ActiveBackend::Cpu => self.add_to_map(cloud, imu_transform, scan_id)?,
+                ActiveBackend::Cpu => self.add_to_map(
+                    cloud,
+                    full_cloud,
+                    imu_transform,
+                    scan_id,
+                    #[cfg(feature = "webgpu")]
+                    webgpu.as_deref_mut(),
+                )?,
                 #[cfg(feature = "cuda")]
                 ActiveBackend::Cuda(stream) => {
                     let LocatedBufferView::Cuda { buffer } = cloud else {
@@ -679,6 +1061,42 @@ impl RegistrationState {
             let planes_vulkan_counter_buffer_ptr =
                 ::core::ptr::addr_of_mut!(self.planes_vulkan_counter_buffer);
             let map_ptr = ::core::ptr::addr_of!(self.map);
+            let height_grid = self.height_grid.as_ref();
+            #[cfg(any(
+                feature = "cuda",
+                feature = "metal",
+                feature = "vulkan",
+                feature = "webgpu"
+            ))]
+            let mut device_grid = self.device_height_grid.as_mut();
+            #[cfg(any(
+                feature = "cuda",
+                feature = "metal",
+                feature = "vulkan",
+                feature = "webgpu"
+            ))]
+            let mut grid_queries = Vec::new();
+            #[cfg(any(
+                feature = "cuda",
+                feature = "metal",
+                feature = "vulkan",
+                feature = "webgpu"
+            ))]
+            let mut grid_results = Vec::new();
+            #[cfg(any(
+                feature = "cuda",
+                feature = "metal",
+                feature = "vulkan",
+                feature = "webgpu"
+            ))]
+            let mut grid_rows = Vec::new();
+            #[cfg(any(
+                feature = "cuda",
+                feature = "metal",
+                feature = "vulkan",
+                feature = "webgpu"
+            ))]
+            let mut grid_world_points = Vec::new();
             #[cfg(feature = "rayon")]
             let execution_planner = Arc::clone(&self.execution_planner);
 
@@ -695,12 +1113,13 @@ impl RegistrationState {
             self.ekf.set_anchor(anchor_pos);
             let anchor = self.ekf.anchor;
 
-            // The first iterations search correspondences, the later ones reuse
-            // the matches of the last search and only recompute the residuals.
+            // Later iterations reuse the coarse plane matches. Height residuals
+            // and gradients are evaluated at the current pose on every iteration.
             let correspondence_searches = self.correspondence_searches.max(1);
             let mut model_iteration = 0usize;
             // Whether a search of this scan left matches to reuse.
             let mut searched = false;
+            let mut fine_samples: Option<(Vec<PointXYZIT>, Vec<PointXYZIT>)> = None;
 
             #[cfg(feature = "webgpu")]
             if let Some(gpu) = webgpu.as_deref_mut() {
@@ -717,6 +1136,22 @@ impl RegistrationState {
                 }
             }
 
+            #[cfg(any(
+                feature = "cuda",
+                feature = "metal",
+                feature = "vulkan",
+                feature = "webgpu"
+            ))]
+            let mut height_query_error = None;
+            #[cfg(any(
+                feature = "cuda",
+                feature = "metal",
+                feature = "vulkan",
+                feature = "webgpu"
+            ))]
+            let height_error = &mut height_query_error;
+            #[cfg(feature = "webgpu")]
+            let mut gpu_for_correction = webgpu.as_deref_mut();
             let correction = self.ekf.correct_async(
                 self.laser_point_noise_cov,
                 lidar_timestamp,
@@ -745,7 +1180,7 @@ impl RegistrationState {
                     #[cfg(feature = "webgpu")]
                     let used_webgpu = if reuse {
                         false
-                    } else if let Some(gpu) = webgpu.as_deref_mut() {
+                    } else if let Some(gpu) = gpu_for_correction.as_deref_mut() {
                         let pose = Isometry3::from_parts(
                             Translation3::from(ekf_state.pos),
                             *ekf_state.rot.quaternion(),
@@ -761,7 +1196,10 @@ impl RegistrationState {
                             Err(error) => {
                                 log::warn!("WebGPU disabled; using CPU correspondences: {error:#}");
                                 gpu.disable(error);
-                                webgpu = None;
+                                gpu_for_correction = None;
+                                if matches!(device_grid, Some(DeviceHeightGrid::WebGpu)) {
+                                    device_grid = None;
+                                }
                                 false
                             }
                         }
@@ -1082,64 +1520,306 @@ impl RegistrationState {
 
                     eval_actual.start("ekf_correct/model/jacobian").unwrap();
 
-                    if planes.len() > h.nrows() {
-                        *h = faer::Col::<crate::eqf::Real>::zeros(cloud_len_alloc);
+                    let lidar_to_world = || {
+                        let imu_to_world = Isometry3::from_parts(
+                            Translation3::from(ekf_state.pos),
+                            *ekf_state.rot.quaternion(),
+                        );
+                        let lidar_to_imu = Isometry3::from_parts(
+                            Translation3::from(ekf_state.offset_t_l_i),
+                            *ekf_state.offset_r_l_i.quaternion(),
+                        );
+                        (imu_to_world * lidar_to_imu).cast::<f32>()
+                    };
+                    if fine_samples.is_none()
+                        && let Some(grid) = height_grid.filter(|g| g.uses_informed_sampling())
+                        && let LocatedBufferView::Ram(points) = cloud
+                    {
+                        let normals = planes.iter().fold(Matrix3::zeros(), |sum, point| {
+                            let normal =
+                                Vector3::new(point.normal_x, point.normal_y, point.normal_z);
+                            sum + normal * normal.transpose()
+                        });
+                        let eigen = SymmetricEigen::new(normals);
+                        let mut order = [0, 1, 2];
+                        order.sort_unstable_by(|&a, &b| {
+                            eigen.eigenvalues[a].total_cmp(&eigen.eigenvalues[b])
+                        });
+                        let weakest = eigen.eigenvectors.column(order[0]);
+                        let mut weak = weakest * weakest.transpose();
+                        if eigen.eigenvalues[order[1]] < 10.0 * eigen.eigenvalues[order[0]]
+                            && eigen.eigenvalues[order[1]] < 0.25 * eigen.eigenvalues[order[2]]
+                        {
+                            let second = eigen.eigenvectors.column(order[1]);
+                            weak += second * second.transpose();
+                        }
+                        fine_samples = Some(grid.sample_informed(
+                            full_cloud.unwrap_or(points),
+                            &lidar_to_world(),
+                            &weak,
+                        ));
                     }
-                    if planes.len() > h_x.nrows() {
-                        *h_x = faer::Mat::<crate::eqf::Real>::zeros(cloud_len_alloc, 12);
+                    let rows = planes.len()
+                        + fine_samples
+                            .as_ref()
+                            .map_or(0, |(geo, photo)| geo.len() + photo.len());
+                    if rows > h.nrows() {
+                        *h = faer::Col::<crate::eqf::Real>::zeros(cloud_len_alloc.max(rows));
+                    }
+                    if rows > h_x.nrows() {
+                        *h_x = faer::Mat::<crate::eqf::Real>::zeros(cloud_len_alloc.max(rows), 12);
                     }
 
-                    for (i, normal_point) in planes.iter().enumerate() {
+                    let mut write_measurement =
+                        |i: usize, p_world: Vector3<Real>, grad: Vector3<Real>, residual: Real| {
+                            // Anchor rotations near the robot to bound the moment arm.
+                            let a_vec = skew_symmetric_na(&(p_world - anchor)) * grad;
+                            for axis in 0..3 {
+                                h_x[(i, axis)] = grad[axis];
+                                h_x[(i, axis + 3)] = a_vec[axis];
+                                h_x[(i, axis + 6)] = if extrinsic_est { a_vec[axis] } else { 0.0 };
+                                h_x[(i, axis + 9)] = if extrinsic_est { grad[axis] } else { 0.0 };
+                            }
+                            h[i] = -residual;
+                        };
+                    let world_and_normal = |normal_point: &PointXYZINormal| {
                         let point_local = Vector3::new(
                             normal_point.x as Real,
                             normal_point.y as Real,
                             normal_point.z as Real,
                         );
-                        let norm = Vector3::new(
+                        let plane_normal = Vector3::new(
                             normal_point.normal_x as Real,
                             normal_point.normal_y as Real,
                             normal_point.normal_z as Real,
                         );
-                        let plane_d = normal_point.intensity as Real;
-
                         let p_imu =
                             ekf_state.offset_r_l_i.matrix() * point_local + ekf_state.offset_t_l_i;
 
                         let p_world = ekf_state.pose().transform(p_imu);
-                        let pd2 = norm.dot(&p_world) + plane_d;
-
-                        // Anchor the global rotation error near the robot to keep
-                        // the moment arm bounded by sensor range.
-                        let a_vec = skew_symmetric_na(&(p_world - anchor)) * norm;
-
-                        h_x[(i, 0)] = norm.x;
-                        h_x[(i, 1)] = norm.y;
-                        h_x[(i, 2)] = norm.z;
-
-                        h_x[(i, 3)] = a_vec.x;
-                        h_x[(i, 4)] = a_vec.y;
-                        h_x[(i, 5)] = a_vec.z;
-
-                        if extrinsic_est {
-                            h_x[(i, 6)] = a_vec.x;
-                            h_x[(i, 7)] = a_vec.y;
-                            h_x[(i, 8)] = a_vec.z;
-
-                            h_x[(i, 9)] = norm.x;
-                            h_x[(i, 10)] = norm.y;
-                            h_x[(i, 11)] = norm.z;
-                        } else {
-                            for col in 6..12 {
-                                h_x[(i, col)] = 0.0;
+                        (
+                            p_world,
+                            plane_normal,
+                            point_local.norm_squared() <= 12.0 * 12.0,
+                        )
+                    };
+                    #[cfg(not(any(
+                        feature = "cuda",
+                        feature = "metal",
+                        feature = "vulkan",
+                        feature = "webgpu"
+                    )))]
+                    let device_active = false;
+                    #[cfg(any(
+                        feature = "cuda",
+                        feature = "metal",
+                        feature = "vulkan",
+                        feature = "webgpu"
+                    ))]
+                    if let (Some(grid), Some(device)) = (height_grid, device_grid.as_deref_mut())
+                        && !device.uses_host_queries()
+                    {
+                        grid_queries.clear();
+                        grid_rows.clear();
+                        grid_world_points.clear();
+                        for (row, point) in planes.iter().enumerate() {
+                            let (world, normal, in_range) = world_and_normal(point);
+                            grid_world_points.push((world, normal, in_range));
+                            if in_range
+                                && let Some((query, axes)) =
+                                    grid.device_query(&Point3::from(world.cast()), &normal.cast())
+                            {
+                                grid_queries.push(query);
+                                grid_rows.push((row, axes));
                             }
                         }
+                        if let Err(error) = device
+                            .query(
+                                &grid_queries,
+                                &mut grid_results,
+                                #[cfg(feature = "webgpu")]
+                                gpu_for_correction.as_deref_mut(),
+                            )
+                            .await
+                        {
+                            #[cfg(feature = "webgpu")]
+                            if matches!(device, DeviceHeightGrid::WebGpu) {
+                                log::warn!("WebGPU height lookup disabled: {error:#}");
+                                device_grid = None;
+                                grid_rows.clear();
+                                grid_world_points.clear();
+                                if let Some(gpu) = gpu_for_correction.as_deref_mut() {
+                                    gpu.disable(error);
+                                }
+                                gpu_for_correction = None;
+                            } else {
+                                *height_error = Some(error);
+                                *valid = false;
+                                return;
+                            }
+                            #[cfg(not(feature = "webgpu"))]
+                            {
+                                *height_error = Some(error);
+                                *valid = false;
+                                return;
+                            }
+                        }
+                    }
+                    #[cfg(any(
+                        feature = "cuda",
+                        feature = "metal",
+                        feature = "vulkan",
+                        feature = "webgpu"
+                    ))]
+                    let device_active = device_grid.is_some();
+                    #[cfg(any(
+                        feature = "cuda",
+                        feature = "metal",
+                        feature = "vulkan",
+                        feature = "webgpu"
+                    ))]
+                    let mut device_matches = grid_rows.iter().zip(&grid_results).peekable();
+                    #[cfg(any(
+                        feature = "cuda",
+                        feature = "metal",
+                        feature = "vulkan",
+                        feature = "webgpu"
+                    ))]
+                    let host_pixels = device_grid
+                        .as_deref_mut()
+                        .and_then(|device| device.host_pixels());
+                    let mut grid_matches = 0;
+                    for (i, normal_point) in planes.iter().enumerate() {
+                        #[cfg(any(
+                            feature = "cuda",
+                            feature = "metal",
+                            feature = "vulkan",
+                            feature = "webgpu"
+                        ))]
+                        let (p_world, plane_normal, in_range) = grid_world_points
+                            .get(i)
+                            .copied()
+                            .unwrap_or_else(|| world_and_normal(normal_point));
+                        #[cfg(not(any(
+                            feature = "cuda",
+                            feature = "metal",
+                            feature = "vulkan",
+                            feature = "webgpu"
+                        )))]
+                        let (p_world, plane_normal, in_range) = world_and_normal(normal_point);
+                        let plane_d = normal_point.intensity as Real;
+                        let height =
+                            height_grid
+                                .filter(|_| !device_active && in_range)
+                                .and_then(|grid| {
+                                    grid.query(&Point3::from(p_world.cast()), &plane_normal.cast())
+                                });
+                        #[cfg(any(
+                            feature = "cuda",
+                            feature = "metal",
+                            feature = "vulkan",
+                            feature = "webgpu"
+                        ))]
+                        let height = if let (Some(grid), Some(pixels)) = (height_grid, host_pixels)
+                        {
+                            if in_range {
+                                grid.device_query(
+                                    &Point3::from(p_world.cast()),
+                                    &plane_normal.cast(),
+                                )
+                                .and_then(|(query, axes)| query.evaluate(pixels, axes))
+                            } else {
+                                None
+                            }
+                        } else if device_matches.peek().is_some_and(|((row, _), _)| *row == i) {
+                            let ((_, axes), &[residual, du, dv, valid]) =
+                                device_matches.next().unwrap();
+                            (valid != 0.0).then(|| HeightMatch {
+                                residual,
+                                gradient: *axes * Vector3::new(du, dv, 1.0),
+                            })
+                        } else {
+                            height
+                        };
+                        let (norm, residual) = if let Some(height) = height {
+                            grid_matches += 1;
+                            // Scale both the Jacobian and innovation consistently
+                            // with the unit normals of the coarse plane constraints.
+                            let scale = height.gradient.norm().recip();
+                            (
+                                (height.gradient * scale).cast(),
+                                (height.residual * scale) as Real,
+                            )
+                        } else {
+                            (plane_normal, plane_normal.dot(&p_world) + plane_d)
+                        };
 
-                        h[i] = -pd2;
+                        write_measurement(i, p_world, norm, residual);
+                    }
+                    let mut fine_counts = [0, 0];
+                    if let (Some(grid), Some((geo, photo))) = (height_grid, &fine_samples) {
+                        let pose = lidar_to_world();
+                        for (kind, points) in [geo, photo].into_iter().enumerate() {
+                            for point in points {
+                                let world = pose * Point3::new(point.x, point.y, point.z);
+                                let measured = (kind == 1).then_some(point.intensity);
+                                let Some(matched) = grid.query_fine(&world, measured) else {
+                                    continue;
+                                };
+                                // Fine samples overlap the coarse scan. Limit
+                                // their information so correlated rows or one
+                                // sharp pixel gradient cannot dominate it.
+                                let scale = if kind == 1 {
+                                    0.0015 * 255.0 * 0.25
+                                } else {
+                                    0.25
+                                };
+                                let residual = matched.residual * scale;
+                                let gradient = matched.gradient * scale;
+                                let weight = (0.015 / residual.abs().max(0.015)).sqrt()
+                                    * (0.35 / gradient.norm().max(0.35));
+                                write_measurement(
+                                    *num_measurements,
+                                    world.coords.cast(),
+                                    (gradient * weight).cast(),
+                                    (residual * weight) as Real,
+                                );
+                                *num_measurements += 1;
+                                fine_counts[kind] += 1;
+                            }
+                        }
+                    }
+                    if iteration == 0
+                        && scan_id.is_multiple_of(100)
+                        && let Some(grid) = height_grid
+                    {
+                        log::info!(
+                            "height grid: scan {scan_id}, {} of {} matches, {} tiles",
+                            grid_matches,
+                            planes.len(),
+                            grid.tile_count(),
+                        );
+                        if grid.uses_informed_sampling() {
+                            log::info!(
+                                "informed samples: scan {scan_id}, {} geometry, {} intensity",
+                                fine_counts[0],
+                                fine_counts[1],
+                            );
+                        }
                     }
                     eval_actual.stop("ekf_correct/model/jacobian").unwrap();
                 },
             );
             correction.await;
+            #[cfg(any(
+                feature = "cuda",
+                feature = "metal",
+                feature = "vulkan",
+                feature = "webgpu"
+            ))]
+            if let Some(error) = height_query_error {
+                return Err(error);
+            }
             eval_cb.write().stop("ekf_correct").unwrap();
         };
 
@@ -1163,7 +1843,14 @@ impl RegistrationState {
         }
 
         match backend {
-            ActiveBackend::Cpu => self.add_to_map(cloud, t_w_l, scan_id)?,
+            ActiveBackend::Cpu => self.add_to_map(
+                cloud,
+                full_cloud,
+                t_w_l,
+                scan_id,
+                #[cfg(feature = "webgpu")]
+                webgpu.as_deref_mut(),
+            )?,
             #[cfg(feature = "cuda")]
             ActiveBackend::Cuda(stream) => {
                 let LocatedBufferView::Cuda { buffer } = cloud else {
@@ -1438,5 +2125,104 @@ mod origin_tests {
         assert!((state.ekf.state.pos - state.ekf.anchor - anchor_offset).norm() < 1e-4);
         // Close to the origin nothing moves.
         assert!(state.recenter().is_none());
+    }
+}
+
+#[cfg(all(test, feature = "webgpu"))]
+mod webgpu_height_tests {
+    use super::*;
+    use crate::{Registration, RegistrationScan};
+
+    fn state() -> RegistrationState {
+        let map = IVoxHashMap::new(0.5, 10000, IVoxNearbyType::Nearby26, 0.1);
+        let mut state = RegistrationState::new(
+            map,
+            &ImuParameters::default(),
+            &Isometry3::identity(),
+            &Isometry3::identity(),
+            RegistrationSettings::new(9.81, 0.001, 4),
+            None,
+        );
+        let mut config = pelorus_core::LioConfig::defaults();
+        config.cpu_only = true;
+        config.map_height_grid = true;
+        state.enable_height_grid(&config);
+        state
+    }
+
+    #[test]
+    #[ignore = "requires a compute adapter"]
+    fn height_registration_survives_device_loss_and_synchronous_fallback() {
+        futures_lite::future::block_on(async {
+            let mut gpu = pelorus_wgpu::Correspondence::new().await.unwrap();
+            gpu.enable_height_grid().await.unwrap();
+            let mut accelerated = state();
+            accelerated.enable_webgpu_height_grid().unwrap();
+            let mut cpu = state();
+            let mut eval_cpu = RuntimeEvaluator::new();
+            let mut eval_gpu = RuntimeEvaluator::new();
+            for scan_id in 0..8 {
+                let mut points = Vec::new();
+                for i in -18..=18 {
+                    for j in -18..=18 {
+                        let a = i as f32 * 0.02;
+                        let b = j as f32 * 0.02;
+                        for p in [
+                            Point3::new(a, b, 2.0 + 0.1 * a * a),
+                            Point3::new(a, 2.0 + 0.1 * b * b, b),
+                            Point3::new(2.0 + 0.1 * a * a, a, b),
+                        ] {
+                            points.push(PointXYZIT::from_p(p, 0.0, 0.0));
+                        }
+                    }
+                }
+                let cloud = LocatedBufferView::Ram(points);
+                let scan = || RegistrationScan {
+                    cloud: &cloud,
+                    imu_transform: Isometry3::identity(),
+                    lidar_timestamp: pelorus_core::Stamp::from_secs(scan_id as f64 * 0.1),
+                    scan_id,
+                    map_only: scan_id == 0,
+                };
+                if scan_id == 5 {
+                    gpu.disable("simulated device loss");
+                }
+                let actual = if scan_id > 5 {
+                    accelerated
+                        .register_and_map(scan(), None, &mut eval_gpu, &ActiveBackend::Cpu)
+                        .unwrap()
+                } else {
+                    accelerated
+                        .register_and_map_async(
+                            scan(),
+                            None,
+                            &mut eval_gpu,
+                            &ActiveBackend::Cpu,
+                            Some(&mut gpu),
+                        )
+                        .await
+                        .unwrap()
+                };
+                let expected = cpu
+                    .register_and_map(scan(), None, &mut eval_cpu, &ActiveBackend::Cpu)
+                    .unwrap();
+                assert_eq!(actual.is_some(), expected.is_some());
+                assert!(
+                    (accelerated.get_state().pose.translation.vector
+                        - cpu.get_state().pose.translation.vector)
+                        .norm()
+                        < 0.002
+                );
+                if scan_id > 0 {
+                    assert!(!accelerated.planes_cpu_buffer.is_empty());
+                }
+                if scan_id < 5 {
+                    assert!(gpu.failure().is_none());
+                }
+                if scan_id >= 5 {
+                    assert!(accelerated.device_height_grid.is_none());
+                }
+            }
+        });
     }
 }

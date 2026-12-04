@@ -12,6 +12,7 @@ apt-get install -y cargo libclang-dev python3-catkin-pkg-modules
 
 cargo_ver=$(grep -Po '^\s*version\s*=\s*"\K[^"]+' Cargo.toml)
 xml_ver=$(grep -Po '<\s*version\s*>\K[^<]+' package.xml)
+package_name=$(grep -Po '<\s*name\s*>\K[^<]+' package.xml)
 
 if [[ "$cargo_ver" != "$xml_ver" ]]; then
     echo "Versions differ!" >&2
@@ -25,22 +26,11 @@ mkdir pelorus-src
 mv -- * pelorus-src/
 shopt -u dotglob nullglob
 
-if [ "${PELORUS_CUDA:-}" = 1 ]; then
-    tar -cJf "ros-${ROS_DISTRO}-pelorus-cuda${CUDA_PART}_${xml_ver}.orig.tar.xz" pelorus-src
-elif [ "${PELORUS_VULKAN:-}" = 1 ]; then
-    tar -cJf "ros-${ROS_DISTRO}-pelorus-vulkan_${xml_ver}.orig.tar.xz" pelorus-src
-else
-    tar -cJf "ros-${ROS_DISTRO}-pelorus_${xml_ver}.orig.tar.xz" pelorus-src
-fi
+tar -cJf "ros-${ROS_DISTRO}-${package_name}_${xml_ver}.orig.tar.xz" pelorus-src
 
 cd pelorus-src
 
 bloom-generate rosdebian
-
-if [ "${PELORUS_CUDA:-}" = 1 ]; then
-    # CUDA packages rely on the host's compatible libcuda.so.
-    perl -pi -e 's/^(\s*dh_shlibdeps\b[^\n]*)/$1 || true/' debian/rules
-fi
 
 # dpkg-buildflags enables -flto=auto on newer Ubuntu releases. The C++ deps built
 # by cargo build scripts (shaderc-sys) then link with LTO under cargo's jobserver,

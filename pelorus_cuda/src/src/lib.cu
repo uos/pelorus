@@ -1,6 +1,8 @@
 #include <cassert>
 #include <core/cuda_debug.cuh>
+#include <core/cuda_driver.cuh>
 #include <core/cuda_stream.cuh>
+#include <core/stream_context_guard.cuh>
 #include <core/memory.cuh>
 #include <core/memory_cuda.cuh>
 #include <cstdint>
@@ -15,42 +17,6 @@ namespace rm = rmagine;
 
 static_assert(sizeof(Point) % 4 == 0, "Point is not aligned properly");
 
-// CUDA contexts are current per host thread. Streams are shared with the ROS
-// processing workers, so every C ABI entry point that uses a stream must make
-// the stream's owning context current before calling the CUDA runtime. Without
-// this, a worker can pass a valid stream handle to a thread with no current
-// context, which the CUDA runtime may report as an invalid handle or crash.
-class StreamContextGuard {
-public:
-  explicit StreamContextGuard(rm::CudaStream *stream) {
-    if (stream == nullptr) {
-      throw std::invalid_argument("CUDA stream is null");
-    }
-
-    CUresult status = cuCtxGetCurrent(&previous_);
-    if (status != CUDA_SUCCESS) {
-      throw std::runtime_error("failed to get current CUDA context");
-    }
-
-    status = cuCtxSetCurrent(stream->context()->ref());
-    if (status != CUDA_SUCCESS) {
-      throw std::runtime_error("failed to activate CUDA stream context");
-    }
-  }
-
-  ~StreamContextGuard() {
-    // There is no useful recovery at this FFI boundary if restoration fails.
-    // Do not throw from a destructor.
-    cuCtxSetCurrent(previous_);
-  }
-
-  StreamContextGuard(const StreamContextGuard &) = delete;
-  StreamContextGuard &operator=(const StreamContextGuard &) = delete;
-
-private:
-  CUcontext previous_ = nullptr;
-};
-
 // Convert C NearbyType enum (0/1/2/3) to neighbor count (0/6/18/26)
 static uint32_t nbtype_to_count(NearbyType t) {
     switch (t) {
@@ -64,10 +30,10 @@ static uint32_t nbtype_to_count(NearbyType t) {
 extern "C" {
 
 bool cupcl_is_available() {
-  CUresult r = cuInit(0);
-  if (r != CUDA_SUCCESS) return false;
-  CUdevice dev;
-  return cuDeviceGet(&dev, 0) == CUDA_SUCCESS;
+  const auto *driver = rm::try_cuda_driver();
+  CUdevice device;
+  return driver && driver->init(0) == CUDA_SUCCESS &&
+         driver->device_get(&device, 0) == CUDA_SUCCESS;
 }
 
 void *cupcl_create_empty_buffer(void *stream, unsigned int element_size,

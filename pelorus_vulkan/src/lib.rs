@@ -6,6 +6,7 @@ mod buffer;
 mod compute_session;
 mod context;
 mod downsample;
+mod height_grid;
 mod map;
 mod multiresolution;
 mod pipelines;
@@ -23,6 +24,7 @@ pub use context::{
     VulkanMetadata, VulkanVersion, get_vulkan_metadata, is_available, is_multiresolution_available,
 };
 pub use downsample::{VulkanDownsampleTimings, downsample_points_vulkan};
+pub use height_grid::VulkanHeightGrid;
 pub use map::{
     add_to_map, cleanup_map, get_map, get_map_capacity, get_map_size, get_map_with_recency,
     init_map, init_map_with_mode, session_release, session_retain, shutdown,

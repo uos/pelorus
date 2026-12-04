@@ -5354,6 +5354,7 @@ dependencies = [
  "log",
  "nalgebra 0.35.0",
  "pelorus_core",
+ "pelorus_localmap",
  "rayon",
  "ros_pointcloud2",
  "walkdir",
@@ -5427,6 +5428,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-metal",
  "pelorus_core",
+ "pelorus_localmap",
  "rayon",
  "ros_pointcloud2",
 ]

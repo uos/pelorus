@@ -324,6 +324,15 @@ pub struct LioConfig {
     pub map_capacity: usize,
     /// Experimental CPU map with geometry-selected support at four resolutions.
     pub map_multiresolution: bool,
+    /// Augment CPU plane registration with voxel-local height grids.
+    #[serde(default)]
+    pub map_height_grid: bool,
+    #[serde(default)]
+    pub map_height_grid_informed_sampling: bool,
+    #[serde(default)]
+    pub map_height_grid_smooth_geometry: bool,
+    #[serde(default)]
+    pub map_height_grid_intensity_scale: f32,
     /// The lidar is a 2D scanner (lidar.subscriber_mode = LaserScan). The map
     /// fits lines in its scan plane and the filter estimates the pose in it.
     pub lidar_planar: bool,

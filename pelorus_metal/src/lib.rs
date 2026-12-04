@@ -2,6 +2,7 @@
 
 mod buffer;
 mod downsample;
+mod height_grid;
 mod map;
 mod multiresolution;
 mod pipeline;
@@ -12,6 +13,7 @@ mod types;
 mod shaders;
 
 pub use buffer::MetalBuffer;
+pub use height_grid::MetalHeightGrid;
 pub use stream::Stream;
 pub use types::{Matrix3, NeighborType, Point, PointNormal, Pose, Quaternion, Vector3};
 

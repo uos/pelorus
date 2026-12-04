@@ -103,6 +103,8 @@ pub(crate) struct VulkanComputePipelines {
     pub(crate) downsample_build_keys: vk::Pipeline,
     pub(crate) downsample_medoids: vk::Pipeline,
     pub(crate) downsample_timestamp_keys: vk::Pipeline,
+    pub(crate) height_grid_update: vk::Pipeline,
+    pub(crate) height_grid_query: vk::Pipeline,
     pub(crate) multiresolution: Vec<vk::Pipeline>,
     shader_modules: Vec<vk::ShaderModule>,
 }
@@ -134,6 +136,8 @@ impl Drop for VulkanComputePipelines {
             device.destroy_pipeline(self.downsample_build_keys, None);
             device.destroy_pipeline(self.downsample_medoids, None);
             device.destroy_pipeline(self.downsample_timestamp_keys, None);
+            device.destroy_pipeline(self.height_grid_update, None);
+            device.destroy_pipeline(self.height_grid_query, None);
             for pipeline in self.multiresolution.drain(..) {
                 device.destroy_pipeline(pipeline, None);
             }
@@ -204,6 +208,21 @@ fn create_compute_pipeline(
 
 #[cfg(feature = "vulkan_enable")]
 pub(crate) fn build_pipelines(context: Arc<VulkanContext>) -> Arc<VulkanComputePipelines> {
+    build_pipeline_set(context, false)
+}
+
+#[cfg(feature = "vulkan_enable")]
+pub(crate) fn build_height_grid_pipelines(
+    context: Arc<VulkanContext>,
+) -> Arc<VulkanComputePipelines> {
+    build_pipeline_set(context, true)
+}
+
+#[cfg(feature = "vulkan_enable")]
+fn build_pipeline_set(
+    context: Arc<VulkanContext>,
+    height_only: bool,
+) -> Arc<VulkanComputePipelines> {
     let bindings: Vec<_> = (0..DESCRIPTOR_BINDING_COUNT)
         .map(|i| {
             vk::DescriptorSetLayoutBinding::default()
@@ -253,6 +272,14 @@ pub(crate) fn build_pipelines(context: Arc<VulkanContext>) -> Arc<VulkanComputeP
     let scan_block_sums_src = shaders::source_with_common(shaders::SCAN_BLOCK_SUMS);
     let add_block_prefix_src = shaders::source_with_common(shaders::ADD_BLOCK_PREFIX);
     let downsample_src = shaders::source_with_common(shaders::DOWNSAMPLE);
+    let height_grid_src = shaders::source_with_common(include_str!("shaders/height_grid.comp"));
+    let height_precision: Vec<_> = context
+        .precise_multiresolution
+        .then_some(("HEIGHT_PRECISE", None))
+        .into_iter()
+        .collect();
+    let mut height_update_defines = height_precision.clone();
+    height_update_defines.push(("HEIGHT_UPDATE", None));
 
     let shader_defs = [
         ("hashmap_init", &hashmap_src, vec![("HASHMAP_INIT", None)]),
@@ -295,20 +322,29 @@ pub(crate) fn build_pipelines(context: Arc<VulkanContext>) -> Arc<VulkanComputeP
             &downsample_src,
             vec![("TIMESTAMP_KEYS", None)],
         ),
+        (
+            "height_grid_update",
+            &height_grid_src,
+            height_update_defines,
+        ),
+        ("height_grid_query", &height_grid_src, height_precision),
     ];
 
     let mut modules = Vec::with_capacity(shader_defs.len());
-    let mut pipelines = Vec::with_capacity(shader_defs.len());
-    for (name, source, defines) in shader_defs {
+    let mut pipelines = [vk::Pipeline::null(); 22];
+    for (index, (name, source, defines)) in shader_defs.into_iter().enumerate() {
+        if (index >= 20) != height_only {
+            continue;
+        }
         let spirv = compile_shader(&mut compiler, source, name, &defines);
         let module = create_shader_module(&context.device, &spirv);
         let pipeline = create_compute_pipeline(&context.device, pipeline_layout, module);
         modules.push(module);
-        pipelines.push(pipeline);
+        pipelines[index] = pipeline;
     }
 
     let mut multiresolution = Vec::new();
-    if context.precise_multiresolution {
+    if !height_only && context.precise_multiresolution {
         let body = include_str!("shaders/multiresolution.comp");
         let split = body.find("// The host prepends").unwrap();
         let source = format!(
@@ -368,6 +404,8 @@ pub(crate) fn build_pipelines(context: Arc<VulkanContext>) -> Arc<VulkanComputeP
         downsample_build_keys: pipelines[17],
         downsample_medoids: pipelines[18],
         downsample_timestamp_keys: pipelines[19],
+        height_grid_update: pipelines[20],
+        height_grid_query: pipelines[21],
         multiresolution,
         shader_modules: modules,
     })
@@ -376,4 +414,11 @@ pub(crate) fn build_pipelines(context: Arc<VulkanContext>) -> Arc<VulkanComputeP
 #[cfg(not(feature = "vulkan_enable"))]
 pub(crate) fn build_pipelines(_context: Arc<VulkanContext>) -> Arc<VulkanComputePipelines> {
     panic!("vulkan pipeline initialization requires feature `vulkan_enable`")
+}
+
+#[cfg(not(feature = "vulkan_enable"))]
+pub(crate) fn build_height_grid_pipelines(
+    _context: Arc<VulkanContext>,
+) -> Arc<VulkanComputePipelines> {
+    panic!("Vulkan pipeline initialization requires feature `vulkan_enable`")
 }

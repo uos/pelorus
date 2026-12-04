@@ -7,6 +7,9 @@ use pelorus_core::PointXYZIT;
 use ros_pointcloud2::points::PointXYZINormal;
 
 mod ffi;
+mod height_grid;
+
+pub use height_grid::CudaHeightGrid;
 
 pub use ffi::{Matrix3, NeighborType, Pose, Quaternion, Vector3};
 

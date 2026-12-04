@@ -1,3 +1,4 @@
+#include <core/cuda_driver.cuh>
 #include <core/cuda_stream.cuh>
 
 #include <core/cuda_context.cuh>
@@ -7,24 +8,24 @@ namespace rmagine {
 
 CudaStream::CudaStream(CudaContextPtr ctx) : m_ctx(ctx) {
   CUcontext old;
-  cuCtxGetCurrent(&old);
+  cuda_driver().context_get_current(&old);
 
   ctx->use();
   RM_CUDA_CHECK(cudaStreamCreate(&m_stream));
 
   // restore old
-  cuCtxSetCurrent(old);
+  cuda_driver().context_set_current(old);
 }
 
 CudaStream::CudaStream(unsigned int flags, CudaContextPtr ctx) : m_ctx(ctx) {
   CUcontext old;
-  cuCtxGetCurrent(&old);
+  cuda_driver().context_get_current(&old);
 
   ctx->use();
   RM_CUDA_CHECK(cudaStreamCreateWithFlags(&m_stream, flags));
 
   // restore old
-  cuCtxSetCurrent(old);
+  cuda_driver().context_set_current(old);
 }
 
 CudaStream::~CudaStream() { cudaStreamDestroy(m_stream); }

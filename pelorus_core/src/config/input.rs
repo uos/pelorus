@@ -444,6 +444,10 @@ pub(super) struct RawRegistrationMapResolution {
 #[derive(Deserialize)]
 pub(super) struct RawRegistrationMap {
     pub(super) capacity: usize,
+    pub(super) height_grid: bool,
+    pub(super) height_grid_informed_sampling: bool,
+    pub(super) height_grid_smooth_geometry: bool,
+    pub(super) height_grid_intensity_scale: f32,
     pub(super) distribution_update_sensitivity: f32,
     pub(super) resolution: RawRegistrationMapResolution,
 }

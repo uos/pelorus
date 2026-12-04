@@ -2,7 +2,7 @@
 
 ## Ubuntu packages
 
-Install Pelorus from the [steado PPA](https://ppa.steado.tech/) for your Ubuntu LTS version and receive updates automatically. Every package comes in a plain CPU build and in CUDA and Vulkan variants.
+Install Pelorus from the [steado PPA](https://ppa.steado.tech/) for your Ubuntu LTS version and receive updates automatically. Linux packages are available in CPU and GPU variants. The GPU build selects CUDA, Vulkan, or CPU at runtime. CUDA uses the installed NVIDIA driver when available. Vulkan requires a compatible driver for your GPU.
 
 ??? note "Set up the PPA"
 
@@ -23,16 +23,8 @@ Install Pelorus from the [steado PPA](https://ppa.steado.tech/) for your Ubuntu 
     ~~~sh
     sudo apt install ros-$ROS_DISTRO-pelorus
 
-    # or with CUDA support on Humble and Jazzy
-    sudo apt install ros-$ROS_DISTRO-pelorus-cuda12-6
-    sudo apt install ros-$ROS_DISTRO-pelorus-cuda12-8
-    sudo apt install ros-$ROS_DISTRO-pelorus-cuda13-1
-
-    # or with CUDA support on Lyrical
-    sudo apt install ros-lyrical-pelorus-cuda13-4
-
-    # or with Vulkan support
-    sudo apt install ros-$ROS_DISTRO-pelorus-vulkan
+    # or with GPU support
+    sudo apt install ros-$ROS_DISTRO-pelorus-gpu
     ~~~
 
 === "CLI and C library"
@@ -40,37 +32,24 @@ Install Pelorus from the [steado PPA](https://ppa.steado.tech/) for your Ubuntu 
     ~~~sh
     sudo apt install pelorus
 
-    # or with CUDA support
-    sudo apt install pelorus-cuda12-6
-    sudo apt install pelorus-cuda12-8
-    sudo apt install pelorus-cuda13-1
-
-    # or with Vulkan support
-    sudo apt install pelorus-vulkan
+    # or with GPU support
+    sudo apt install pelorus-gpu libpelorus-gpu
     ~~~
 
 === "GLIM plugin"
 
-    GLIM upstream supports CUDA 12.6 and 12.8, so the plugin is offered for
-    those two only, even though the library itself also builds for 13.1.
-
     ~~~sh
     sudo apt install pelorus-glim-odometry
 
-    # or with CUDA support
-    sudo apt install pelorus-glim-odometry-cuda12-6
-    sudo apt install pelorus-glim-odometry-cuda12-8
-
-    # or with Vulkan support
-    sudo apt install libpelorus-glim-odometry-vulkan
+    # or with GPU support
+    sudo apt install libpelorus-glim-odometry-gpu
     ~~~
 
 ## PyPI
 
 Two packages are published on PyPI, and which one you want depends on what you
 are doing. `pelorus` is the library you import. `pelorus-cli` carries the
-`pelorus` executable. Every index below holds both, built with the acceleration
-backend its name says.
+`pelorus` executable. The GPU wheel index carries both packages for Linux amd64 and arm64.
 
 We recommend `uv`:
 
@@ -87,13 +66,8 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
     ~~~sh
     uv tool install "pelorus-cli[rerun]"
 
-    # or with CUDA support
-    uv tool install "pelorus-cli[rerun]" --extra-index-url https://ppa.steado.tech/whl/cu126/
-    uv tool install "pelorus-cli[rerun]" --extra-index-url https://ppa.steado.tech/whl/cu128/
-    uv tool install "pelorus-cli[rerun]" --extra-index-url https://ppa.steado.tech/whl/cu131/
-
-    # or with Vulkan support
-    uv tool install "pelorus-cli[rerun]" --extra-index-url https://ppa.steado.tech/whl/vulkan/
+    # or with GPU support
+    uv tool install "pelorus-cli[rerun]" --extra-index-url https://ppa.steado.tech/whl/gpu/
     ~~~
 
 === "The Python library"
@@ -106,13 +80,8 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
     uv venv
     uv pip install "pelorus[all]"
 
-    # or with CUDA support
-    uv pip install "pelorus[all]" --extra-index-url https://ppa.steado.tech/whl/cu126/
-    uv pip install "pelorus[all]" --extra-index-url https://ppa.steado.tech/whl/cu128/
-    uv pip install "pelorus[all]" --extra-index-url https://ppa.steado.tech/whl/cu131/
-
-    # or with Vulkan support
-    uv pip install "pelorus[all]" --extra-index-url https://ppa.steado.tech/whl/vulkan/
+    # or with GPU support
+    uv pip install "pelorus[all]" --extra-index-url https://ppa.steado.tech/whl/gpu/
 
     # without uv
     pip install "pelorus[all]"
@@ -151,8 +120,7 @@ where the platform offers both.
 | Archive | Contents |
 | --- | --- |
 | `pelorus-<version>-linux-<series>-<arch>` | CLI and C library for Ubuntu `resolute`, `noble` or `jammy` |
-| `pelorus-<version>-linux-<series>-<arch>-cuda<cuda>` | The same with CUDA 12.6, 12.8 or 13.1, for `noble` and `jammy` |
-| `pelorus-<version>-linux-<series>-<arch>-vulkan` | The same with Vulkan |
+| `pelorus-<version>-linux-<series>-<arch>-gpu` | CLI and C library with CUDA and Vulkan |
 | `pelorus-<version>-linux-musl-<arch>` | Statically linked CLI for any Linux distribution |
 | `pelorus-<version>-linux-musl-dds-<arch>` | Static CLI that runs as a ROS 2 node over DDS |
 | `pelorus-<version>-linux-musl-hiroz-<arch>` | Static CLI that talks to ROS 2 over Zenoh without a ROS installation, see [standalone](standalone.md) |
@@ -164,7 +132,7 @@ The musl and macOS archives are mirrored at
 
 ## Vulkan from source
 
-Vulkan needs some runtime dependencies to run on your GPU. A working CUDA installation, or `nvidia-smi` producing output, does not automatically provide Vulkan support.
+Linux GPU wheels and archives need the system Vulkan loader. For Vulkan acceleration, install the Vulkan driver for your GPU as well.
 
 ```sh
 sudo apt update

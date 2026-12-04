@@ -12,7 +12,12 @@ extern crate alloc;
 use alloc::{vec, vec::Vec};
 use localmap::Livodish;
 
+mod height_grid;
 pub mod localmap;
+pub use height_grid::{
+    DeviceHeightObservation, DeviceHeightPixel, DeviceHeightQuery, DeviceHeightTile, HeightGridMap,
+    HeightMatch,
+};
 mod multiresolution;
 pub use multiresolution::{DistributionLevel, MultiResolutionSnapshot};
 use rand_distr::{Distribution, Normal};

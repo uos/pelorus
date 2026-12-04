@@ -35,13 +35,14 @@ See [configuration](configuration/index.md) for what to put in that file.
 Compile-time options are CMake arguments, named after the Cargo feature in upper case with a `PELORUS_` prefix:
 
 ```sh
-colcon build --packages-select pelorus --cmake-args -D PELORUS_CUDA=ON
+colcon build --packages-select pelorus --cmake-args -D PELORUS_GPU=ON
 ```
 
-`PELORUS_CUDA`, `PELORUS_METAL`, `PELORUS_VULKAN` and `PELORUS_LARGE_PROCESSING_QUEUE` can also be set as environment variables of the same name.
+`PELORUS_GPU`, `PELORUS_CUDA`, `PELORUS_METAL`, `PELORUS_VULKAN` and `PELORUS_LARGE_PROCESSING_QUEUE` can also be set as environment variables of the same name.
 
 | Option | Effect |
 | --- | --- |
+| `PELORUS_GPU` | Build with CUDA and Vulkan for runtime backend selection. |
 | `PELORUS_CUDA` | CUDA acceleration. The CUDA directory is searched for, and `CUDA_HOME` overrides the result. |
 | `PELORUS_VULKAN` | Vulkan acceleration. See the [Vulkan prerequisites](install.md#vulkan-from-source). |
 | `PELORUS_METAL` | Metal acceleration on macOS with Apple Silicon. |

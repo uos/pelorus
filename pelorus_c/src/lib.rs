@@ -7,10 +7,9 @@ use pelorus::{Handle, ImuMeasurement, Odometry as RsOdometry, Pcloud2Field, RawP
 
 #[cfg(any(
     all(feature = "cuda", feature = "metal"),
-    all(feature = "cuda", feature = "vulkan"),
     all(feature = "metal", feature = "vulkan"),
 ))]
-compile_error!("Select at most one Pelorus acceleration backend: Metal, CUDA, or Vulkan");
+compile_error!("Metal cannot be combined with CUDA or Vulkan");
 
 #[allow(non_camel_case_types)]
 #[repr(C)]

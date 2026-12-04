@@ -148,6 +148,7 @@ hiroz = [
 downsample = ["pelorus_syncio/downsample"]
 
 # Build and use CUDA accelerations
+gpu = ["cuda", "vulkan"]
 cuda = [
   "pelorus_syncio/cuda",
   "dep:pelorus_cuda",

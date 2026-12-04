@@ -521,6 +521,22 @@ fn ast_to_config_inner(
     };
     // A laser scan is planar, and Pelorus turns it into a cloud in Ouster layout.
     let planar = matches!(lidar.subscriber_mode, PointCloudMode::LaserScan);
+    anyhow::ensure!(
+        !map.height_grid || !planar,
+        "height grids require a 3D lidar"
+    );
+    let cpu_only = parallelism.cpu_only || planar;
+    anyhow::ensure!(
+        map.height_grid
+            || !(map.height_grid_informed_sampling
+                || map.height_grid_smooth_geometry
+                || map.height_grid_intensity_scale > 0.0),
+        "informed sampling, smoothing and intensity require registration.map.height_grid"
+    );
+    anyhow::ensure!(
+        !map.height_grid_smooth_geometry || map.height_grid_informed_sampling,
+        "geometry smoothing requires registration.map.height_grid_informed_sampling"
+    );
     let lidar_vendor = if planar {
         LidarVendor::Ouster
     } else {
@@ -683,6 +699,10 @@ fn ast_to_config_inner(
         map_resolution: real(map.resolution.value),
         map_capacity: map.capacity,
         map_multiresolution: map.resolution.r#type,
+        map_height_grid: map.height_grid,
+        map_height_grid_informed_sampling: map.height_grid_informed_sampling,
+        map_height_grid_smooth_geometry: map.height_grid_smooth_geometry,
+        map_height_grid_intensity_scale: map.height_grid_intensity_scale,
         lidar_planar: planar,
         dist_update_sensitivity: map.distribution_update_sensitivity,
         ekf_max_iterations: registration.max_iter,
@@ -703,7 +723,7 @@ fn ast_to_config_inner(
         )
         .cast(),
         base_to_lidar_tf_override: output.base_link.from_lidar_transform.use_tf_tree,
-        cpu_only: parallelism.cpu_only || planar,
+        cpu_only,
         sync_node_params: SyncNodeParameters {
             wheel_qos: wheel.qos.reliability,
             wheel_src_topic: wheel.topic,
@@ -728,9 +748,10 @@ fn ast_to_config_inner(
             downsample: DownsampleParameters {
                 voxel_size: (preprocessing.downsample.query_resolution_factor
                     * map.resolution.value) as f32,
-                bypass_output_downsample: preprocessing.downsample.bypass_output_downsample,
+                bypass_output_downsample: preprocessing.downsample.bypass_output_downsample
+                    || map.height_grid,
                 point_skip: preprocessing.downsample.point_skip,
-                backend: if parallelism.cpu_only || planar {
+                backend: if cpu_only || map.height_grid {
                     PreprocessingBackend::Cpu
                 } else {
                     preprocessing.downsample.backend

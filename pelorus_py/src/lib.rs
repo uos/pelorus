@@ -16,10 +16,9 @@ use ros2_interfaces_jazzy_serde::sensor_msgs::msg::{PointCloud2, PointField};
 
 #[cfg(any(
     all(feature = "cuda", feature = "metal"),
-    all(feature = "cuda", feature = "vulkan"),
     all(feature = "metal", feature = "vulkan"),
 ))]
-compile_error!("Select at most one Pelorus acceleration backend: Metal, CUDA, or Vulkan");
+compile_error!("Metal cannot be combined with CUDA or Vulkan");
 
 impl_pointcloud2_for_ros2_interfaces_jazzy_serde!();
 

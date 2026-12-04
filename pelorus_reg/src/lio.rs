@@ -134,7 +134,12 @@ const STANDSTILL_MOTION: f64 = 0.05;
 impl LioCore {
     pub fn new(config: LioConfig, pipeline: Pipeline) -> Self {
         let map = pipeline.map();
-        let active_backend = ActiveBackend::detect(&config);
+        // Height-grid sessions still use RAM for the coarse plane map and clouds.
+        let active_backend = if config.map_height_grid {
+            ActiveBackend::Cpu
+        } else {
+            ActiveBackend::detect(&config)
+        };
         // TODO avoid casting f32, maybe res needs f64?
         match &active_backend {
             ActiveBackend::Cpu => {}
@@ -320,7 +325,18 @@ impl LioCore {
                 "WebGPU requires a multiresolution or single-resolution Nearby26 map"
             );
         }
-        self.webgpu = Some(pelorus_wgpu::Correspondence::new().await?);
+        let mut gpu = pelorus_wgpu::Correspondence::new().await?;
+        if self.config.map_height_grid {
+            anyhow::ensure!(
+                !self.config.map_height_grid_informed_sampling
+                    && !self.config.map_height_grid_smooth_geometry
+                    && self.config.map_height_grid_intensity_scale == 0.0,
+                "WebGPU height storage requires the height-only configuration"
+            );
+            gpu.enable_height_grid().await?;
+            self.map.lock().enable_webgpu_height_grid()?;
+        }
+        self.webgpu = Some(gpu);
         Ok(())
     }
 
@@ -448,7 +464,7 @@ impl LioCore {
                 _ => &self.persistent_cloud_buf,
             };
             match map
-                .register_and_map_async(
+                .register_and_map_with_full_cloud(
                     RegistrationScan {
                         cloud: cloud_for_reg,
                         imu_transform: init_guess_lidar,
@@ -456,6 +472,7 @@ impl LioCore {
                         scan_id: scan_id as usize,
                         map_only: should_map_only,
                     },
+                    passthrough.as_deref(),
                     ready_for_next,
                     &mut self.eval,
                     &self.active_backend,
@@ -681,8 +698,12 @@ impl LioCore {
     /// [`shutdown`](Self::shutdown), then release the process-wide GPU map and
     /// backend state as well.
     pub fn shutdown_process(self) {
+        #[cfg(feature = "vulkan")]
+        let vulkan_height_grid = self.map.lock_ignoring_poison().uses_vulkan_height_grid();
         let active_backend = self.release();
         match &active_backend {
+            #[cfg(feature = "vulkan")]
+            ActiveBackend::Cpu if vulkan_height_grid => pelorus_vulkan::shutdown(),
             ActiveBackend::Cpu => {}
             #[cfg(feature = "cuda")]
             ActiveBackend::Cuda(_) => pelorus_cuda::cleanup_map(),

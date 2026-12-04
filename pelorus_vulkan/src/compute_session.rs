@@ -20,10 +20,19 @@ pub(crate) struct ComputeCommandResources {
     descriptor_pool: vk::DescriptorPool,
     descriptor_sets: Vec<vk::DescriptorSet>,
     fence: vk::Fence,
+    pending: bool,
 }
 
 impl ComputeCommandResources {
     pub(crate) fn new(context: &Arc<VulkanContext>, pipelines: &VulkanComputePipelines) -> Self {
+        Self::with_dispatch_capacity(context, pipelines, MAX_DISPATCHES_PER_SESSION)
+    }
+
+    pub(crate) fn with_dispatch_capacity(
+        context: &Arc<VulkanContext>,
+        pipelines: &VulkanComputePipelines,
+        capacity: u32,
+    ) -> Self {
         let alloc = vk::CommandBufferAllocateInfo::default()
             .command_pool(context.command_pool)
             .level(vk::CommandBufferLevel::PRIMARY)
@@ -45,10 +54,10 @@ impl ComputeCommandResources {
 
         let pool_sizes = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::STORAGE_BUFFER,
-            descriptor_count: DESCRIPTOR_BINDING_COUNT * MAX_DISPATCHES_PER_SESSION,
+            descriptor_count: DESCRIPTOR_BINDING_COUNT * capacity,
         }];
         let pool_ci = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(MAX_DISPATCHES_PER_SESSION)
+            .max_sets(capacity)
             .pool_sizes(&pool_sizes);
         let descriptor_pool = unsafe {
             context
@@ -56,8 +65,7 @@ impl ComputeCommandResources {
                 .create_descriptor_pool(&pool_ci, None)
                 .expect("failed creating descriptor pool")
         };
-        let set_layouts =
-            vec![pipelines.descriptor_set_layout; MAX_DISPATCHES_PER_SESSION as usize];
+        let set_layouts = vec![pipelines.descriptor_set_layout; capacity as usize];
         let dset_alloc = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(descriptor_pool)
             .set_layouts(&set_layouts);
@@ -81,6 +89,19 @@ impl ComputeCommandResources {
             descriptor_pool,
             descriptor_sets,
             fence,
+            pending: false,
+        }
+    }
+
+    pub(crate) fn wait_pending(&mut self) {
+        if self.pending && self.context.is_alive() {
+            unsafe {
+                self.context
+                    .device
+                    .wait_for_fences(std::slice::from_ref(&self.fence), true, u64::MAX)
+                    .expect("failed waiting for deferred Vulkan compute");
+            }
+            self.pending = false;
         }
     }
 }
@@ -90,6 +111,7 @@ impl Drop for ComputeCommandResources {
         if !self.context.is_alive() {
             return;
         }
+        self.wait_pending();
         // VkCommandPool is shared across streams and requires externally
         // synchronized host access, including command-buffer deallocation.
         let command_pool_lock = self
@@ -132,13 +154,14 @@ impl<'a> ComputeCommandSession<'a> {
             .submit_lock
             .lock()
             .expect("vulkan submit mutex poisoned");
-        let resources = resources
+        let mut resources = resources
             .lock()
             .expect("vulkan compute resources mutex poisoned");
         assert!(
             Arc::ptr_eq(context, &resources.context),
             "compute resources and Vulkan context mismatch"
         );
+        resources.wait_pending();
 
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
@@ -172,6 +195,44 @@ impl<'a> ComputeCommandSession<'a> {
         buffers: &[vk::Buffer],
         params: &PushConstants,
         work_items: u32,
+    ) {
+        self.dispatch_bindings(
+            pipelines,
+            pipeline,
+            buffers,
+            params,
+            work_items,
+            DESCRIPTOR_BINDING_COUNT as usize,
+        );
+    }
+
+    /// Only for kernels whose complete set of storage bindings is supplied.
+    pub(crate) fn dispatch_height(
+        &mut self,
+        pipelines: &VulkanComputePipelines,
+        pipeline: vk::Pipeline,
+        buffers: &[vk::Buffer],
+        params: &PushConstants,
+        work_items: u32,
+    ) {
+        self.dispatch_bindings(
+            pipelines,
+            pipeline,
+            buffers,
+            params,
+            work_items,
+            buffers.len(),
+        );
+    }
+
+    fn dispatch_bindings(
+        &mut self,
+        pipelines: &VulkanComputePipelines,
+        pipeline: vk::Pipeline,
+        buffers: &[vk::Buffer],
+        params: &PushConstants,
+        work_items: u32,
+        binding_count: usize,
     ) {
         if work_items == 0 {
             return;
@@ -207,7 +268,9 @@ impl<'a> ComputeCommandSession<'a> {
                     .buffer_info(std::slice::from_ref(&infos[idx]))
             });
         unsafe {
-            self.context.device.update_descriptor_sets(&writes, &[]);
+            self.context
+                .device
+                .update_descriptor_sets(&writes[..binding_count], &[]);
 
             self.context.device.cmd_bind_pipeline(
                 self.resources.command_buffer,
@@ -389,7 +452,7 @@ impl<'a> ComputeCommandSession<'a> {
         self.resources.command_buffer
     }
 
-    pub(crate) fn submit(self) {
+    fn enqueue(&mut self) {
         unsafe {
             self.context
                 .device
@@ -406,7 +469,18 @@ impl<'a> ComputeCommandSession<'a> {
                 .device
                 .queue_submit(self.context.queue, std::slice::from_ref(&submit), fence)
                 .expect("failed submitting compute work");
+            self.resources.pending = true;
+        }
+    }
 
+    pub(crate) fn submit_deferred(mut self) {
+        self.enqueue();
+    }
+
+    pub(crate) fn submit(mut self) {
+        self.enqueue();
+        let fence = self.resources.fence;
+        unsafe {
             // The EKF blocks on this result, so the submit round-trip is on the
             // critical path once per iteration. `vkWaitForFences` parks in the
             // kernel and pays a wake-up. These submissions finish in ~100us, so poll
@@ -429,6 +503,7 @@ impl<'a> ComputeCommandSession<'a> {
                     .expect("failed waiting for compute fence");
             }
         }
+        self.resources.pending = false;
     }
 }
 

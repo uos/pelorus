@@ -1,4 +1,5 @@
 #include <core/cuda_context.cuh>
+#include <core/cuda_driver.cuh>
 #include <cstring>
 #include <iostream>
 
@@ -6,18 +7,16 @@
 
 namespace rmagine {
 
-bool cuda_initialized_ = false;
-
-bool cuda_initialized() { return cuda_initialized_; }
-
-void cuda_initialize() {
-  cuInit(0);
-  cuda_initialized_ = true;
+static bool cuda_initialize() {
+  const auto *driver = try_cuda_driver();
+  return driver && driver->init(0) == CUDA_SUCCESS;
 }
 
 extern "C" CudaVersion get_cuda_versions() {
-    cuda_initialize();
-    CudaVersion v;
+    CudaVersion v{};
+    if (!cuda_initialize()) {
+      return v;
+    }
     cudaDriverGetVersion(&v.driver);
     cudaRuntimeGetVersion(&v.runtime);
     return v;
@@ -28,8 +27,9 @@ extern "C" bool get_cuda_device_name(char* out, size_t out_len) {
         return false;
     }
     out[0] = '\0';
-
-    cuda_initialize();
+    if (!cuda_initialize()) {
+      return false;
+    }
     int device = 0;
     if (cudaGetDevice(&device) != cudaSuccess) {
       device = 0;
@@ -46,34 +46,33 @@ extern "C" bool get_cuda_device_name(char* out, size_t out_len) {
 }
 
 CudaContext::CudaContext(int device_id) {
-  if (!cuda_initialized()) {
-    printCudaInfo();
-    cuda_initialize();
-  }
-
-  cudaDeviceProp info = cuda::getDeviceInfo(device_id);
+  const auto &driver = cuda_driver();
+  if (driver.init(0) != CUDA_SUCCESS)
+    throw std::runtime_error("failed to initialize CUDA driver");
 
 #if CUDA_VERSION >= 13000
-  cuCtxCreate(&m_context, 0, 0, device_id);
+  const auto result = driver.context_create(&m_context, nullptr, 0, device_id);
 #else
-  cuCtxCreate(&m_context, 0, device_id);
+  const auto result = driver.context_create(&m_context, 0, device_id);
 #endif
+  if (result != CUDA_SUCCESS)
+    throw std::runtime_error("failed to create CUDA context");
 }
 
 CudaContext::CudaContext(CUcontext ctx) : m_context(ctx) {}
 
-CudaContext::~CudaContext() { cuCtxDestroy(m_context); }
+CudaContext::~CudaContext() { cuda_driver().context_destroy(m_context); }
 
 int CudaContext::getDeviceId() const {
   CUcontext old;
-  cuCtxGetCurrent(&old);
-  cuCtxSetCurrent(m_context);
+  cuda_driver().context_get_current(&old);
+  cuda_driver().context_set_current(m_context);
 
   int device_id = -1;
-  cuCtxGetDevice(&device_id);
+  cuda_driver().context_get_device(&device_id);
 
   // restore old context
-  cuCtxSetCurrent(old);
+  cuda_driver().context_set_current(old);
   return device_id;
 }
 
@@ -81,39 +80,39 @@ cudaDeviceProp CudaContext::getDeviceInfo() const {
   return cuda::getDeviceInfo(getDeviceId());
 }
 
-void CudaContext::use() { cuCtxSetCurrent(m_context); }
+void CudaContext::use() { cuda_driver().context_set_current(m_context); }
 
-void CudaContext::enqueue() { cuCtxPushCurrent(m_context); }
+void CudaContext::enqueue() { cuda_driver().context_push_current(m_context); }
 
 bool CudaContext::isActive() const {
   CUcontext old;
-  cuCtxGetCurrent(&old);
+  cuda_driver().context_get_current(&old);
   return (old == m_context);
 }
 
 CudaStreamPtr CudaContext::createStream(unsigned int flags) const {
   CUcontext old;
-  cuCtxGetCurrent(&old);
-  cuCtxSetCurrent(m_context);
+  cuda_driver().context_get_current(&old);
+  cuda_driver().context_set_current(m_context);
 
   CudaStreamPtr ret = std::make_shared<CudaStream>(flags);
 
   // restore old
-  cuCtxSetCurrent(old);
+  cuda_driver().context_set_current(old);
   return ret;
 }
 
 void CudaContext::setSharedMemBankSize(unsigned int bytes) {
   CUcontext old;
-  cuCtxGetCurrent(&old);
-  cuCtxSetCurrent(m_context);
+  cuda_driver().context_get_current(&old);
+  cuda_driver().context_set_current(m_context);
 
   CUresult status;
 
   if (bytes == 4) {
-    status = cuCtxSetSharedMemConfig(CU_SHARED_MEM_CONFIG_FOUR_BYTE_BANK_SIZE);
+    status = cuda_driver().context_set_shared_mem_config(CU_SHARED_MEM_CONFIG_FOUR_BYTE_BANK_SIZE);
   } else if (bytes == 8) {
-    status = cuCtxSetSharedMemConfig(CU_SHARED_MEM_CONFIG_EIGHT_BYTE_BANK_SIZE);
+    status = cuda_driver().context_set_shared_mem_config(CU_SHARED_MEM_CONFIG_EIGHT_BYTE_BANK_SIZE);
   }
 
   if (status != CUDA_SUCCESS) {
@@ -121,15 +120,15 @@ void CudaContext::setSharedMemBankSize(unsigned int bytes) {
   }
 
   // restore old
-  cuCtxSetCurrent(old);
+  cuda_driver().context_set_current(old);
 }
 
 unsigned int CudaContext::getSharedMemBankSize() const {
   CUcontext old;
-  cuCtxGetCurrent(&old);
-  cuCtxSetCurrent(m_context);
+  cuda_driver().context_get_current(&old);
+  cuda_driver().context_set_current(m_context);
   CUsharedconfig config;
-  cuCtxGetSharedMemConfig(&config);
+  cuda_driver().context_get_shared_mem_config(&config);
 
   unsigned int bytes = 4;
 
@@ -139,19 +138,19 @@ unsigned int CudaContext::getSharedMemBankSize() const {
     bytes = 8;
   }
 
-  cuCtxSetCurrent(old);
+  cuda_driver().context_set_current(old);
 
   return bytes;
 }
 
 void CudaContext::synchronize() {
   CUcontext old;
-  cuCtxGetCurrent(&old);
-  cuCtxSetCurrent(m_context);
+  cuda_driver().context_get_current(&old);
+  cuda_driver().context_set_current(m_context);
 
-  cuCtxSynchronize();
+  cuda_driver().context_synchronize();
 
-  cuCtxSetCurrent(old);
+  cuda_driver().context_set_current(old);
 }
 
 CUcontext CudaContext::ref() { return m_context; }

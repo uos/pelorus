@@ -502,6 +502,35 @@ impl Clone for VulkanBuffer {
 }
 
 impl VulkanBuffer {
+    /// Borrow initialized host-visible storage. The caller must wait for device
+    /// writers before calling this and keep them idle while the slice is used.
+    pub(crate) unsafe fn mapped_read<T: bytemuck::Pod>(&self) -> &[T] {
+        assert_eq!(size_of::<T>(), self.element_size);
+        let BufferStorage::Vulkan {
+            context,
+            memory,
+            memory_flags,
+            mapped_ptr: Some(ptr),
+            ..
+        } = &self.storage
+        else {
+            panic!("mapped read requires host-visible Vulkan storage");
+        };
+        if !memory_flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT) {
+            let range = vk::MappedMemoryRange::default()
+                .memory(*memory)
+                .size(vk::WHOLE_SIZE);
+            unsafe {
+                context
+                    .device
+                    .invalidate_mapped_memory_ranges(&[range])
+                    .expect("failed to invalidate Vulkan height pixels");
+            }
+        }
+        assert!((*ptr as usize).is_multiple_of(std::mem::align_of::<T>()));
+        unsafe { std::slice::from_raw_parts(ptr.cast::<T>(), self.n) }
+    }
+
     pub fn new(stream: &Stream, element_size: usize, n: usize) -> Self {
         Self::new_device_local_required(stream, element_size, n)
     }

@@ -1,4 +1,4 @@
-//! Experimental single- and multiresolution WebGPU correspondence search.
+//! Experimental single- and multiresolution WebGPU correspondence search and height pixels.
 //!
 //! CPU map maintenance and the f64 filter are shared with the CPU backend.
 //! Upload a snapshot and cloud once per scan, then query each filter iteration.
@@ -11,6 +11,9 @@ use pelorus_core::PointXYZIT;
 use pelorus_localmap::{IVoxHashMap, VoxelDistribution};
 use ros_pointcloud2::points::PointXYZINormal;
 use std::sync::{Arc, Mutex};
+
+mod height_grid;
+pub use height_grid::WebGpuHeightGrid;
 
 const SHADER: &str = include_str!("planes.wgsl");
 
@@ -111,6 +114,7 @@ pub struct Correspondence {
     host_cells: Vec<Cell>,
     host_table: Vec<[u32; 4]>,
     host_points: Vec<[f32; 4]>,
+    height_grid: Option<WebGpuHeightGrid>,
 }
 
 impl Correspondence {
@@ -183,7 +187,39 @@ impl Correspondence {
             host_cells: Vec::new(),
             host_table: Vec::new(),
             host_points: Vec::new(),
+            height_grid: None,
         })
+    }
+
+    pub async fn enable_height_grid(&mut self) -> Result<()> {
+        self.height_grid = Some(WebGpuHeightGrid::new(self).await?);
+        Ok(())
+    }
+
+    pub fn update_height_grid(
+        &mut self,
+        tiles: &[pelorus_localmap::DeviceHeightTile],
+        points: &[pelorus_localmap::DeviceHeightObservation],
+        scan: u32,
+    ) -> Result<()> {
+        self.check()?;
+        self.height_grid
+            .as_mut()
+            .context("height storage is disabled")?
+            .update(tiles, points, scan)
+    }
+
+    pub async fn query_height_grid(
+        &mut self,
+        queries: &[pelorus_localmap::DeviceHeightQuery],
+        output: &mut Vec<[f32; 4]>,
+    ) -> Result<()> {
+        self.check()?;
+        self.height_grid
+            .as_mut()
+            .context("height storage is disabled")?
+            .query(queries, output)
+            .await
     }
 
     pub fn adapter_name(&self) -> &str {
@@ -419,7 +455,7 @@ mod tests {
     use ros_pointcloud2::points::PointXYZ;
 
     // Some software adapters crash during concurrent device initialization.
-    static ADAPTER_TEST: Mutex<()> = Mutex::new(());
+    pub(super) static ADAPTER_TEST: Mutex<()> = Mutex::new(());
 
     #[test]
     fn shader_validates_against_portable_webgpu() {

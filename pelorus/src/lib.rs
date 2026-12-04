@@ -1243,7 +1243,7 @@ impl Odometer {
         self.next_scan_inner(true).await
     }
 
-    /// Enable experimental single- or multiresolution GPU correspondence search.
+    /// Enable experimental GPU correspondence search and height-only pixel storage.
     /// Failure leaves the existing CPU path available.
     #[cfg(feature = "webgpu")]
     pub async fn enable_webgpu(&mut self) -> Result<(), Error> {

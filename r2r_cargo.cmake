@@ -94,6 +94,14 @@ function(r2r_cargo)
   endif()
 
   # handle cmake args and env args
+  if(PELORUS_GPU)
+    list(APPEND FEATURES "gpu")
+  elseif(DEFINED ENV{PELORUS_GPU}
+         AND NOT "$ENV{PELORUS_GPU}" STREQUAL ""
+         AND NOT "$ENV{PELORUS_GPU}" STREQUAL "0"
+         AND NOT "$ENV{PELORUS_GPU}" STREQUAL "OFF")
+    list(APPEND FEATURES "gpu")
+  endif()
   if(PELORUS_CUDA)
     list(APPEND FEATURES "cuda")
   elseif(DEFINED ENV{PELORUS_CUDA}

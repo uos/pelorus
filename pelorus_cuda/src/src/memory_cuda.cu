@@ -79,7 +79,9 @@ void *free(void *ptr) {
 }
 
 void *freeHost(void *ptr) {
-  RM_CUDA_CHECK(cudaFreeHost(ptr));
+  if (ptr) {
+    RM_CUDA_CHECK(cudaFreeHost(ptr));
+  }
   return ptr;
 }
 

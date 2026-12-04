@@ -22,16 +22,8 @@ option(PELORUS_FEATURE_VULKAN "Enable Vulkan acceleration" OFF)
 option(PELORUS_FEATURE_NO_IMU_SYNC "Disable IMU synchronization" OFF)
 option(PELORUS_FEATURE_LARGE_PROCESSING_QUEUE "Use larger internal processing queues" OFF)
 
-set(PELORUS_ACCELERATION_BACKEND_COUNT 0)
-foreach(BACKEND METAL CUDA VULKAN)
-    if(PELORUS_FEATURE_${BACKEND})
-        math(EXPR PELORUS_ACCELERATION_BACKEND_COUNT "${PELORUS_ACCELERATION_BACKEND_COUNT} + 1")
-    endif()
-endforeach()
-
-if(PELORUS_ACCELERATION_BACKEND_COUNT GREATER 1)
-    message(FATAL_ERROR
-        "Select at most one Pelorus acceleration backend: Metal, CUDA, or Vulkan")
+if(PELORUS_FEATURE_METAL AND (PELORUS_FEATURE_CUDA OR PELORUS_FEATURE_VULKAN))
+    message(FATAL_ERROR "Metal cannot be combined with CUDA or Vulkan")
 endif()
 
 if(PELORUS_FEATURE_METAL AND NOT APPLE)
@@ -193,6 +185,18 @@ if(PELORUS_INSTALL)
     set(PKG_OUT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build")
     file(MAKE_DIRECTORY ${PKG_OUT_DIR})
 
+    set(PELORUS_PRIVATE_LIBS "-lpthread -ldl -lm")
+    if(PELORUS_FEATURE_CUDA OR PELORUS_FEATURE_VULKAN)
+        string(APPEND PELORUS_PRIVATE_LIBS " -lstdc++")
+    endif()
+    if(PELORUS_FEATURE_VULKAN)
+        string(APPEND PELORUS_PRIVATE_LIBS " -lvulkan")
+    endif()
+
+    if(PELORUS_STATIC_SHADERC_LIBRARY)
+        string(APPEND PELORUS_PRIVATE_LIBS " -l${PELORUS_STATIC_SHADERC_LIBRARY}")
+    endif()
+
     # Generate pelorus.pc (pkg-config)
     file(WRITE "${PKG_OUT_DIR}/pelorus.pc"
       "prefix=${CMAKE_INSTALL_PREFIX}\n"
@@ -204,7 +208,7 @@ if(PELORUS_INSTALL)
       "Description: C library bindings for Pelorus - Lidar-Inertial Odometry\n"
       "Version: ${PROJECT_VERSION}\n"
       "Libs: -L\${libdir} -lpelorus\n"
-      "Libs.private: -lpthread -ldl -lm\n"
+      "Libs.private: ${PELORUS_PRIVATE_LIBS}\n"
       "Cflags: -I\${includedir}\n"
     )
 

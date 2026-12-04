@@ -26,7 +26,28 @@ registration {
     # @type integer
     # @min 0
     capacity = 262144
-   
+
+    # Experimental surface registration using 5 cm height pixels in 50 cm
+    # voxels. Keeps the full deskewed cloud for map updates and uses plane
+    # correspondences where height pixels lack support. Height-only pixels use
+    # the selected CUDA, Vulkan, Metal or WebGPU backend when available.
+    # @type boolean
+    height_grid = false
+
+    # Select fine geometry constraints from the full scan using the height map.
+    # @type boolean
+    height_grid_informed_sampling = false
+
+    # Smooth occupied height pixels when informed sampling is enabled.
+    # @type boolean
+    height_grid_smooth_geometry = false
+
+    # Raw intensity scale used before local brightness normalization.
+    # Zero disables photometric registration. Requires height_grid.
+    # @type number
+    # @min 0
+    height_grid_intensity_scale = 0.0
+
     # How strongly a new scan moves the distribution stored in a voxel. Higher
     # values track changes in the environment faster and keep less history.
     # @type number
