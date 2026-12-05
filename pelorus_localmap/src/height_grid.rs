@@ -330,6 +330,7 @@ pub struct HeightGridMap {
     informed: bool,
     smooth_geometry: bool,
     intensity_scale: f32,
+    intensity_preprocessed: bool,
     free_device_slots: Vec<u32>,
     next_device_slot: u32,
     device_batch_keys: Vec<Key>,
@@ -354,6 +355,10 @@ impl HeightGridMap {
     pub fn enable_device_host_fallback(&mut self) {
         assert!(self.tiles.is_empty());
         self.mirror_device_pixels = true;
+    }
+
+    pub fn set_intensity_preprocessed(&mut self, enabled: bool) {
+        self.intensity_preprocessed = enabled;
     }
 
     pub fn uses_informed_sampling(&self) -> bool {
@@ -584,11 +589,23 @@ impl HeightGridMap {
         tile.geometry(z, u, v, corners)
     }
 
-    /// Local brightness normalization on a coarse spherical image. The input
-    /// intensity is in Pelorus's normalized point format (raw / 255).
+    /// Prepare registration intensities in the normalized 0..1 convention.
+    /// Synchronization supplies raw-scale values, including projected images.
+    /// Legacy input uses local brightness normalization on a coarse sphere.
     pub fn normalize_scan_intensity(&self, points: &[PointXYZIT]) -> Option<Vec<PointXYZIT>> {
         if self.intensity_scale <= 0.0 {
             return None;
+        }
+        if self.intensity_preprocessed {
+            return Some(
+                points
+                    .iter()
+                    .map(|&point| PointXYZIT {
+                        intensity: point.intensity / 255.0,
+                        ..point
+                    })
+                    .collect(),
+            );
         }
         let (min, max) = points
             .iter()

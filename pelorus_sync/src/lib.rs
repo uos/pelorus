@@ -18,6 +18,7 @@ const _: () = assert!(
 pub mod ahrs;
 pub mod imu;
 mod naive_preint;
+mod photometric;
 #[cfg(not(feature = "rayon"))]
 use pelorus_core::adaptive_execution::ExecutionMode;
 #[cfg(feature = "rayon")]
@@ -2133,25 +2134,43 @@ fn filter_downsample_inner<const N: usize, P: PointConvertible<N> + Send + Sync>
         let point_skip = sync_params.downsample.point_skip.max(1);
 
         eval.start("filter_downsample/bypass_filter_map")?;
-        #[cfg(feature = "rayon")]
-        match mode {
-            ExecutionMode::Sequential => buffers.filtered_cloud.extend(
+        if let Some(config) = &sync_params.photometric {
+            let mut projected: Vec<_> = ros_pointcloud2::try_into_iter(source)?
+                .map(|point| {
+                    map_to_non_trait(point).unwrap_or(PointXYZIT {
+                        x: f32::NAN,
+                        y: f32::NAN,
+                        z: f32::NAN,
+                        intensity: 0.0,
+                        timestamp: f32::NAN,
+                    })
+                })
+                .collect();
+            photometric::normalize(&mut projected, config)?;
+            buffers
+                .filtered_cloud
+                .extend(projected.into_iter().filter_map(filter_map_point));
+        } else {
+            #[cfg(feature = "rayon")]
+            match mode {
+                ExecutionMode::Sequential => buffers.filtered_cloud.extend(
+                    ros_pointcloud2::try_into_iter(source)?
+                        .filter_map(map_to_non_trait)
+                        .filter_map(filter_map_point),
+                ),
+                ExecutionMode::Rayon => buffers.filtered_cloud.par_extend(
+                    ros_pointcloud2::try_into_par_iter(source)?
+                        .filter_map(map_to_non_trait)
+                        .filter_map(filter_map_point),
+                ),
+            }
+            #[cfg(not(feature = "rayon"))]
+            buffers.filtered_cloud.extend(
                 ros_pointcloud2::try_into_iter(source)?
                     .filter_map(map_to_non_trait)
                     .filter_map(filter_map_point),
-            ),
-            ExecutionMode::Rayon => buffers.filtered_cloud.par_extend(
-                ros_pointcloud2::try_into_par_iter(source)?
-                    .filter_map(map_to_non_trait)
-                    .filter_map(filter_map_point),
-            ),
+            );
         }
-        #[cfg(not(feature = "rayon"))]
-        buffers.filtered_cloud.extend(
-            ros_pointcloud2::try_into_iter(source)?
-                .filter_map(map_to_non_trait)
-                .filter_map(filter_map_point),
-        );
         eval.stop("filter_downsample/bypass_filter_map")?;
 
         #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]

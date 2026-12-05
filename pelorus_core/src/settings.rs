@@ -111,8 +111,28 @@ pub enum KinematicModel {
     Ackermann { imu_to_rear_axle: Vector3<Real> },
 }
 
+/// Projection and brightness filtering applied before scan filtering and deskew.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhotometricParameters {
+    pub enabled: bool,
+    pub organized: bool,
+    pub width: usize,
+    pub height: usize,
+    pub fov_up_deg: f32,
+    pub fov_down_deg: f32,
+    pub window: [usize; 2],
+    pub offset_lut: Vec<i32>,
+    pub high_pass_fir: Vec<f32>,
+    pub low_pass_fir: Vec<f32>,
+    pub masks: Vec<[usize; 4]>,
+    #[serde(default)]
+    pub intensity_scale: f32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncParameters {
+    #[serde(default)]
+    pub photometric: Option<PhotometricParameters>,
     pub lidar_scan_stride: usize,
     pub lidar_scan_warmup: usize,
     pub imu: ImuConfigParameter,

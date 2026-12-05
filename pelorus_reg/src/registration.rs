@@ -273,6 +273,10 @@ impl RegistrationState {
             config.map_height_grid_smooth_geometry,
             config.map_height_grid_intensity_scale,
         ));
+        self.height_grid
+            .as_mut()
+            .unwrap()
+            .set_intensity_preprocessed(config.sync_params.photometric.is_some());
         #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
         {
             self.height_grid_backend = ActiveBackend::detect(config);
@@ -1766,18 +1770,18 @@ impl RegistrationState {
                                 let Some(matched) = grid.query_fine(&world, measured) else {
                                     continue;
                                 };
-                                // Fine samples overlap the coarse scan. Limit
-                                // their information so correlated rows or one
-                                // sharp pixel gradient cannot dominate it.
-                                let scale = if kind == 1 {
-                                    0.0015 * 255.0 * 0.25
-                                } else {
-                                    0.25
-                                };
+                                // Photometric differences are normalized to 0..1. Convert
+                                // them to metres using the upstream intensity scale.
+                                // Fine geometry retains its correlated-row attenuation.
+                                let scale = if kind == 1 { 0.0015 * 255.0 } else { 0.25 };
                                 let residual = matched.residual * scale;
                                 let gradient = matched.gradient * scale;
-                                let weight = (0.015 / residual.abs().max(0.015)).sqrt()
-                                    * (0.35 / gradient.norm().max(0.35));
+                                let weight = if kind == 1 {
+                                    (0.1 / residual.abs().max(0.1)).sqrt()
+                                } else {
+                                    (0.015 / residual.abs().max(0.015)).sqrt()
+                                        * (0.35 / gradient.norm().max(0.35))
+                                };
                                 write_measurement(
                                     *num_measurements,
                                     world.coords.cast(),

@@ -650,6 +650,50 @@ fn ast_to_config_inner(
     let (min_x, max_x) = filter.bounding_box.x.bounds(f64::MIN, f64::MAX);
     let (min_y, max_y) = filter.bounding_box.y.bounds(f64::MIN, f64::MAX);
     let (min_z, max_z) = filter.bounding_box.z.bounds(f64::MIN, f64::MAX);
+    let mut photometric = preprocessing.photometric;
+    photometric.intensity_scale = map.height_grid_intensity_scale;
+    if photometric.enabled {
+        anyhow::ensure!(
+            map.height_grid && photometric.intensity_scale > 0.0,
+            "photometric preprocessing requires height-grid intensity"
+        );
+        anyhow::ensure!(
+            photometric.width > 0
+                && photometric.height > 0
+                && photometric
+                    .width
+                    .checked_mul(photometric.height)
+                    .is_some_and(|n| n <= 4_194_304),
+            "photometric image must contain 1..=4194304 pixels"
+        );
+        anyhow::ensure!(
+            photometric
+                .window
+                .iter()
+                .all(|n| *n > 0 && n % 2 == 1 && *n <= 255),
+            "photometric window dimensions must be odd and in 1..=255"
+        );
+        anyhow::ensure!(
+            photometric.fov_down_deg.is_finite()
+                && photometric.fov_up_deg.is_finite()
+                && photometric.fov_down_deg >= -90.0
+                && photometric.fov_up_deg <= 90.0
+                && photometric.fov_down_deg < photometric.fov_up_deg,
+            "invalid photometric vertical field of view"
+        );
+        anyhow::ensure!(
+            photometric.offset_lut.is_empty() || photometric.offset_lut.len() == photometric.height,
+            "photometric offset_lut must have one entry per image row"
+        );
+        anyhow::ensure!(
+            [&photometric.high_pass_fir, &photometric.low_pass_fir]
+                .iter()
+                .all(|kernel| kernel.len() <= 255
+                    && (kernel.is_empty() || kernel.len() % 2 == 1)
+                    && kernel.iter().all(|v| v.is_finite())),
+            "invalid photometric FIR kernel"
+        );
+    }
     let (min_dist, max_dist) = filter.distance.range.bounds(0.0, f64::MAX / 2.5);
     let (left, right) = filter.horizontal_fov.degrees.bounds(-180.0, 180.0);
     let (min_intensity, max_intensity) = filter.intensity.values.bounds(f64::MIN, f64::MAX);
@@ -739,6 +783,7 @@ fn ast_to_config_inner(
             synchronous_mode: false,
         },
         sync_params: SyncParameters {
+            photometric: photometric.enabled.then_some(photometric),
             lidar_scan_stride: lidar.scan_stride.max(1),
             lidar_scan_warmup: lidar.scan_warmup,
             lidar_vendor,

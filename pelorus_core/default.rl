@@ -78,6 +78,22 @@ registration {
 # points before they cost anything downstream, so anything excluded here is work
 # the registration never has to do.
 preprocessing {
+  # Optional raw-scan photometric preprocessing for height-grid intensity.
+  # The intensity filter operates on the normalized image when enabled.
+  photometric {
+    enabled = false
+    organized = false
+    width = 720
+    height = 180
+    fov_up_deg = 90.0
+    fov_down_deg = -90.0
+    window = [31, 7]
+    offset_lut = []
+    high_pass_fir = []
+    low_pass_fir = []
+    masks = []
+  }
+
   # Reduces the number of points that reach the registration.
   downsample {
     # @recommended

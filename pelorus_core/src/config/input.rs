@@ -428,6 +428,7 @@ pub(super) struct RawPreprocessingFilter {
 
 #[derive(Deserialize)]
 pub(super) struct RawPreprocessing {
+    pub(super) photometric: crate::PhotometricParameters,
     pub(super) downsample: RawPreprocessingDownsample,
     pub(super) filter: RawPreprocessingFilter,
     pub(super) initial_scan_accumulate: usize,
