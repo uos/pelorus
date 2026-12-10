@@ -10,13 +10,13 @@ use serde::{Deserialize, Deserializer};
 use crate::real;
 use crate::{
     CoordinateSystem, DownsampleParameters, ExecutionPolicy, ImuCalibrationParameters,
-    ImuConfigParameter, ImuDriverConfig, ImuDriverType, ImuParameters, KinematicModel,
-    LidarDriverConfig, LidarDriverType, LidarVendor, LioConfig, MadgwickSetting, McapConfig,
-    OdometryRate, OusterConfig, OusterTimestampMode, PassthroughFilterParameters, Pipelining,
-    PlanarLeveling, PointCloudMode, PreprocessingBackend, Qos, Reliability, RerunConfig,
-    RerunMapConfig, RobosenseConfig, RobosenseModel, RobosenseTimestampMode, SensorDriverConfig,
-    SyncNodeParameters, SyncParameters, VelodyneConfig, VelodyneModel, VelodyneTimestampMode,
-    XsensConfig, XsensTimestampMode,
+    ImuConfigParameter, ImuDriverConfig, ImuDriverType, ImuParameters, IntensityParameters,
+    KinematicModel, LidarDriverConfig, LidarDriverType, LidarVendor, LioConfig, MadgwickSetting,
+    McapConfig, OdometryRate, OusterConfig, OusterTimestampMode, PassthroughFilterParameters,
+    Pipelining, PlanarLeveling, PointCloudMode, PreprocessingBackend, Qos, Reliability,
+    RerunConfig, RerunMapConfig, RobosenseConfig, RobosenseModel, RobosenseTimestampMode,
+    SensorDriverConfig, SyncNodeParameters, SyncParameters, VelodyneConfig, VelodyneModel,
+    VelodyneTimestampMode, XsensConfig, XsensTimestampMode,
 };
 
 /// A struct that holds the user and default configuration variable maps.
@@ -257,6 +257,37 @@ mod override_tests {
     }
 
     #[test]
+    fn the_preprocessing_backend_covers_all_preprocessing() {
+        let defaults = ratslang::compile_code(DEFAULTS).unwrap();
+        let user = ratslang::compile_code("preprocessing.downsample.backend = CPU").unwrap();
+        let message = format!("{:#}", ast_to_config(defaults, user).err().unwrap());
+        assert!(
+            message.contains("'preprocessing.downsample.backend' is now 'preprocessing.backend'"),
+            "{message}"
+        );
+        let config = config_with("preprocessing.backend = CPU");
+        assert_eq!(
+            config.sync_params.preprocessing_backend,
+            crate::PreprocessingBackend::Cpu
+        );
+    }
+
+    #[test]
+    fn intensity_keeps_the_full_scan_and_bypass_decides_the_output() {
+        let config = config_with(
+            "registration.intensity.scale = 1.0\npreprocessing.downsample.bypass_output_downsample = false",
+        );
+        let downsample = &config.sync_params.downsample;
+        assert!(downsample.keep_full_scan && !downsample.bypass_output_downsample);
+        let config = config_with("preprocessing.downsample.bypass_output_downsample = false");
+        let downsample = &config.sync_params.downsample;
+        assert!(!downsample.keep_full_scan && !downsample.bypass_output_downsample);
+        let config = config_with("preprocessing.downsample.bypass_output_downsample = true");
+        let downsample = &config.sync_params.downsample;
+        assert!(downsample.keep_full_scan && downsample.bypass_output_downsample);
+    }
+
+    #[test]
     fn exports_and_offline_settings_have_the_names_polarstern_uses() {
         let config = config_with("");
         assert!(config.export.trajectory.is_none());
@@ -328,6 +359,26 @@ offline.cache_stream = false
         let config = ast_to_config(defaults, user).unwrap();
 
         assert_eq!(config.odometry_rate, crate::OdometryRate::ImuAndLidar);
+    }
+
+    #[test]
+    fn photometric_is_a_switch_with_its_settings_in_a_block() {
+        let config = |overrides: &[&str]| {
+            let overrides: Vec<String> = overrides.iter().map(|o| (*o).to_owned()).collect();
+            let user = user_config_with_overrides(None, &parse_overrides(&overrides).unwrap());
+            ast_to_config(ratslang::compile_code(DEFAULTS).unwrap(), user.unwrap()).unwrap()
+        };
+        assert!(config(&[]).sync_params.photometric.is_none());
+        let photometric = config(&[
+            "registration.intensity.scale=1.0",
+            "preprocessing.photometric=true",
+            "preprocessing.photometric.width=1024",
+        ])
+        .sync_params
+        .photometric
+        .expect("photometric is on");
+        assert_eq!(photometric.width, 1024);
+        assert_eq!(photometric.height, 180);
     }
 
     #[test]
@@ -521,22 +572,17 @@ fn ast_to_config_inner(
     };
     // A laser scan is planar, and Pelorus turns it into a cloud in Ouster layout.
     let planar = matches!(lidar.subscriber_mode, PointCloudMode::LaserScan);
+    let intensity = IntensityParameters {
+        scale: registration.intensity.scale,
+        voxels: registration.intensity.voxels,
+        min_incidence_deg: registration.intensity.min_incidence,
+        max_images: registration.intensity.max_images,
+    };
     anyhow::ensure!(
-        !map.height_grid || !planar,
-        "height grids require a 3D lidar"
+        !intensity.enabled() || !planar,
+        "registration.intensity requires a 3D lidar"
     );
     let cpu_only = parallelism.cpu_only || planar;
-    anyhow::ensure!(
-        map.height_grid
-            || !(map.height_grid_informed_sampling
-                || map.height_grid_smooth_geometry
-                || map.height_grid_intensity_scale > 0.0),
-        "informed sampling, smoothing and intensity require registration.map.height_grid"
-    );
-    anyhow::ensure!(
-        !map.height_grid_smooth_geometry || map.height_grid_informed_sampling,
-        "geometry smoothing requires registration.map.height_grid_informed_sampling"
-    );
     let lidar_vendor = if planar {
         LidarVendor::Ouster
     } else {
@@ -650,12 +696,24 @@ fn ast_to_config_inner(
     let (min_x, max_x) = filter.bounding_box.x.bounds(f64::MIN, f64::MAX);
     let (min_y, max_y) = filter.bounding_box.y.bounds(f64::MIN, f64::MAX);
     let (min_z, max_z) = filter.bounding_box.z.bounds(f64::MIN, f64::MAX);
-    let mut photometric = preprocessing.photometric;
-    photometric.intensity_scale = map.height_grid_intensity_scale;
-    if photometric.enabled {
+    let raw = preprocessing.photometric;
+    let photometric = crate::PhotometricParameters {
+        organized: raw.organized,
+        width: raw.width,
+        height: raw.height,
+        fov_up_deg: raw.fov_up_deg,
+        fov_down_deg: raw.fov_down_deg,
+        window: raw.window,
+        offset_lut: raw.offset_lut,
+        high_pass_fir: raw.high_pass_fir,
+        low_pass_fir: raw.low_pass_fir,
+        masks: raw.masks,
+        intensity_scale: intensity.scale,
+    };
+    if raw.value {
         anyhow::ensure!(
-            map.height_grid && photometric.intensity_scale > 0.0,
-            "photometric preprocessing requires height-grid intensity"
+            intensity.enabled(),
+            "preprocessing.photometric requires a nonzero registration.intensity.scale"
         );
         anyhow::ensure!(
             photometric.width > 0
@@ -743,10 +801,7 @@ fn ast_to_config_inner(
         map_resolution: real(map.resolution.value),
         map_capacity: map.capacity,
         map_multiresolution: map.resolution.r#type,
-        map_height_grid: map.height_grid,
-        map_height_grid_informed_sampling: map.height_grid_informed_sampling,
-        map_height_grid_smooth_geometry: map.height_grid_smooth_geometry,
-        map_height_grid_intensity_scale: map.height_grid_intensity_scale,
+        intensity,
         lidar_planar: planar,
         dist_update_sensitivity: map.distribution_update_sensitivity,
         ekf_max_iterations: registration.max_iter,
@@ -783,7 +838,7 @@ fn ast_to_config_inner(
             synchronous_mode: false,
         },
         sync_params: SyncParameters {
-            photometric: photometric.enabled.then_some(photometric),
+            photometric: raw.value.then_some(photometric),
             lidar_scan_stride: lidar.scan_stride.max(1),
             lidar_scan_warmup: lidar.scan_warmup,
             lidar_vendor,
@@ -793,14 +848,16 @@ fn ast_to_config_inner(
             downsample: DownsampleParameters {
                 voxel_size: (preprocessing.downsample.query_resolution_factor
                     * map.resolution.value) as f32,
-                bypass_output_downsample: preprocessing.downsample.bypass_output_downsample
-                    || map.height_grid,
+                bypass_output_downsample: preprocessing.downsample.bypass_output_downsample,
+                // Intensity images take the full deskewed scan.
+                keep_full_scan: preprocessing.downsample.bypass_output_downsample
+                    || intensity.enabled(),
                 point_skip: preprocessing.downsample.point_skip,
-                backend: if cpu_only || map.height_grid {
-                    PreprocessingBackend::Cpu
-                } else {
-                    preprocessing.downsample.backend
-                },
+            },
+            preprocessing_backend: if cpu_only {
+                PreprocessingBackend::Cpu
+            } else {
+                preprocessing.backend
             },
             passthrough_filter,
             global_zero_frame: filter.polygon_2d.global_zero_frame,
@@ -840,6 +897,7 @@ const RENAMED_KEYS: &[(&str, &str)] = &[
     ("output.export.trajectory", "output.trajectory"),
     ("output.export.latency", "output.latency"),
     ("output.export.processing_time", "output.processing_time"),
+    ("preprocessing.downsample.backend", "preprocessing.backend"),
 ];
 
 fn reject_renamed_keys(assigned: &[String]) -> anyhow::Result<()> {

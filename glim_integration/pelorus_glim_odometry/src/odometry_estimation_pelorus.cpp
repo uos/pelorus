@@ -89,7 +89,7 @@ public:
           ofs << "}\n";
           ofs << "lidar.as_sync = true\n";
           ofs << "preprocessing.downsample.bypass_output_downsample = true\n";
-          ofs << "preprocessing.downsample.backend = Backend\n";
+          ofs << "preprocessing.backend = Backend\n";
           ofs << "preprocessing.downsample.query_resolution_factor = "
               << query_resolution_factor << "\n";
           if (map_resolution_m > 0.0)

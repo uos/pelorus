@@ -6,6 +6,9 @@ use super::*;
 fn metres<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
     ratslang::serde::length::deserialize(d).map(|v| v.get::<meter>())
 }
+fn degrees<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    ratslang::serde::angle::deserialize(d).map(|v| v.get::<degree>())
+}
 fn seconds<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
     ratslang::serde::time::deserialize(d).map(|v| v.get::<second>())
 }
@@ -372,8 +375,6 @@ pub(super) struct RawParallelism {
 
 #[derive(Deserialize)]
 pub(super) struct RawPreprocessingDownsample {
-    #[serde(deserialize_with = "name_preprocessingbackend")]
-    pub(super) backend: PreprocessingBackend,
     pub(super) bypass_output_downsample: bool,
     pub(super) point_skip: usize,
     pub(super) query_resolution_factor: f64,
@@ -427,8 +428,26 @@ pub(super) struct RawPreprocessingFilter {
 }
 
 #[derive(Deserialize)]
+pub(super) struct RawPhotometric {
+    #[serde(rename = "$value")]
+    pub(super) value: bool,
+    pub(super) organized: bool,
+    pub(super) width: usize,
+    pub(super) height: usize,
+    pub(super) fov_up_deg: f32,
+    pub(super) fov_down_deg: f32,
+    pub(super) window: [usize; 2],
+    pub(super) offset_lut: Vec<i32>,
+    pub(super) high_pass_fir: Vec<f32>,
+    pub(super) low_pass_fir: Vec<f32>,
+    pub(super) masks: Vec<[usize; 4]>,
+}
+
+#[derive(Deserialize)]
 pub(super) struct RawPreprocessing {
-    pub(super) photometric: crate::PhotometricParameters,
+    #[serde(deserialize_with = "name_preprocessingbackend")]
+    pub(super) backend: PreprocessingBackend,
+    pub(super) photometric: RawPhotometric,
     pub(super) downsample: RawPreprocessingDownsample,
     pub(super) filter: RawPreprocessingFilter,
     pub(super) initial_scan_accumulate: usize,
@@ -445,17 +464,23 @@ pub(super) struct RawRegistrationMapResolution {
 #[derive(Deserialize)]
 pub(super) struct RawRegistrationMap {
     pub(super) capacity: usize,
-    pub(super) height_grid: bool,
-    pub(super) height_grid_informed_sampling: bool,
-    pub(super) height_grid_smooth_geometry: bool,
-    pub(super) height_grid_intensity_scale: f32,
     pub(super) distribution_update_sensitivity: f32,
     pub(super) resolution: RawRegistrationMapResolution,
 }
 
 #[derive(Deserialize)]
+pub(super) struct RawRegistrationIntensity {
+    pub(super) scale: f32,
+    pub(super) voxels: usize,
+    #[serde(deserialize_with = "degrees")]
+    pub(super) min_incidence: f64,
+    pub(super) max_images: usize,
+}
+
+#[derive(Deserialize)]
 pub(super) struct RawRegistration {
     pub(super) map: RawRegistrationMap,
+    pub(super) intensity: RawRegistrationIntensity,
     pub(super) max_iter: usize,
     pub(super) correspondence_searches: usize,
     #[serde(deserialize_with = "metres")]
