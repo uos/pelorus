@@ -111,8 +111,29 @@ pub enum KinematicModel {
     Ackermann { imu_to_rear_axle: Vector3<Real> },
 }
 
+/// Projection and brightness filtering applied before scan filtering and deskew.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhotometricParameters {
+    pub organized: bool,
+    pub width: usize,
+    pub height: usize,
+    pub fov_up_deg: f32,
+    pub fov_down_deg: f32,
+    pub window: [usize; 2],
+    pub offset_lut: Vec<i32>,
+    pub high_pass_fir: Vec<f32>,
+    pub low_pass_fir: Vec<f32>,
+    pub masks: Vec<[usize; 4]>,
+    #[serde(default)]
+    pub intensity_scale: f32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncParameters {
+    /// Where all preprocessing runs.
+    pub preprocessing_backend: PreprocessingBackend,
+    #[serde(default)]
+    pub photometric: Option<PhotometricParameters>,
     pub lidar_scan_stride: usize,
     pub lidar_scan_warmup: usize,
     pub imu: ImuConfigParameter,
@@ -151,12 +172,34 @@ pub struct UndistortParameters {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownsampleParameters {
     pub voxel_size: f32,
+    /// Publish the full deskewed scan instead of the downsampled one.
     pub bypass_output_downsample: bool,
+    /// Keep the full deskewed scan next to the downsampled one, for the output
+    /// or for the intensity images.
+    pub keep_full_scan: bool,
     pub point_skip: usize,
-    pub backend: PreprocessingBackend,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Copy, Serialize, Deserialize)]
+/// Photometric registration from lidar intensity, see `registration.intensity`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct IntensityParameters {
+    /// Factor on the raw intensity before brightness normalization. Zero disables.
+    pub scale: f32,
+    /// Voxels with photometric rows per scan.
+    pub voxels: usize,
+    /// Degrees.
+    pub min_incidence_deg: f64,
+    /// Voxels that hold intensity images at most.
+    pub max_images: usize,
+}
+
+impl IntensityParameters {
+    pub fn enabled(&self) -> bool {
+        self.scale > 0.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PreprocessingBackend {
     Cpu,
     Backend,
@@ -324,6 +367,8 @@ pub struct LioConfig {
     pub map_capacity: usize,
     /// Experimental CPU map with geometry-selected support at four resolutions.
     pub map_multiresolution: bool,
+    /// Photometric registration from lidar intensity.
+    pub intensity: IntensityParameters,
     /// The lidar is a 2D scanner (lidar.subscriber_mode = LaserScan). The map
     /// fits lines in its scan plane and the filter estimates the pose in it.
     pub lidar_planar: bool,

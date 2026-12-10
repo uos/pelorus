@@ -97,11 +97,11 @@ def get_workspace_info(root: Path):
 
 
 def cuda_variants(root: Path) -> dict[str, set[str]]:
-    """CUDA variants the release workflow actually builds, as "12-8" and so on.
+    """CUDA version variants the release workflow builds, as "12-8" and so on.
 
-    The GLIM plugin is kept apart because it is offered for fewer of them: the
-    plugin is a dependency declaration on a libpelorus variant, and GLIM upstream
-    supports a narrower set of CUDA versions than libpelorus is built for.
+    The GPU build covers CUDA and Vulkan in one package, so a release without a
+    CUDA matrix builds none, and the docs must not offer any. The GLIM plugin is
+    kept apart because it can be offered for fewer variants than libpelorus.
 
     Commented-out matrix rows are skipped, so a variant that is on hold does not
     have to be documented.
@@ -126,10 +126,6 @@ def cuda_variants(root: Path) -> dict[str, set[str]]:
         re.findall(r'glim_odometry-cuda([0-9]+-[0-9]+)"', glim_script.read_text(encoding="utf-8"))
     )
 
-    if not general:
-        raise ValueError(f"Could not find any cuda matrix entries in {release}")
-    if not glim:
-        raise ValueError(f"Could not find any glim cuda package names in {glim_script}")
     return {"general": general, "glim": glim}
 
 
@@ -270,8 +266,8 @@ def check_pelorus_cli_cargo(root: Path, info: dict, fix: bool) -> list[str]:
 
 
 def check_release_workflow(root: Path, info: dict, fix: bool) -> list[str]:
-    """The release builds the Vulkan deb with its own depends line."""
-    path = root / "scripts" / "release" / "rawlibs-vulkan.bash"
+    """The release builds the GPU deb with its own depends line."""
+    path = root / "scripts" / "release" / "rawlibs-gpu.bash"
     content = path.read_text(encoding="utf-8")
     expected = f'minot (>= {info["min_ver"]}), minot (<< {info["next_ver"]}~)'
     found = re.findall(r"minot \(>= [^)]+\), minot \(<< [^)]+\)", content)

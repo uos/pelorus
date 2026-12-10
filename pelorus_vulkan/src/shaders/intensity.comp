@@ -1,0 +1,1271 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+
+// Intensity images of the image-level cells of the multiresolution map,
+// following the CPU reference in pelorus_localmap/src/intensity.rs operation by
+// operation. The host prepends the common point types and push constants, and
+// defines SIDE, the largest image side, and one IM_* or SC_* kernel. The IM_*
+// kernels work on the images, the SC_* kernels on the scan. Both layouts share
+// the bindings of the map, the image keys, the image table, the grouped points,
+// the integer readback and the parameters.
+#ifdef IM_INTEGRATE
+// Few threads per image keep many images resident at once.
+#define THREADS 64u
+layout(local_size_x = 64) in;
+#else
+layout(local_size_x = 256) in;
+#endif
+
+#define PIXELS (SIDE * SIDE)
+// Doubles per image header.
+#define HEADER 48
+#define H_SUM 0
+#define H_OUTER 3
+#define H_ROTATION 9
+#define H_ORIGIN 18
+#define H_PREVIOUS_ROTATION 21
+#define H_PREVIOUS_ORIGIN 30
+#define H_CENTROID 33
+#define H_STRUCTURE 36
+#define H_COUNT 39
+#define H_OBSERVED 40
+#define H_WIDTH 41
+#define H_HEIGHT 42
+// Doubles per view in the readback: observed, rotation, centroid, structure.
+#define VIEW 16
+#define INVALID 0xffffffffu
+
+// Parameters, all doubles, after the pose quaternion and translation.
+#define P_PIXEL_SIZE 7
+#define P_RESOLUTION 8
+#define P_COS_TOLERANCE 9
+#define P_WEIGHT 10
+#define P_HUBER 11
+#define P_DOWNSAMPLE 12
+#define P_RESOLUTION_F32 13
+
+struct MRCell {
+  ivec3 key;
+  uint scan;
+  uint64_t count;
+  float mean[3];
+  float cov[9];
+};
+
+layout(scalar, set = 0, binding = 0) readonly buffer Cells { MRCell cells[]; };
+layout(std430, set = 0, binding = 1) readonly buffer CellTable { uint cell_table[]; };
+layout(std430, set = 0, binding = 2) buffer SlotKeys { ivec4 slot_keys[]; };
+layout(std430, set = 0, binding = 8) buffer ImageTable { uint image_table[]; };
+// Points of the scan grouped by image cell, five doubles each: world
+// position, weight and raw intensity.
+layout(std430, set = 0, binding = 9) buffer Records { double records[]; };
+layout(std430, set = 0, binding = 12) buffer OutInts { int out_i[]; };
+layout(std430, set = 0, binding = 13) readonly buffer Params { double params[]; };
+
+#if defined(SC_CLEAR) || defined(SC_GROUP_KEYS) || defined(SC_GROUP_INSERT) ||                  \
+    defined(SC_GROUP_GATHER) || defined(SC_GROUP_LIST) || defined(SC_DOWN_KEYS) ||            \
+    defined(SC_DOWN_INSERT) || defined(SC_DOWN_LO) || defined(SC_DOWN_INDEX) ||                \
+    defined(SC_DOWN_EMIT) || defined(SC_ORDER_KEYS) || defined(SC_ORDER_EMIT)
+#define SCAN_LAYOUT
+#endif
+
+#ifdef SCAN_LAYOUT
+// Push constants: n items, cap the cell table size, valid_size the cell count,
+// k the pool size, j the image table size, table_cap the scan table size,
+// scan_number the value a cleared scan table entry takes and unique_key_count
+// the axis of an ordering pass.
+layout(std430, set = 0, binding = 3) readonly buffer Scan { Point scan[]; };
+layout(std430, set = 0, binding = 4) buffer PointKeys { int point_keys[]; };
+layout(std430, set = 0, binding = 5) buffer PointSlots { uint point_slot[]; };
+layout(std430, set = 0, binding = 6) buffer TableOwner { uint table_owner[]; };
+layout(std430, set = 0, binding = 7) buffer TableA { uint table_a[]; };
+layout(std430, set = 0, binding = 10) buffer TableB { uint table_b[]; };
+layout(std430, set = 0, binding = 11) buffer TableC { uint table_c[]; };
+layout(std430, set = 0, binding = 14) buffer Distances { uint distances[]; };
+layout(std430, set = 0, binding = 15) buffer Unsorted { double unsorted[]; };
+layout(std430, set = 0, binding = 16) buffer SortKeys { uint sort_keys[]; };
+layout(std430, set = 0, binding = 17) buffer SortValues { uint sort_values[]; };
+#else
+// Push constants: n items, cap the cell table size, valid_size the cell count,
+// k the pool size, j the image table size.
+layout(std430, set = 0, binding = 3) buffer Headers { double headers[]; };
+layout(std430, set = 0, binding = 4) buffer Weights { float weights[]; };
+layout(std430, set = 0, binding = 5) buffer IntensityWeights { float intensity_weights[]; };
+layout(std430, set = 0, binding = 6) buffer Intensity { float intensity[]; };
+layout(std430, set = 0, binding = 7) buffer Smoothed { float smoothed[]; };
+layout(std430, set = 0, binding = 10) readonly buffer Groups { int groups[]; };
+layout(std430, set = 0, binding = 11) buffer OutDoubles { double out_d[]; };
+layout(std430, set = 0, binding = 14) readonly buffer Updates { int updates[]; };
+layout(std430, set = 0, binding = 15) readonly buffer Samples { double samples[]; };
+#endif
+
+uint mr_hash(ivec3 key) {
+  uint h = uint(key.x) * 73856093u + uint(key.y) * 471943u + uint(key.z) * 83492791u;
+  h ^= h >> 16;
+  h *= 0x85ebca6bu;
+  h ^= h >> 13;
+  h *= 0xc2b2ae35u;
+  return h ^ (h >> 16);
+}
+int find_cell(ivec3 key) {
+  if (pc.valid_size == 0)
+    return -1;
+  uint capacity = pc.cap;
+  uint slot = mr_hash(key) & (capacity - 1);
+  for (uint probe = 0; probe < capacity; probe++) {
+    uint index = cell_table[slot];
+    if (index == 0xffffffffu)
+      return -1;
+    if (all(equal(cells[index].key, key)))
+      return int(index);
+    slot = (slot + 1) & (capacity - 1);
+  }
+  return -1;
+}
+int find_image(ivec3 key) {
+  uint capacity = pc.j;
+  uint slot = mr_hash(key) & (capacity - 1);
+  for (uint probe = 0; probe < capacity; probe++) {
+    uint entry = image_table[slot];
+    if (entry == 0u)
+      return -1;
+    ivec4 k = slot_keys[entry - 1u];
+    if (k.w != 0 && all(equal(k.xyz, key)))
+      return int(entry - 1u);
+    slot = (slot + 1) & (capacity - 1);
+  }
+  return -1;
+}
+// Round half away from zero, exactly as f64::round.
+double round_away(double x) {
+  precise double a = abs(x);
+  precise double f = floor(a);
+  precise double r = (a - f >= 0.5LF) ? f + 1.0LF : f;
+  return x < 0.0LF ? -r : r;
+}
+// nalgebra's isometry times point: t = 2 (q x v), (t w + q x t) + v, plus t.
+void transform(double x, double y, double z, out double p[3]) {
+  precise double qx = params[0], qy = params[1], qz = params[2], qw = params[3];
+  precise double tx = (qy * z - qz * y) * 2.0LF, ty = (qz * x - qx * z) * 2.0LF,
+                 tz = (qx * y - qy * x) * 2.0LF;
+  precise double p0 = ((tx * qw + (qy * tz - qz * ty)) + x) + params[4];
+  precise double p1 = ((ty * qw + (qz * tx - qx * tz)) + y) + params[5];
+  precise double p2 = ((tz * qw + (qx * ty - qy * tx)) + z) + params[6];
+  p[0] = p0;
+  p[1] = p1;
+  p[2] = p2;
+}
+// Single precision quotient as IEEE division rounds it. The double quotient
+// rounded to single is the correctly rounded single quotient.
+float div_f32(float a, float b) { return float(double(a) / double(b)); }
+// Saturating conversion to i32, as Rust's `as i32`.
+int saturate_i32(double x) {
+  if (x >= 2147483647.0LF)
+    return 2147483647;
+  if (x <= -2147483648.0LF)
+    return -2147483648;
+  return int(x);
+}
+bool finite_f64(double x) { return !isnan(x) && !isinf(x); }
+
+#ifdef SCAN_LAYOUT
+ivec3 point_key(uint i) {
+  return ivec3(point_keys[3 * i], point_keys[3 * i + 1], point_keys[3 * i + 2]);
+}
+// Slot of the scan table that holds the key of point i. The first point of a
+// key to arrive owns the slot, the key of a slot is the key of its owner.
+uint insert_point(uint i) {
+  ivec3 key = point_key(i);
+  uint capacity = pc.table_cap;
+  uint slot = mr_hash(key) & (capacity - 1);
+  for (uint probe = 0; probe < capacity; probe++) {
+    uint owner = atomicCompSwap(table_owner[slot], 0u, i + 1u);
+    if (owner == 0u || all(equal(point_key(owner - 1u), key)))
+      return slot;
+    slot = (slot + 1) & (capacity - 1);
+  }
+  return INVALID;
+}
+#endif
+
+#ifdef SC_CLEAR
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.n)
+    return;
+  table_owner[i] = 0u;
+  table_a[i] = pc.scan_number;
+  table_b[i] = pc.scan_number;
+  table_c[i] = pc.scan_number;
+}
+#endif
+
+#ifdef SC_GROUP_KEYS
+// The map point of each scan point and its image cell, as group_scan.
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.n)
+    return;
+  point_slot[i] = INVALID;
+  Point p = scan[i];
+  precise double lx = double(p.x), ly = double(p.y), lz = double(p.z);
+  precise double range = sqrt((lx * lx + ly * ly) + lz * lz);
+  if (!finite_f64(range) || range == 0.0LF)
+    return;
+  double world[3];
+  transform(lx, ly, lz, world);
+  precise double inverse = 1.0LF / range;
+  float weight = float(min(inverse, 0.5LF));
+  precise float value = p.i * 255.0;
+  if (isnan(p.i) || isinf(p.i) || !(p.i >= 0.0))
+    value = -1.0;
+  float resolution = float(params[P_RESOLUTION_F32]);
+  int key[3];
+  for (int a = 0; a < 3; a++) {
+    float w = float(world[a]);
+    if (isnan(w) || isinf(w))
+      return;
+    key[a] = saturate_i32(double(floor(div_f32(w, resolution))));
+  }
+  for (int a = 0; a < 3; a++) {
+    point_keys[3 * i + a] = key[a];
+    unsorted[5 * i + a] = world[a];
+  }
+  unsorted[5 * i + 3] = double(weight);
+  unsorted[5 * i + 4] = double(value);
+  point_slot[i] = 0u;
+}
+#endif
+
+#ifdef SC_GROUP_INSERT
+// Count the points of each image cell and key them by its table slot.
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.n)
+    return;
+  uint slot = INVALID;
+  if (point_slot[i] != INVALID) {
+    slot = insert_point(i);
+    atomicAdd(table_a[slot], 1u);
+  }
+  point_slot[i] = slot;
+  sort_keys[i] = slot;
+  sort_values[i] = i;
+}
+#endif
+
+#ifdef SC_GROUP_GATHER
+// The points in key order. The sort is stable, so each cell keeps its scan
+// order. Also the first position of each cell.
+void main() {
+  uint k = gl_GlobalInvocationID.x;
+  if (k >= pc.n)
+    return;
+  uint key = sort_keys[k];
+  if (key == INVALID)
+    return;
+  uint from = sort_values[k];
+  for (uint f = 0; f < 5; f++)
+    records[5 * k + f] = unsorted[5 * from + f];
+  if (k == 0 || sort_keys[k - 1] != key)
+    table_b[key] = k;
+}
+#endif
+
+#ifdef SC_GROUP_LIST
+// Per image cell of the scan: the cell, whether the map holds it, its image
+// slot, its point count and its first position. They follow the two counters
+// and the freed slots.
+void main() {
+  uint s = gl_GlobalInvocationID.x;
+  if (s >= pc.n || table_owner[s] == 0u)
+    return;
+  uint g = uint(atomicAdd(out_i[1], 1));
+  uint at = 2u + pc.k + 7u * g;
+  ivec3 key = point_key(table_owner[s] - 1u);
+  out_i[at] = key.x;
+  out_i[at + 1] = key.y;
+  out_i[at + 2] = key.z;
+  out_i[at + 3] = find_cell(key) >= 0 ? 1 : 0;
+  out_i[at + 4] = find_image(key);
+  out_i[at + 5] = int(table_a[s]);
+  out_i[at + 6] = int(table_b[s]);
+}
+#endif
+
+#ifdef SC_DOWN_KEYS
+// The downsampling voxel of each point in the sensor frame and the squared
+// distance to its centre, as IntensityCandidates::new.
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.n)
+    return;
+  point_slot[i] = INVALID;
+  Point p = scan[i];
+  double local[3] = double[3](double(p.x), double(p.y), double(p.z));
+  if (!finite_f64(local[0]) || !finite_f64(local[1]) || !finite_f64(local[2]))
+    return;
+  double step = params[P_DOWNSAMPLE];
+  precise double d[3];
+  for (int a = 0; a < 3; a++) {
+    precise double cell = floor(local[a] / step);
+    precise double centre = (cell + 0.5LF) * step;
+    d[a] = local[a] - centre;
+    point_keys[3 * i + a] = saturate_i32(cell);
+  }
+  precise double distance = (d[0] * d[0] + d[1] * d[1]) + d[2] * d[2];
+  uvec2 bits = unpackDouble2x32(distance);
+  distances[2 * i] = bits.x;
+  distances[2 * i + 1] = bits.y;
+  point_slot[i] = 0u;
+}
+#endif
+
+// The nearest point of each voxel, ties to the lower index, as the
+// lexicographic minimum of (distance, index). Distances are not negative, so
+// their bits order as they do. High word, low word, then index.
+#ifdef SC_DOWN_INSERT
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.n || point_slot[i] == INVALID)
+    return;
+  uint slot = insert_point(i);
+  point_slot[i] = slot;
+  atomicMin(table_a[slot], distances[2 * i + 1]);
+}
+#endif
+
+#ifdef SC_DOWN_LO
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.n)
+    return;
+  uint slot = point_slot[i];
+  if (slot != INVALID && table_a[slot] == distances[2 * i + 1])
+    atomicMin(table_b[slot], distances[2 * i]);
+}
+#endif
+
+#ifdef SC_DOWN_INDEX
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.n)
+    return;
+  uint slot = point_slot[i];
+  if (slot != INVALID && table_a[slot] == distances[2 * i + 1] &&
+      table_b[slot] == distances[2 * i])
+    atomicMin(table_c[slot], i);
+}
+#endif
+
+#ifdef SC_DOWN_EMIT
+// The nearest points, and the map voxel each falls in at the pose, as
+// IntensityCandidates::from_downsampled computes it.
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.n)
+    return;
+  uint slot = point_slot[i];
+  bool nearest = slot != INVALID && table_c[slot] == i;
+  point_slot[i] = nearest ? 0u : INVALID;
+  if (!nearest)
+    return;
+  out_i[2 + atomicAdd(out_i[0], 1)] = int(i);
+  Point p = scan[i];
+  double world[3];
+  transform(double(p.x), double(p.y), double(p.z), world);
+  precise double inverse = 1.0LF / params[P_RESOLUTION];
+  for (int a = 0; a < 3; a++) {
+    precise double scaled = world[a] * inverse;
+    point_keys[3 * i + a] = saturate_i32(floor(scaled));
+  }
+}
+#endif
+
+// Order the nearest points by map voxel and by index within a voxel, so the
+// host sorts presorted candidates. Stable sorts by z, y, then x of the voxel,
+// from the scan order. The other points go last.
+#ifdef SC_ORDER_KEYS
+void main() {
+  uint k = gl_GlobalInvocationID.x;
+  if (k >= pc.n)
+    return;
+  uint axis = pc.unique_key_count;
+  uint i = axis == 2u ? k : sort_values[k];
+  if (axis == 2u)
+    sort_values[k] = k;
+  sort_keys[k] =
+      point_slot[i] == INVALID ? INVALID : uint(point_keys[3 * i + axis]) ^ 0x80000000u;
+}
+#endif
+
+// Each nearest point as its index and the bits of the intensity the device
+// holds.
+#ifdef SC_ORDER_EMIT
+void main() {
+  uint k = gl_GlobalInvocationID.x;
+  if (k < pc.n && k < uint(out_i[0])) {
+    uint i = sort_values[k];
+    out_i[2 + 2 * k] = int(i);
+    out_i[3 + 2 * k] = floatBitsToInt(scan[i].i);
+  }
+}
+#endif
+
+#ifdef IM_FREED
+// Images whose cell the map evicted go. Their slots follow the two counters.
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.k)
+    return;
+  ivec4 k = slot_keys[i];
+  if (k.w != 0 && find_cell(k.xyz) < 0) {
+    slot_keys[i].w = 0;
+    out_i[2 + atomicAdd(out_i[0], 1)] = int(i);
+  }
+}
+#endif
+
+#ifdef IM_SLOTS
+// Evict (op 0) or assign (op 1) image slots. No slot appears twice.
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.n)
+    return;
+  int slot = updates[5 * i], op = updates[5 * i + 1];
+  if (op == 0) {
+    slot_keys[slot].w = 0;
+    return;
+  }
+  slot_keys[slot] = ivec4(updates[5 * i + 2], updates[5 * i + 3], updates[5 * i + 4], 1);
+  for (uint f = 0; f < HEADER; f++)
+    headers[uint(slot) * HEADER + f] = 0.0LF;
+  for (uint f = 0; f < 9; f += 4) {
+    headers[uint(slot) * HEADER + H_ROTATION + f] = 1.0LF;
+    headers[uint(slot) * HEADER + H_PREVIOUS_ROTATION + f] = 1.0LF;
+  }
+  for (uint k = 0; k < PIXELS; k++) {
+    uint at = uint(slot) * PIXELS + k;
+    weights[at] = 0;
+    intensity_weights[at] = 0;
+    intensity[at] = 0;
+    smoothed[at] = 0;
+  }
+}
+#endif
+
+#ifdef IM_TABLE_CLEAR
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i < pc.j)
+    image_table[i] = 0u;
+}
+#endif
+
+#ifdef IM_TABLE_INSERT
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.k || slot_keys[i].w == 0)
+    return;
+  uint capacity = pc.j;
+  uint slot = mr_hash(slot_keys[i].xyz) & (capacity - 1);
+  while (atomicCompSwap(image_table[slot], 0u, i + 1u) != 0u)
+    slot = (slot + 1) & (capacity - 1);
+}
+#endif
+
+#if defined(IM_INTEGRATE) || defined(IM_INTEGRATE_SERIAL)
+// Smallest eigenvector of a symmetric 3x3 matrix by cyclic Jacobi rotations.
+bool smallest_eigenvector(inout double a[9], out double result[3]) {
+  precise double v[9] = double[9](1, 0, 0, 0, 1, 0, 0, 0, 1);
+  for (int k = 0; k < 9; k++)
+    if (isnan(a[k]) || isinf(a[k]))
+      return false;
+  for (int it = 0; it < 32; it++) {
+    int p = 0, q = 1;
+    if (abs(a[2]) > abs(a[3 * p + q])) {
+      p = 0;
+      q = 2;
+    }
+    if (abs(a[5]) > abs(a[3 * p + q])) {
+      p = 1;
+      q = 2;
+    }
+    precise double scale = ((abs(a[0]) + abs(a[4])) + abs(a[8])) + 1e-300LF;
+    if (abs(a[3 * p + q]) < 1e-15LF * scale)
+      break;
+    precise double tau = (a[3 * q + q] - a[3 * p + p]) / (2.0LF * a[3 * p + q]);
+    precise double t = (tau < 0.0LF ? -1.0LF : 1.0LF) / (abs(tau) + sqrt(1.0LF + tau * tau));
+    precise double c = 1.0LF / sqrt(1.0LF + t * t), s = t * c;
+    precise double app = a[3 * p + p], aqq = a[3 * q + q], apq = a[3 * p + q];
+    a[3 * p + p] = app - t * apq;
+    a[3 * q + q] = aqq + t * apq;
+    a[3 * p + q] = 0.0LF;
+    a[3 * q + p] = 0.0LF;
+    for (int k = 0; k < 3; k++) {
+      if (k != p && k != q) {
+        precise double kp = a[3 * k + p], kq = a[3 * k + q];
+        precise double np = c * kp - s * kq, nq = s * kp + c * kq;
+        a[3 * k + p] = np;
+        a[3 * p + k] = np;
+        a[3 * k + q] = nq;
+        a[3 * q + k] = nq;
+      }
+      precise double vp = v[3 * k + p], vq = v[3 * k + q];
+      v[3 * k + p] = c * vp - s * vq;
+      v[3 * k + q] = s * vp + c * vq;
+    }
+  }
+  int smallest = 0;
+  for (int k = 1; k < 3; k++)
+    if (a[4 * k] < a[4 * smallest])
+      smallest = k;
+  for (int k = 0; k < 3; k++)
+    result[k] = v[3 * k + smallest];
+  for (int k = 0; k < 3; k++)
+    if (isnan(result[k]) || isinf(result[k]))
+      return false;
+  return true;
+}
+void unit_orthogonal(double v[3], out double result[3]) {
+  if (!(abs(v[0]) <= abs(v[2]) * 1e-12LF && abs(v[1]) <= abs(v[2]) * 1e-12LF)) {
+    precise double inv = 1.0LF / sqrt(v[0] * v[0] + v[1] * v[1]);
+    result[0] = -v[1] * inv;
+    result[1] = v[0] * inv;
+    result[2] = 0.0LF;
+  } else {
+    precise double inv = 1.0LF / sqrt(v[1] * v[1] + v[2] * v[2]);
+    result[0] = 0.0LF;
+    result[1] = -v[2] * inv;
+    result[2] = v[1] * inv;
+  }
+}
+const float GAUSS[9] = float[9](0.2096114, 0.4578336, 0.2096114, 0.4578336, 1.0, 0.4578336,
+                                0.2096114, 0.4578336, 0.2096114);
+
+// Header field f of the image at `base`. The workgroup integration keeps the
+// header of its image in workgroup memory.
+#ifdef IM_INTEGRATE
+shared double s_hdr[HEADER];
+#define HDR(f) s_hdr[f]
+#else
+#define HDR(f) headers[base + (f)]
+#endif
+// The frame of an image after the point sums of this scan.
+struct Frame {
+  bool changed;
+  uint old_width, old_height, width, height;
+  double rot[9], origin[3];
+};
+// Refit the frame from the sums in the header and lay out the image. Returns
+// false when the image takes no pixels this scan.
+bool refit_frame(uint base, ivec3 key, out Frame frame) {
+  double pixel_size = params[P_PIXEL_SIZE], resolution = params[P_RESOLUTION],
+         cos_tolerance = params[P_COS_TOLERANCE];
+  frame.changed = false;
+  precise double n = HDR(H_COUNT);
+  if (n < 4.0LF)
+    return false;
+  precise double mean[3];
+  for (int a = 0; a < 3; a++) {
+    mean[a] = HDR(H_SUM + a) / n;
+    HDR(H_CENTROID + a) = mean[a];
+  }
+  const int o[9] = int[9](0, 1, 2, 1, 3, 4, 2, 4, 5);
+  precise double cov[9];
+  for (int r = 0; r < 3; r++)
+    for (int c = 0; c < 3; c++)
+      cov[3 * r + c] =
+          (HDR(H_OUTER + o[3 * r + c)] - HDR(H_SUM + r) * mean[c]) /
+          (n - 1.0LF);
+  double normal[3];
+  bool changed_frame = false;
+  bool observed = HDR(H_OBSERVED) != 0.0LF;
+  if (smallest_eigenvector(cov, normal)) {
+    int largest = 0;
+    for (int k = 1; k < 3; k++)
+      if (abs(normal[k]) > abs(normal[largest]))
+        largest = k;
+    if (normal[largest] < 0.0LF)
+      for (int k = 0; k < 3; k++)
+        normal[k] = -normal[k];
+    precise double alignment =
+        min(abs((HDR(H_ROTATION + 6) * normal[0] +
+                 HDR(H_ROTATION + 7) * normal[1]) +
+                HDR(H_ROTATION + 8) * normal[2]),
+            1.0LF);
+    changed_frame = !observed || alignment < cos_tolerance;
+    HDR(H_OBSERVED) = 1.0LF;
+  } else if (!observed) {
+    return false;
+  }
+  if (changed_frame) {
+    double x[3];
+    unit_orthogonal(normal, x);
+    precise double y[3] = double[3](normal[1] * x[2] - normal[2] * x[1],
+                                    normal[2] * x[0] - normal[0] * x[2],
+                                    normal[0] * x[1] - normal[1] * x[0]);
+    precise double norm = sqrt((y[0] * y[0] + y[1] * y[1]) + y[2] * y[2]);
+    for (int k = 0; k < 3; k++)
+      y[k] = y[k] / norm;
+    for (int k = 0; k < 9; k++)
+      HDR(H_PREVIOUS_ROTATION + k) = HDR(H_ROTATION + k);
+    for (int k = 0; k < 3; k++) {
+      HDR(H_PREVIOUS_ORIGIN + k) = HDR(H_ORIGIN + k);
+      HDR(H_ROTATION + k) = x[k];
+      HDR(H_ROTATION + 3 + k) = y[k];
+      HDR(H_ROTATION + 6 + k) = normal[k];
+      HDR(H_ORIGIN + k) = mean[k];
+    }
+  }
+  for (int k = 0; k < 9; k++)
+    frame.rot[k] = HDR(H_ROTATION + k);
+  for (int k = 0; k < 3; k++)
+    frame.origin[k] = HDR(H_ORIGIN + k);
+  precise double inv = 1.0LF / pixel_size;
+  frame.changed = changed_frame;
+  frame.old_width = uint(HDR(H_WIDTH));
+  frame.old_height = uint(HDR(H_HEIGHT));
+  frame.width = frame.old_width;
+  frame.height = frame.old_height;
+  if (changed_frame) {
+    // Image bounds from the voxel corners projected into the plane.
+    precise double corner[3] =
+        double[3](double(key.x) * resolution, double(key.y) * resolution, double(key.z) * resolution);
+    precise double u_min = 1.0LF / 0.0LF, u_max = -1.0LF / 0.0LF, v_min = 1.0LF / 0.0LF,
+                   v_max = -1.0LF / 0.0LF;
+    for (int dx = 0; dx < 2; dx++)
+      for (int dy = 0; dy < 2; dy++)
+        for (int dz = 0; dz < 2; dz++) {
+          precise double d[3] = double[3](
+              (corner[0] + double(dx) * resolution) - frame.origin[0],
+              (corner[1] + double(dy) * resolution) - frame.origin[1],
+              (corner[2] + double(dz) * resolution) - frame.origin[2]);
+          precise double u = (frame.rot[0] * d[0] + frame.rot[1] * d[1]) + frame.rot[2] * d[2];
+          precise double v = (frame.rot[3] * d[0] + frame.rot[4] * d[1]) + frame.rot[5] * d[2];
+          u_min = min(u_min, u);
+          u_max = max(u_max, u);
+          v_min = min(v_min, v);
+          v_max = max(v_max, v);
+        }
+    frame.width = min(uint(ceil((u_max - u_min) * inv)) + 1u, uint(SIDE));
+    frame.height = min(uint(ceil((v_max - v_min) * inv)) + 1u, uint(SIDE));
+    for (int k = 0; k < 3; k++) {
+      precise double shifted = frame.origin[k] +
+          ((frame.rot[k] * u_min + frame.rot[3 + k] * v_min) + frame.rot[6 + k] * 0.0LF);
+      frame.origin[k] = shifted;
+      HDR(H_ORIGIN + k) = shifted;
+    }
+    HDR(H_WIDTH) = double(frame.width);
+    HDR(H_HEIGHT) = double(frame.height);
+  }
+  return true;
+}
+// Pixel of world point p in the frame, INVALID outside the image.
+uint pixel_of(double p[3], double rot[9], double origin[3], uint width, uint height) {
+  precise double inv = 1.0LF / params[P_PIXEL_SIZE];
+  precise double d[3] = double[3](p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]);
+  precise double cx = (rot[0] * d[0] + rot[1] * d[1]) + rot[2] * d[2];
+  precise double cy = (rot[3] * d[0] + rot[4] * d[1]) + rot[5] * d[2];
+  double px = round_away(cx * inv), py = round_away(cy * inv);
+  if (px < 0.0LF || py < 0.0LF || px >= double(width) || py >= double(height))
+    return INVALID;
+  return uint(py) * width + uint(px);
+}
+// World point of old pixel (i, j), lifted onto the previous plane.
+void old_pixel_world(uint base, uint i, uint j, out double world[3]) {
+  double pixel_size = params[P_PIXEL_SIZE];
+  precise double oc[3] = double[3](double(j) * pixel_size, double(i) * pixel_size, 0.0LF);
+  for (int r = 0; r < 3; r++) {
+    precise double w = ((HDR(H_PREVIOUS_ROTATION + r) * oc[0] +
+                         HDR(H_PREVIOUS_ROTATION + 3 + r) * oc[1]) +
+                        HDR(H_PREVIOUS_ROTATION + 6 + r) * oc[2]) +
+                       HDR(H_PREVIOUS_ORIGIN + r);
+    world[r] = w;
+  }
+}
+#endif
+
+#ifdef IM_INTEGRATE
+// One workgroup per image. Point sums and pixel sums keep the order of the
+// points, everything per pixel runs in parallel.
+#define PER_THREAD ((PIXELS + THREADS - 1) / THREADS)
+#define CHUNK THREADS
+shared float s_w[PIXELS], s_iw[PIXELS], s_i[PIXELS], s_sm[PIXELS];
+shared float s_support[PIXELS], s_isupport[PIXELS], s_weighted[PIXELS];
+// Changed pixels.
+shared uint s_flag[PIXELS];
+// The last old pixel plus one that lands on each new pixel, then the pixels
+// whose central differences enter the structure tensor.
+shared uint s_source[PIXELS];
+// The structure tensor products of each pixel.
+shared double s_products[3 * PIXELS];
+shared double c_xyz[3 * CHUNK];
+shared uint c_pixel[CHUNK];
+shared float c_weight[CHUNK], c_value[CHUNK];
+shared bool s_go, s_changed;
+shared uint s_dims[4];
+shared double s_rot[9], s_origin[3];
+
+void main() {
+  uint gi = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+  if (gi >= pc.n)
+    return;
+  ivec3 key = ivec3(groups[6 * gi], groups[6 * gi + 1], groups[6 * gi + 2]);
+  int slot_i = groups[6 * gi + 3];
+  if (slot_i < 0)
+    return;
+  uint slot = uint(slot_i), begin = uint(groups[6 * gi + 4]), end = uint(groups[6 * gi + 5]);
+  uint base = slot * HEADER, pix = slot * PIXELS;
+  if (tid < HEADER)
+    s_hdr[tid] = headers[base + tid];
+  barrier();
+  // Point sums: one thread per sum, in point order.
+  uint field = tid < 9u ? tid : H_COUNT;
+  precise double acc = tid < 10u ? s_hdr[field] : 0.0LF;
+  // Each sum adds u v per point: the coordinates times one, their products
+  // and one times one for the count. A product with one is exact.
+  const uint FACTOR_U[10] = uint[10](0, 1, 2, 0, 0, 0, 1, 1, 2, 3);
+  const uint FACTOR_V[10] = uint[10](3, 3, 3, 0, 1, 2, 1, 2, 2, 3);
+  uint factor_u = FACTOR_U[min(tid, 9u)], factor_v = FACTOR_V[min(tid, 9u)];
+  for (uint c0 = begin; c0 < end; c0 += CHUNK) {
+    uint k = c0 + tid;
+    if (k < end)
+      for (uint a = 0; a < 3; a++)
+        c_xyz[3 * tid + a] = records[5 * k + a];
+    barrier();
+    if (tid < 10u) {
+      uint count = min(CHUNK, end - c0);
+      for (uint m = 0; m < count; m++) {
+        double u = factor_u < 3u ? c_xyz[3 * m + factor_u] : 1.0LF;
+        double v = factor_v < 3u ? c_xyz[3 * m + factor_v] : 1.0LF;
+        precise double term = u * v;
+        acc = acc + term;
+      }
+    }
+    barrier();
+  }
+  if (tid < 10u)
+    s_hdr[field] = acc;
+  barrier();
+  if (tid == 0u) {
+    Frame frame;
+    s_go = refit_frame(base, key, frame);
+    s_changed = frame.changed;
+    s_dims[0] = frame.old_width;
+    s_dims[1] = frame.old_height;
+    s_dims[2] = frame.width;
+    s_dims[3] = frame.height;
+    for (int k = 0; k < 9; k++)
+      s_rot[k] = frame.rot[k];
+    for (int k = 0; k < 3; k++)
+      s_origin[k] = frame.origin[k];
+  }
+  barrier();
+  if (!s_go) {
+    if (tid < HEADER)
+      headers[base + tid] = s_hdr[tid];
+    return;
+  }
+  bool changed_frame = s_changed;
+  uint old_width = s_dims[0], old_height = s_dims[1], width = s_dims[2], height = s_dims[3];
+  double rot[9], origin[3];
+  for (int k = 0; k < 9; k++)
+    rot[k] = s_rot[k];
+  for (int k = 0; k < 3; k++)
+    origin[k] = s_origin[k];
+  for (uint m = 0; m < PER_THREAD; m++) {
+    uint t = tid + THREADS * m;
+    if (t < PIXELS) {
+      s_w[t] = weights[pix + t];
+      s_iw[t] = intensity_weights[pix + t];
+      s_i[t] = intensity[pix + t];
+      s_sm[t] = smoothed[pix + t];
+      s_support[t] = 0;
+      s_isupport[t] = 0;
+      s_weighted[t] = 0;
+      s_flag[t] = 0u;
+      s_source[t] = 0u;
+    }
+  }
+  barrier();
+  if (changed_frame) {
+    // Reproject the old pixels, lifted onto the old plane, into the new
+    // frame. The last old pixel in row order wins a new pixel.
+    for (uint m = 0; m < PER_THREAD; m++) {
+      uint q = tid + THREADS * m;
+      if (q < old_width * old_height && s_w[q] != 0) {
+        double world[3];
+        old_pixel_world(base, q / old_width, q % old_width, world);
+        uint target = pixel_of(world, rot, origin, width, height);
+        if (target != INVALID)
+          atomicMax(s_source[target], q + 1u);
+      }
+    }
+    barrier();
+    float moved_w[PER_THREAD], moved_iw[PER_THREAD], moved_i[PER_THREAD];
+    for (uint m = 0; m < PER_THREAD; m++) {
+      uint t = tid + THREADS * m;
+      uint source = t < PIXELS ? s_source[t] : 0u;
+      moved_w[m] = source > 0u ? s_w[source - 1u] : 0.0;
+      moved_iw[m] = source > 0u ? s_iw[source - 1u] : 0.0;
+      moved_i[m] = source > 0u ? s_i[source - 1u] : 0.0;
+    }
+    barrier();
+    for (uint m = 0; m < PER_THREAD; m++) {
+      uint t = tid + THREADS * m;
+      if (t < PIXELS) {
+        s_w[t] = moved_w[m];
+        s_iw[t] = moved_iw[m];
+        s_i[t] = moved_i[m];
+        s_sm[t] = 0;
+        s_flag[t] = s_source[t] > 0u ? 1u : 0u;
+      }
+    }
+    barrier();
+  }
+  // This scan's sums per pixel in point order: the owner thread of a pixel
+  // adds its points. Then one update of each pixel mean.
+  for (uint c0 = begin; c0 < end; c0 += CHUNK) {
+    uint k = c0 + tid;
+    if (k < end) {
+      double p[3] = double[3](records[5 * k], records[5 * k + 1], records[5 * k + 2]);
+      c_pixel[tid] = pixel_of(p, rot, origin, width, height);
+      c_weight[tid] = float(records[5 * k + 3]);
+      c_value[tid] = float(records[5 * k + 4]);
+    }
+    barrier();
+    uint count = min(CHUNK, end - c0);
+    for (uint m = 0; m < count; m++) {
+      uint index = c_pixel[m];
+      if (index == INVALID || index % THREADS != tid)
+        continue;
+      float w = c_weight[m], value = c_value[m];
+      precise float support = s_support[index] + w;
+      s_support[index] = support;
+      if (value >= 0) {
+        precise float isupport = s_isupport[index] + w;
+        precise float weighted = s_weighted[index] + w * value;
+        s_isupport[index] = isupport;
+        s_weighted[index] = weighted;
+      }
+      s_flag[index] = 1u;
+    }
+    barrier();
+  }
+  uint area = width * height;
+  for (uint m = 0; m < PER_THREAD; m++) {
+    uint t = tid + THREADS * m;
+    if (t >= area || s_flag[t] == 0u || s_support[t] == 0)
+      continue;
+    precise float total_weight = s_w[t] + s_support[t];
+    s_w[t] = total_weight;
+    precise float old = s_iw[t], total = old + s_isupport[t];
+    if (total > 0) {
+      precise float numerator = s_i[t] * old + s_weighted[t];
+      s_i[t] = div_f32(numerator, total);
+      s_iw[t] = total;
+    }
+  }
+  barrier();
+  // Smooth the changed pixels and their observed neighbours.
+  for (uint m = 0; m < PER_THREAD; m++) {
+    uint t = tid + THREADS * m;
+    if (t >= area)
+      continue;
+    int i = int(t / width), j = int(t % width);
+    bool dilated;
+    if (changed_frame) {
+      dilated = s_flag[t] != 0u;
+    } else {
+      dilated = false;
+      if (s_w[t] > 0)
+        for (int ii = max(i - 1, 0); ii <= min(i + 1, int(height) - 1); ii++)
+          for (int jj = max(j - 1, 0); jj <= min(j + 1, int(width) - 1); jj++)
+            if (s_flag[uint(ii) * width + uint(jj)] != 0u)
+              dilated = true;
+    }
+    if (!dilated)
+      continue;
+    precise float sum = 0, total = 0;
+    for (int ki = 0; ki < 3; ki++)
+      for (int kj = 0; kj < 3; kj++) {
+        int ii = i - 1 + ki, jj = j - 1 + kj;
+        if (ii < 0 || jj < 0 || ii >= int(height) || jj >= int(width))
+          continue;
+        uint index = uint(ii) * width + uint(jj);
+        if (s_w[index] > 0) {
+          sum = sum + s_i[index] * GAUSS[3 * ki + kj];
+          total = total + GAUSS[3 * ki + kj];
+        }
+      }
+    if (total > 0)
+      s_sm[t] = div_f32(sum, total);
+  }
+  barrier();
+  // Structure tensor of the smoothed image from central differences. The
+  // products of each pixel in parallel, then one thread per entry adds them
+  // in pixel order.
+  for (uint m = 0; m < PER_THREAD; m++) {
+    uint t = tid + THREADS * m;
+    if (t >= PIXELS)
+      continue;
+    bool valid = false;
+    if (t < area) {
+      uint i = t / width, j = t % width;
+      if (i >= 1u && i + 1u < height && j >= 1u && j + 1u < width)
+        valid = s_w[t] > 0 && s_w[t - 1u] > 0 && s_w[t + 1u] > 0 && s_w[t - width] > 0 &&
+                s_w[t + width] > 0;
+    }
+    s_source[t] = valid ? 1u : 0u;
+    if (valid) {
+      precise double gx = double(s_sm[t + 1u]) - double(s_sm[t - 1u]);
+      precise double gy = double(s_sm[t + width]) - double(s_sm[t - width]);
+      precise double xx = gx * gx, xy = gx * gy, yy = gy * gy;
+      s_products[3 * t] = xx;
+      s_products[3 * t + 1] = xy;
+      s_products[3 * t + 2] = yy;
+    }
+  }
+  barrier();
+  if (tid < 3u) {
+    precise double s = 0;
+    for (uint t = 0; t < area; t++)
+      if (s_source[t] != 0u)
+        s = s + s_products[3 * t + tid];
+    s_hdr[H_STRUCTURE + tid] = s;
+  }
+  barrier();
+  if (tid < HEADER)
+    headers[base + tid] = s_hdr[tid];
+  for (uint m = 0; m < PER_THREAD; m++) {
+    uint t = tid + THREADS * m;
+    if (t < PIXELS) {
+      weights[pix + t] = s_w[t];
+      intensity_weights[pix + t] = s_iw[t];
+      intensity[pix + t] = s_i[t];
+      smoothed[pix + t] = s_sm[t];
+    }
+  }
+}
+#endif
+
+#ifdef IM_INTEGRATE_SERIAL
+// One thread per image, for images too large for workgroup memory.
+void main() {
+  uint gi = gl_GlobalInvocationID.x;
+  if (gi >= pc.n)
+    return;
+  ivec3 key = ivec3(groups[6 * gi], groups[6 * gi + 1], groups[6 * gi + 2]);
+  int slot_i = groups[6 * gi + 3];
+  if (slot_i < 0)
+    return;
+  uint slot = uint(slot_i), begin = uint(groups[6 * gi + 4]), end = uint(groups[6 * gi + 5]);
+  uint base = slot * HEADER, pix = slot * PIXELS;
+  for (uint k = begin; k < end; k++) {
+    double x = records[5 * k], y = records[5 * k + 1], z = records[5 * k + 2];
+    precise double sx = headers[base + H_SUM] + x;
+    precise double sy = headers[base + H_SUM + 1] + y;
+    precise double sz = headers[base + H_SUM + 2] + z;
+    precise double xx = headers[base + H_OUTER] + x * x;
+    precise double xy = headers[base + H_OUTER + 1] + x * y;
+    precise double xz = headers[base + H_OUTER + 2] + x * z;
+    precise double yy = headers[base + H_OUTER + 3] + y * y;
+    precise double yz = headers[base + H_OUTER + 4] + y * z;
+    precise double zz = headers[base + H_OUTER + 5] + z * z;
+    headers[base + H_SUM] = sx;
+    headers[base + H_SUM + 1] = sy;
+    headers[base + H_SUM + 2] = sz;
+    headers[base + H_OUTER] = xx;
+    headers[base + H_OUTER + 1] = xy;
+    headers[base + H_OUTER + 2] = xz;
+    headers[base + H_OUTER + 3] = yy;
+    headers[base + H_OUTER + 4] = yz;
+    headers[base + H_OUTER + 5] = zz;
+    headers[base + H_COUNT] += 1.0LF;
+  }
+  Frame frame;
+  if (!refit_frame(base, key, frame))
+    return;
+  bool changed_frame = frame.changed;
+  uint width = frame.width, height = frame.height;
+  bool changed[PIXELS];
+  for (uint k = 0; k < PIXELS; k++)
+    changed[k] = false;
+  if (changed_frame) {
+    uint old_width = frame.old_width, old_height = frame.old_height;
+    float old_w[PIXELS], old_iw[PIXELS], old_i[PIXELS];
+    for (uint k = 0; k < old_width * old_height; k++) {
+      old_w[k] = weights[pix + k];
+      old_iw[k] = intensity_weights[pix + k];
+      old_i[k] = intensity[pix + k];
+    }
+    for (uint k = 0; k < PIXELS; k++) {
+      weights[pix + k] = 0;
+      intensity_weights[pix + k] = 0;
+      intensity[pix + k] = 0;
+      smoothed[pix + k] = 0;
+    }
+    // Reproject the old pixels, lifted onto the old plane, into the new frame.
+    for (uint q = 0; q < old_width * old_height; q++) {
+      if (old_w[q] == 0)
+        continue;
+      double world[3];
+      old_pixel_world(base, q / old_width, q % old_width, world);
+      uint target = pixel_of(world, frame.rot, frame.origin, width, height);
+      if (target == INVALID)
+        continue;
+      weights[pix + target] = old_w[q];
+      intensity_weights[pix + target] = old_iw[q];
+      intensity[pix + target] = old_i[q];
+      changed[target] = true;
+    }
+  }
+  // This scan's sums per pixel, then one update of each pixel mean.
+  float support[PIXELS], isupport[PIXELS], weighted[PIXELS];
+  for (uint k = 0; k < width * height; k++) {
+    support[k] = 0;
+    isupport[k] = 0;
+    weighted[k] = 0;
+  }
+  for (uint k = begin; k < end; k++) {
+    double p[3] = double[3](records[5 * k], records[5 * k + 1], records[5 * k + 2]);
+    uint index = pixel_of(p, frame.rot, frame.origin, width, height);
+    if (index == INVALID)
+      continue;
+    float w = float(records[5 * k + 3]), value = float(records[5 * k + 4]);
+    precise float s = support[index] + w;
+    support[index] = s;
+    if (value >= 0) {
+      precise float si = isupport[index] + w;
+      precise float sw = weighted[index] + w * value;
+      isupport[index] = si;
+      weighted[index] = sw;
+    }
+    changed[index] = true;
+  }
+  for (uint k = 0; k < width * height; k++) {
+    if (!changed[k] || support[k] == 0)
+      continue;
+    precise float total_weight = weights[pix + k] + support[k];
+    weights[pix + k] = total_weight;
+    precise float old = intensity_weights[pix + k], total = old + isupport[k];
+    if (total > 0) {
+      precise float numerator = intensity[pix + k] * old + weighted[k];
+      intensity[pix + k] = div_f32(numerator, total);
+      intensity_weights[pix + k] = total;
+    }
+  }
+  // Smooth the changed pixels and their observed neighbours.
+  bool dilated[PIXELS];
+  for (uint k = 0; k < width * height; k++)
+    dilated[k] = changed_frame ? changed[k] : false;
+  if (!changed_frame)
+    for (uint i = 0; i < height; i++)
+      for (uint j = 0; j < width; j++) {
+        if (!changed[i * width + j])
+          continue;
+        for (uint ii = i > 0 ? i - 1 : 0; ii <= min(i + 1, height - 1); ii++)
+          for (uint jj = j > 0 ? j - 1 : 0; jj <= min(j + 1, width - 1); jj++)
+            if (weights[pix + ii * width + jj] > 0)
+              dilated[ii * width + jj] = true;
+      }
+  for (int i = 0; i < int(height); i++)
+    for (int j = 0; j < int(width); j++) {
+      if (!dilated[i * int(width) + j])
+        continue;
+      precise float sum = 0, total = 0;
+      for (int ki = 0; ki < 3; ki++)
+        for (int kj = 0; kj < 3; kj++) {
+          int ii = i - 1 + ki, jj = j - 1 + kj;
+          if (ii < 0 || jj < 0 || ii >= int(height) || jj >= int(width))
+            continue;
+          uint index = uint(ii) * width + uint(jj);
+          if (weights[pix + index] > 0) {
+            sum = sum + intensity[pix + index] * GAUSS[3 * ki + kj];
+            total = total + GAUSS[3 * ki + kj];
+          }
+        }
+      if (total > 0)
+        smoothed[pix + uint(i) * width + uint(j)] = div_f32(sum, total);
+    }
+  // Structure tensor of the smoothed image from central differences.
+  precise double sxx = 0, sxy = 0, syy = 0;
+  for (uint i = 1; i + 1 < height; i++)
+    for (uint j = 1; j + 1 < width; j++) {
+      if (!(weights[pix + i * width + j] > 0 && weights[pix + i * width + j - 1] > 0 &&
+            weights[pix + i * width + j + 1] > 0 && weights[pix + (i - 1) * width + j] > 0 &&
+            weights[pix + (i + 1) * width + j] > 0))
+        continue;
+      precise double gx =
+          double(smoothed[pix + i * width + j + 1]) - double(smoothed[pix + i * width + j - 1]);
+      precise double gy = double(smoothed[pix + (i + 1) * width + j]) -
+                          double(smoothed[pix + (i - 1) * width + j]);
+      sxx = sxx + gx * gx;
+      sxy = sxy + gx * gy;
+      syy = syy + gy * gy;
+    }
+  headers[base + H_STRUCTURE] = sxx;
+  headers[base + H_STRUCTURE + 1] = sxy;
+  headers[base + H_STRUCTURE + 2] = syy;
+}
+#endif
+
+#ifdef IM_VIEWS
+// The view of each integrated image, for the host cache.
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.n)
+    return;
+  uint slot = uint(groups[6 * i + 3]);
+  for (uint f = 0; f < VIEW; f++)
+    out_d[VIEW * i + f] = 0.0LF;
+  if (headers[slot * HEADER + H_OBSERVED] == 0.0LF)
+    return;
+  out_d[VIEW * i] = 1.0LF;
+  for (uint f = 0; f < 9; f++)
+    out_d[VIEW * i + 1 + f] = headers[slot * HEADER + H_ROTATION + f];
+  for (uint f = 0; f < 3; f++) {
+    out_d[VIEW * i + 10 + f] = headers[slot * HEADER + H_CENTROID + f];
+    out_d[VIEW * i + 13 + f] = headers[slot * HEADER + H_STRUCTURE + f];
+  }
+}
+#endif
+
+#ifdef IM_ROWS
+// Masked bilinear sample with central-difference gradients in pixels.
+float valid_at(uint pix, int width, int xx, int yy) {
+  return weights[pix + uint(yy * width + xx)] > 0 ? 1.0 : 0.0;
+}
+double value_at(uint pix, int width, int xx, int yy) {
+  return double(smoothed[pix + uint(yy * width + xx)]);
+}
+bool sample_value_and_gradient(uint pix, int width, int height, double x, double y,
+                               out double value, out double gx, out double gy) {
+  value = 0.0LF;
+  gx = 0.0LF;
+  gy = 0.0LF;
+  int x0 = int(floor(x)), y0 = int(floor(y)), x1 = x0 + 1, y1 = y0 + 1;
+  int max_x = width - 1, max_y = height - 1;
+  if (x0 < 0 || y0 < 0 || x1 > max_x || y1 > max_y)
+    return false;
+  precise double dx = x - double(x0), dy = y - double(y0), dx1 = 1.0LF - dx, dy1 = 1.0LF - dy;
+  precise double v00 = valid_at(pix, width, x0, y0), v01 = valid_at(pix, width, x1, y0),
+                 v10 = valid_at(pix, width, x0, y1), v11 = valid_at(pix, width, x1, y1);
+  precise double w0 = dx1 * dy1 * v00, w1 = dx * dy1 * v01, w2 = dx1 * dy * v10, w3 = dx * dy * v11;
+  precise double ws = ((w0 + w1) + w2) + w3;
+  if (ws == 0.0LF)
+    return false;
+  precise double center = (((w0 * value_at(pix, width, x0, y0) + w1 * value_at(pix, width, x1, y0)) +
+                            w2 * value_at(pix, width, x0, y1)) +
+                           w3 * value_at(pix, width, x1, y1)) /
+                          ws;
+  value = center;
+  if (x0 >= 1 && x1 < max_x) {
+    int xm = x0 - 1, xp = x1 + 1;
+    precise double wm0 = dx1 * dy1 * valid_at(pix, width, xm, y0), wm1 = dx * dy1 * v00,
+                   wm2 = dx1 * dy * valid_at(pix, width, xm, y1), wm3 = dx * dy * v10;
+    precise double wp0 = dx1 * dy1 * v01, wp1 = dx * dy1 * valid_at(pix, width, xp, y0),
+                   wp2 = dx1 * dy * v11, wp3 = dx * dy * valid_at(pix, width, xp, y1);
+    precise double wms = ((wm0 + wm1) + wm2) + wm3, wps = ((wp0 + wp1) + wp2) + wp3;
+    if (wms > 0.0LF && wps > 0.0LF) {
+      precise double vm = (((wm0 * value_at(pix, width, xm, y0) + wm1 * value_at(pix, width, x0, y0)) +
+                            wm2 * value_at(pix, width, xm, y1)) +
+                           wm3 * value_at(pix, width, x0, y1)) /
+                          wms;
+      precise double vp = (((wp0 * value_at(pix, width, x1, y0) + wp1 * value_at(pix, width, xp, y0)) +
+                            wp2 * value_at(pix, width, x1, y1)) +
+                           wp3 * value_at(pix, width, xp, y1)) /
+                          wps;
+      precise double g = 0.5LF * (vp - vm);
+      gx = g;
+    }
+  }
+  if (y0 >= 1 && y1 < max_y) {
+    int ym = y0 - 1, yp = y1 + 1;
+    precise double wm0 = dx1 * dy1 * valid_at(pix, width, x0, ym),
+                   wm1 = dx * dy1 * valid_at(pix, width, x1, ym), wm2 = dx1 * dy * v00,
+                   wm3 = dx * dy * v01;
+    precise double wp0 = dx1 * dy1 * v10, wp1 = dx * dy1 * v11,
+                   wp2 = dx1 * dy * valid_at(pix, width, x0, yp),
+                   wp3 = dx * dy * valid_at(pix, width, x1, yp);
+    precise double wms = ((wm0 + wm1) + wm2) + wm3, wps = ((wp0 + wp1) + wp2) + wp3;
+    if (wms > 0.0LF && wps > 0.0LF) {
+      precise double vm = (((wm0 * value_at(pix, width, x0, ym) + wm1 * value_at(pix, width, x1, ym)) +
+                            wm2 * value_at(pix, width, x0, y0)) +
+                           wm3 * value_at(pix, width, x1, y0)) /
+                          wms;
+      precise double vp = (((wp0 * value_at(pix, width, x0, y1) + wp1 * value_at(pix, width, x1, y1)) +
+                            wp2 * value_at(pix, width, x0, yp)) +
+                           wp3 * value_at(pix, width, x1, yp)) /
+                          wps;
+      precise double g = 0.5LF * (vp - vm);
+      gy = g;
+    }
+  }
+  return true;
+}
+bool observed_image(int slot) {
+  return slot >= 0 && headers[uint(slot) * HEADER + H_OBSERVED] != 0.0LF;
+}
+
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.n)
+    return;
+  for (uint f = 0; f < 5; f++)
+    out_d[5 * i + f] = 0.0LF;
+  double p[3];
+  transform(samples[4 * i], samples[4 * i + 1], samples[4 * i + 2], p);
+  precise double inverse = 1.0LF / params[P_RESOLUTION];
+  ivec3 key = ivec3(int(floor(p[0] * inverse)), int(floor(p[1] * inverse)),
+                    int(floor(p[2] * inverse)));
+  int slot = find_image(key);
+  if (!observed_image(slot)) {
+    // The neighbour whose centroid lies closest, as IVoxHashMap::image_near.
+    const ivec3 offsets[6] = ivec3[6](ivec3(1, 0, 0), ivec3(-1, 0, 0), ivec3(0, 1, 0),
+                                      ivec3(0, -1, 0), ivec3(0, 0, 1), ivec3(0, 0, -1));
+    double best = 0.0LF;
+    slot = -1;
+    for (int k = 0; k < 6; k++) {
+      int s = find_image(key + offsets[k]);
+      if (!observed_image(s))
+        continue;
+      precise double d0 = p[0] - headers[uint(s) * HEADER + H_CENTROID],
+                     d1 = p[1] - headers[uint(s) * HEADER + H_CENTROID + 1],
+                     d2 = p[2] - headers[uint(s) * HEADER + H_CENTROID + 2];
+      precise double distance = (d0 * d0 + d1 * d1) + d2 * d2;
+      if (slot < 0 || distance <= best) {
+        best = distance;
+        slot = s;
+      }
+    }
+    if (slot < 0)
+      return;
+  }
+  uint base = uint(slot) * HEADER;
+  precise double inv = 1.0LF / params[P_PIXEL_SIZE];
+  precise double d[3] = double[3](p[0] - headers[base + H_ORIGIN], p[1] - headers[base + H_ORIGIN + 1],
+                                  p[2] - headers[base + H_ORIGIN + 2]);
+  precise double r[9];
+  for (int k = 0; k < 9; k++)
+    r[k] = headers[base + H_ROTATION + k];
+  precise double cx = (r[0] * d[0] + r[1] * d[1]) + r[2] * d[2];
+  precise double cy = (r[3] * d[0] + r[4] * d[1]) + r[5] * d[2];
+  double value, gx, gy;
+  if (!sample_value_and_gradient(uint(slot) * PIXELS, int(headers[base + H_WIDTH]),
+                                 int(headers[base + H_HEIGHT]), cx * inv, cy * inv, value, gx, gy))
+    return;
+  precise double weight = params[P_WEIGHT], huber = params[P_HUBER];
+  precise double residual = (samples[4 * i + 3] - value) * weight;
+  precise double w = sqrt(huber / max(abs(residual), huber));
+  precise double weighted_residual = residual * w;
+  out_d[5 * i] = 1.0LF;
+  out_d[5 * i + 1] = weighted_residual;
+  for (int k = 0; k < 3; k++) {
+    precise double g = -((r[k] * gx + r[3 + k] * gy) * inv) * (weight * w);
+    out_d[5 * i + 2 + k] = g;
+  }
+}
+#endif

@@ -53,23 +53,21 @@ layout(push_constant) uniform PushConstants {
     uint valid_size;
 } pc;
 
+// The map kernels follow the CUDA kernels operation by operation, which build
+// without contraction and with IEEE division. `precise` keeps the compiler
+// from fusing multiplies into adds here as well.
 vec3 quat_rotate(vec4 q, vec3 v) {
-    vec3 u = q.xyz;
-    vec3 t = 2.0 * cross(u, v);
-    return v + q.w * t + cross(u, t);
+    precise vec3 t = 2.0 * vec3(q.y * v.z - q.z * v.y, q.z * v.x - q.x * v.z, q.x * v.y - q.y * v.x);
+    precise vec3 r = vec3(
+        v.x + q.w * t.x + (q.y * t.z - q.z * t.y),
+        v.y + q.w * t.y + (q.z * t.x - q.x * t.z),
+        v.z + q.w * t.z + (q.x * t.y - q.y * t.x));
+    return r;
 }
 
 vec3 iso_transform(vec4 quat, vec3 trans, vec3 point) {
-    return quat_rotate(quat, point) + trans;
-}
-
-ivec3 grid_pos(float resolution, vec3 p) {
-    float inv = 1.0 / resolution;
-    return ivec3(
-        int(floor(p.x * inv)),
-        int(floor(p.y * inv)),
-        int(floor(p.z * inv))
-    );
+    precise vec3 r = quat_rotate(quat, point) + trans;
+    return r;
 }
 
 int hash_grid(ivec3 g) {
@@ -147,6 +145,90 @@ void regularize_cov(inout float cov[9]) {
     cov[8] += 1e-6;
 }
 
+// Vulkan allows division and sqrt a few ulp of error and cos and acos an
+// absolute error near 2^-11. The plane fit compares against CPU and CUDA f32
+// results, so these refine or replace the builtins to within about an ulp.
+
+// Quotient refined by one Newton step on its residual.
+float div_exact(float a, float b) {
+    precise float q = a / b;
+    precise float r = fma(-q, b, a);
+    return fma(r, 1.0 / b, q);
+}
+
+// Square root refined by one Newton step on its residual.
+float sqrt_exact(float x) {
+    if (x <= 0.0) {
+        return sqrt(x);
+    }
+    precise float s = sqrt(x);
+    precise float e = fma(-s, s, x);
+    return fma(e, div_exact(0.5, s), s);
+}
+
+float acos_rational(float z) {
+    precise float p = z * (1.6666586697e-01 + z * (-4.2743422091e-02 + z * -8.6563630030e-03));
+    precise float q = 1.0 + z * -7.0662963390e-01;
+    return div_exact(p, q);
+}
+
+// acos after the single precision algorithm of musl and FreeBSD.
+float acos_exact(float x) {
+    const float pio2_hi = 1.5707962513e+00;
+    const float pio2_lo = 7.5497894159e-08;
+    precise float ax = abs(x);
+    if (ax >= 1.0) {
+        return x > 0.0 ? 0.0 : 2.0 * pio2_hi + 2.0 * pio2_lo;
+    }
+    if (ax < 0.5) {
+        if (ax <= 1.4901161e-08) {
+            return pio2_hi;
+        }
+        precise float z = x * x;
+        return pio2_hi - (x - (pio2_lo - x * acos_rational(z)));
+    }
+    if (x < -0.5) {
+        precise float z = (1.0 + x) * 0.5;
+        precise float s = sqrt_exact(z);
+        precise float w = acos_rational(z) * s - pio2_lo;
+        return 2.0 * (pio2_hi - (s + w));
+    }
+    precise float z = (1.0 - x) * 0.5;
+    precise float s = sqrt_exact(z);
+    precise float df = uintBitsToFloat(floatBitsToUint(s) & 0xfffff000u);
+    precise float c = div_exact(z - df * df, s + df);
+    precise float w = acos_rational(z) * s + c;
+    return 2.0 * (df + w);
+}
+
+// cos with Cody-Waite reduction by pi/2 and the Cephes single precision
+// polynomials, for the arguments of the eigenvalue formula.
+float cos_exact(float x) {
+    precise float k = floor(x * 0.63661977236 + 0.5);
+    precise float y = ((x - k * 1.5703125) - k * 4.837512969970703125e-4) - k * 7.54978995489e-8;
+    precise float z = y * y;
+    precise float c = 1.0 - 0.5 * z
+        + z * z * (4.166664568298827e-2 + z * (-1.388731625493765e-3 + z * 2.443315711809948e-5));
+    precise float s = y + y * z * (-1.6666654611e-1 + z * (8.3321608736e-3 + z * -1.9515295891e-4));
+    int quadrant = int(k) & 3;
+    if (quadrant == 0) {
+        return c;
+    }
+    if (quadrant == 1) {
+        return -s;
+    }
+    if (quadrant == 2) {
+        return -c;
+    }
+    return s;
+}
+
+ivec3 grid_pos(float resolution, vec3 p) {
+    precise float inv = div_exact(1.0, resolution);
+    precise vec3 scaled = p * inv;
+    return ivec3(int(floor(scaled.x)), int(floor(scaled.y)), int(floor(scaled.z)));
+}
+
 vec3 symmetric_eigen_3x3(in float A[9]) {
     float a00 = A[0];
     float a01 = A[1];
@@ -163,24 +245,24 @@ vec3 symmetric_eigen_3x3(in float A[9]) {
     float q = c2;
     float r = -detA;
 
-    float a_d = (3.0 * q - p * p) / 3.0;
-    float b_d = (2.0 * p * p * p - 9.0 * p * q + 27.0 * r) / 27.0;
+    precise float a_d = div_exact(3.0 * q - p * p, 3.0);
+    precise float b_d = div_exact(2.0 * p * p * p - 9.0 * p * q + 27.0 * r, 27.0);
 
     float angle = 0.0;
     if (a_d < -1e-7) {
-        float arg = (-b_d / 2.0) / sqrt(-a_d * a_d * a_d / 27.0);
+        precise float arg = div_exact(-b_d * 0.5, sqrt_exact(div_exact(-a_d * a_d * a_d, 27.0)));
         arg = clamp(arg, -1.0, 1.0);
-        angle = acos(arg);
+        angle = acos_exact(arg);
     }
 
-    float two_s = 2.0 * sqrt(max(0.0, -a_d / 3.0));
-    float p3 = p / 3.0;
+    precise float two_s = 2.0 * sqrt_exact(max(0.0, div_exact(-a_d, 3.0)));
+    precise float p3 = div_exact(p, 3.0);
     float pi2 = 6.28318530718;
 
     return vec3(
-        two_s * cos(angle / 3.0) - p3,
-        two_s * cos((angle + pi2) / 3.0) - p3,
-        two_s * cos((angle + 2.0 * pi2) / 3.0) - p3
+        two_s * cos_exact(div_exact(angle, 3.0)) - p3,
+        two_s * cos_exact(div_exact(angle + pi2, 3.0)) - p3,
+        two_s * cos_exact(div_exact(angle + 2.0 * pi2, 3.0)) - p3
     );
 }
 
@@ -245,22 +327,23 @@ void pool_dist(inout uint acc_point_count, inout float acc_mean[3], inout float 
     vec3 mean1 = vec3(acc_mean[0], acc_mean[1], acc_mean[2]);
     vec3 mean2 = vec3(other.mean[0], other.mean[1], other.mean[2]);
 
-    float n1 = float(acc_point_count);
-    float n2 = float(other.point_count);
-    float total = n1 + n2;
+    precise float n1 = float(acc_point_count);
+    precise float n2 = float(other.point_count);
+    precise float total = n1 + n2;
 
-    float nm0 = (n1 * acc_mean[0] + n2 * other.mean[0]) / total;
-    float nm1 = (n1 * acc_mean[1] + n2 * other.mean[1]) / total;
-    float nm2 = (n1 * acc_mean[2] + n2 * other.mean[2]) / total;
+    precise float nm0 = div_exact(n1 * acc_mean[0] + n2 * other.mean[0], total);
+    precise float nm1 = div_exact(n1 * acc_mean[1] + n2 * other.mean[1], total);
+    precise float nm2 = div_exact(n1 * acc_mean[2] + n2 * other.mean[2], total);
 
-    vec3 delta = mean1 - mean2;
-    float w = (n1 * n2) / total;
+    precise vec3 delta = mean1 - mean2;
+    precise float w = div_exact(n1 * n2, total);
 
     for (int r = 0; r < 3; r++) {
         for (int c = 0; c < 3; c++) {
             float c1 = acc_cov[r * 3 + c];
             float c2 = other.cov[r * 3 + c];
-            acc_cov[r * 3 + c] = (n1 * c1 + n2 * c2 + delta[r] * delta[c] * w) / total;
+            precise float pooled = n1 * c1 + n2 * c2 + delta[r] * delta[c] * w;
+            acc_cov[r * 3 + c] = div_exact(pooled, total);
         }
     }
 

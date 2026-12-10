@@ -99,17 +99,20 @@ impl Livodish {
     }
 
     /// Insert at the beginning, since the ones in the beginning are the ones least used
+    /// Adds a voxel distribution. Returns its slot and whether that slot held
+    /// another voxel before, or nothing when the map refused the insert.
     pub fn add(
         &mut self,
         dist: VoxelDistribution,
         hash: i32,
         scan_number: usize,
         execution_mode: ExecutionMode,
-    ) {
+    ) -> Option<(usize, bool)> {
         let entry = self.lookup.get_mut(&hash);
 
         match entry {
             Some(buff_idx) => {
+                let index = *buff_idx;
                 // exists, update
                 let entry = unsafe {
                     self.buffer
@@ -122,6 +125,7 @@ impl Livodish {
                     .0
                     .1
                     .update(&dist, self.sensitivity, self.min_dist, scan_number);
+                Some((index, false))
             }
             None => {
                 let value = Value((hash, dist));
@@ -131,7 +135,7 @@ impl Livodish {
                         log::warn!(
                             "Replacing too many points inside LRU Cache. Increase the map capacity!"
                         );
-                        return;
+                        return None;
                     }
                     let lru_never_run = self.lru_mapping.is_empty();
                     if lru_never_run {
@@ -157,6 +161,7 @@ impl Livodish {
                     // add new inplace
                     *del = value;
                     self.lookup.insert(hash, must_be_deleted);
+                    Some((must_be_deleted, true))
                 } else {
                     // map not at capacity, clean add
                     self.buffer
@@ -169,6 +174,7 @@ impl Livodish {
                         .replace(self.add_cursor);
                     self.lookup.insert(hash, self.add_cursor);
                     self.add_cursor += 1;
+                    Some((self.add_cursor - 1, false))
                 }
             }
         }
@@ -234,6 +240,15 @@ impl Livodish {
                 })
             })
             .collect()
+    }
+
+    /// Slot of the voxel stored under `key`.
+    pub fn index_of(&self, key: &i32) -> Option<usize> {
+        self.lookup.get(key).copied()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
     }
 
     pub fn find(&self, key: &i32) -> Option<VoxelDistribution> {
@@ -340,7 +355,7 @@ mod tests {
                 last_updated_at_scan,
                 ..VoxelDistribution::new()
             };
-            map.add(dist, hash, last_updated_at_scan, ExecutionMode::Sequential);
+            let _ = map.add(dist, hash, last_updated_at_scan, ExecutionMode::Sequential);
         }
         map.build(10, ExecutionMode::Sequential);
         let fresh = VoxelDistribution {
@@ -348,7 +363,7 @@ mod tests {
             last_updated_at_scan: 10,
             ..VoxelDistribution::new()
         };
-        map.add(fresh, 2, 10, ExecutionMode::Sequential);
+        let _ = map.add(fresh, 2, 10, ExecutionMode::Sequential);
         map
     }
 

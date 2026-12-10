@@ -93,7 +93,7 @@ pub fn downsample_points_metal_impl(
     scratch.counter.upload(stream, &[0u32]);
     let upload_ms = start.elapsed().as_secs_f64() * 1000.0;
 
-    let pipes = get_pipelines(&*stream.device);
+    let pipes = get_pipelines(&stream.device);
     let params = DownsampleParams {
         voxel_size,
         selected_count: selected_count as u32,

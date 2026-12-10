@@ -557,6 +557,17 @@ impl MultiResolutionMap {
             download_ms: start.elapsed().as_secs_f64() * 1000.,
         }
     }
+    /// The level at the base resolution: cells, hash table, cell count and
+    /// hash table capacity.
+    pub(crate) fn image_level(&self) -> (&VulkanBuffer, &VulkanBuffer, u32, u32) {
+        let l = &self.levels[1];
+        (&l.cells, &l.table, l.n, l.table.n as u32)
+    }
+
+    pub(crate) fn compute(&self) -> Arc<VulkanComputePipelines> {
+        self.compute.clone()
+    }
+
     pub(crate) fn capacity(&self) -> u32 {
         self.levels.iter().map(|l| l.budget).sum()
     }

@@ -1,8 +1,9 @@
 # Experimental WebGPU correspondence backend
 
 `pelorus_wgpu` accelerates single- and multiresolution point-to-plane
-correspondence search using portable WGSL compute. It is a hybrid backend: deskewing, downsampling,
-map updates and the f64 iterated filter still run on the CPU.
+correspondence search and the scan preprocessing using portable WGSL compute.
+It is a hybrid backend: deskewing, map updates and the f64 iterated filter run
+on the CPU.
 
 The CPU map and deskewed cloud are uploaded once per registered scan and reused
 across filter iterations. Each query returns one 16-byte plane per input point,
@@ -11,6 +12,62 @@ grid coordinates for the pyramid, hashes for single-resolution maps) rather
 than reconstructed from distribution means. Buffers grow and are reused.
 There is no global device or map. Shader compilation errors, device loss,
 readback failures and oversized inputs fall back to the current CPU map.
+
+## Intensity images
+
+With photometric registration enabled, the intensity images of the map's
+image-level voxels live on the device. The full scan goes to the device once
+per scan. The device downsamples it for the selection, with the voxels and f64
+distances the host computes, so it picks the same points as the CPU. For the
+integration it transforms the scan, groups it by image-level voxel with a
+stable radix sort and reads back only the voxels and their point counts. The
+host keeps the pool bookkeeping of the CPU reference on these. One workgroup
+per image fits the plane frame, reprojects, updates and smooths the pixels and
+computes the structure tensor. The views of the updated images read back with
+the integration and wait until the next selection needs them. The device
+transforms the selected points at each filter pose, and their photometric rows
+read back together with the correspondences, one readback per filter
+iteration. A scan awaits the voxels of its integration and the downsampling of
+its selection besides. WGSL has no f64, so the frames run in double-float arithmetic on
+coordinates local to each voxel, with the point sums and outer products
+accumulated in double-float. Pixels use the CPU's f32 operations in the same
+order. Views and rows agree with the CPU to about 1e-12. Planes that are
+degenerate at rounding level, such as a sliver of points at a voxel edge, get
+frames from rounding noise on either side and can differ. When the device fails,
+the CPU map takes the images back and rebuilds them from the following scans.
+
+## Preprocessing
+
+`Correspondence::normalize_photometric` runs the photometric brightness
+normalization of the raw scan intensities and `Correspondence::downsample` the
+voxel downsampling, as the CUDA, Vulkan and Metal backends do. Each uploads its
+input, runs as one submission and awaits one readback. The kernels follow the
+CPU's f32 operations in order, pin products and sums against fusion and
+reassociation, and compute division and square root with integer arithmetic
+and the arc tangent with the libm algorithm.
+
+The photometric normalization matches the CPU reference bit for bit. Its box
+sums slide along rows and columns as on the CPU. Only subnormal intermediate
+results, which a GPU may flush to zero, can differ.
+
+The downsampling sorts the points by voxel hash, as the Metal backend does,
+and returns the medoids in the CPU's order by voxel hash. Each voxel sums its
+points in scan order. The CPU sums them in the order of their time and
+coordinates, so where points of a voxel share a time the centroid can round
+differently and another point of the voxel becomes its medoid. On the scans of
+Oxford Spires that is about 4% of the medoids. The voxels are the same.
+
+`Correspondence::load_intensity_scan` brings the intensities of the full scan
+onto the 0..1 scale of photometric registration on the device, as
+`pelorus_localmap::normalize_scan_intensity` does. The points add to the
+sums of their cells with atomics in no particular order, so the intensities
+match the CPU to rounding, within 1e-6 on the 0..1 scale in the tests. It runs
+on the scan the intensity images hold, so the host keeps the raw scan and
+reads back the normalized intensities with the selection candidates.
+
+In the SDK, `enable_webgpu` with `preprocessing.backend = Backend` lets
+`next_scan_async` run these three steps on the device. The `add_*` calls then
+only queue a cloud. A step the device fails runs on the CPU.
 
 ## Browser
 

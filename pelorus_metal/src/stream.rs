@@ -11,6 +11,11 @@ unsafe impl Send for Stream {}
 unsafe impl Sync for Stream {}
 
 impl Stream {
+    /// Whether CPU and GPU can access the same physical memory.
+    pub fn has_unified_memory(&self) -> bool {
+        self.device.hasUnifiedMemory()
+    }
+
     pub fn new() -> Self {
         let device = MTLCreateSystemDefaultDevice().expect("No Metal device found");
         let queue = device

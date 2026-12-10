@@ -21,6 +21,12 @@ impl ActiveBackend {
         if config.cpu_only {
             return Self::Cpu;
         }
+        // Intensity images live in the cells of the multiresolution map, which
+        // CUDA, Vulkan and Metal hold on the device.
+        let intensity = config.intensity.enabled();
+        if intensity && !config.map_multiresolution {
+            return Self::Cpu;
+        }
 
         if config.map_multiresolution {
             #[cfg(feature = "cuda")]

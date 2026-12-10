@@ -40,7 +40,7 @@ default_from_rl! {
     ImuCalibrationParameters => sync_params.imu.calibration;
     MadgwickSetting => sync_params.imu.madgwick_setting;
     DownsampleParameters => sync_params.downsample;
-    PreprocessingBackend => sync_params.downsample.backend;
+    PreprocessingBackend => sync_params.preprocessing_backend;
     PassthroughFilterParameters => sync_params.passthrough_filter;
     LidarVendor => sync_params.lidar_vendor;
     ExecutionPolicy => sync_params.parallelism_execution_policy;
@@ -52,6 +52,7 @@ default_from_rl! {
     McapConfig => mcap;
     ExportConfig => export;
     OfflineConfig => offline;
+    IntensityParameters => intensity;
 }
 
 #[cfg(test)]

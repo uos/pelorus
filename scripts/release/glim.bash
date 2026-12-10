@@ -48,9 +48,9 @@ mv "$tmp" "$updatetoml"
 cargo deb --package pelorus_glim_odometry --no-build
 mv target/debian/*.deb dist/${ARCH}/
 
-# ---- CUDA 12.6
-DEB_NAME="libpelorus_glim_odometry-cuda12-6"
-LIB_DEB="libpelorus-cuda12-6"
+# ---- GPU
+DEB_NAME="libpelorus-glim-odometry-gpu"
+LIB_DEB="libpelorus-gpu"
 
 tmp=$(mktemp)
 toml set "$updatetoml" 'package.metadata.deb.name' "$DEB_NAME" >"$tmp"
@@ -59,36 +59,13 @@ tmp=$(mktemp)
 toml set "$updatetoml" 'package.metadata.deb.depends' "${LIB_DEB} ( = ${VERSION} )" >"$tmp"
 mv "$tmp" "$updatetoml"
 
-cargo deb --package pelorus_glim_odometry --no-build
-mv target/debian/*.deb dist/${ARCH}/
-
-# ---- CUDA 12.8
-# GLIM upstream supports CUDA 12.6 and 12.8, so the plugin is only
-# offered against those two libpelorus variants even though libpelorus
-# itself is also built for 13.1.
-DEB_NAME="libpelorus_glim_odometry-cuda12-8"
-LIB_DEB="libpelorus-cuda12-8"
-
-tmp=$(mktemp)
-toml set "$updatetoml" 'package.metadata.deb.name' "$DEB_NAME" >"$tmp"
-mv "$tmp" "$updatetoml"
-tmp=$(mktemp)
-toml set "$updatetoml" 'package.metadata.deb.depends' "${LIB_DEB} ( = ${VERSION} )" >"$tmp"
-mv "$tmp" "$updatetoml"
-
-cargo deb --package pelorus_glim_odometry --no-build
-mv target/debian/*.deb dist/${ARCH}/
-
-# ---- Vulkan
-DEB_NAME="libpelorus_glim_odometry-vulkan"
-LIB_DEB="libpelorus-vulkan"
-
-tmp=$(mktemp)
-toml set "$updatetoml" 'package.metadata.deb.name' "$DEB_NAME" >"$tmp"
-mv "$tmp" "$updatetoml"
-tmp=$(mktemp)
-toml set "$updatetoml" 'package.metadata.deb.depends' "${LIB_DEB} ( = ${VERSION} )" >"$tmp"
-mv "$tmp" "$updatetoml"
+# GPU and CPU versions of the plugin install the same shared object.
+replaces='libpelorus-glim-odometry, libpelorus-glim-odometry-cuda12-6, libpelorus-glim-odometry-cuda12-8, libpelorus-glim-odometry-vulkan'
+for key in conflicts replaces; do
+  tmp=$(mktemp)
+  toml set "$updatetoml" "package.metadata.deb.$key" "$replaces" >"$tmp"
+  mv "$tmp" "$updatetoml"
+done
 
 cargo deb --package pelorus_glim_odometry --no-build
 mv target/debian/*.deb dist/${ARCH}/

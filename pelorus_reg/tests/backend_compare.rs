@@ -1335,10 +1335,12 @@ fn test_planes_direct_equivalency() {
     pelorus_metal::planes_metal(
         &stream,
         query_buf,
-        &pelorus_metal::Vector3::new(0.0, 0.0, 0.0),
-        &pelorus_metal::Quaternion::default(),
-        &pelorus_metal::Vector3::new(0.0, 0.0, 0.0),
-        &pelorus_metal::Quaternion::default(),
+        &pelorus_metal::PlanePoses {
+            pose_t: pelorus_metal::Vector3::new(0.0, 0.0, 0.0),
+            pose_r: pelorus_metal::Quaternion::default(),
+            offset_t: pelorus_metal::Vector3::new(0.0, 0.0, 0.0),
+            offset_r: pelorus_metal::Quaternion::default(),
+        },
         &mut metal_planes_out,
         &mut metal_planes_gpu,
     );
@@ -1470,10 +1472,12 @@ fn test_planes_after_voxel_update() {
     pelorus_metal::planes_metal(
         &stream,
         cloud_buf,
-        &zero_t,
-        &identity_q,
-        &zero_t,
-        &identity_q,
+        &pelorus_metal::PlanePoses {
+            pose_t: zero_t,
+            pose_r: identity_q,
+            offset_t: zero_t,
+            offset_r: identity_q,
+        },
         &mut metal_out,
         &mut metal_gpu_out,
     );
@@ -1860,6 +1864,12 @@ fn multiresolution_metal_matches_cpu_geometry_and_capacity() {
     let stream = pelorus_metal::Stream::new();
     let t = pelorus_metal::Vector3::new(0.0, 0.0, 0.0);
     let q = pelorus_metal::Quaternion::default();
+    let poses = pelorus_metal::PlanePoses {
+        pose_t: t,
+        pose_r: q,
+        offset_t: t,
+        offset_r: q,
+    };
     let point = |x, y, z| PointXYZIT {
         x,
         y,
@@ -1914,7 +1924,7 @@ fn multiresolution_metal_matches_cpu_geometry_and_capacity() {
                 queries.len(),
             );
             let mut gpu = vec![PointXYZINormal::default(); queries.len()];
-            pelorus_metal::planes_metal(&stream, &input, &t, &q, &t, &q, &mut gpu, &mut output);
+            pelorus_metal::planes_metal(&stream, &input, &poses, &mut gpu, &mut output);
             assert!(gpu.is_empty(), "empty multiresolution map produced planes");
         }
         // Force scratch growth on a batch that contributes no cells. Neither an
@@ -1976,7 +1986,7 @@ fn multiresolution_metal_matches_cpu_geometry_and_capacity() {
                 queries.len(),
             );
             let mut gpu = vec![PointXYZINormal::default(); queries.len()];
-            pelorus_metal::planes_metal(&stream, &input, &t, &q, &t, &q, &mut gpu, &mut output);
+            pelorus_metal::planes_metal(&stream, &input, &poses, &mut gpu, &mut output);
             let expected: Vec<_> = queries
                 .iter()
                 .filter_map(|p| {
@@ -2000,5 +2010,866 @@ fn multiresolution_metal_matches_cpu_geometry_and_capacity() {
         }
         pelorus_metal::cleanup_map();
         assert_eq!(pelorus_metal::get_map_size(), 0);
+    }
+}
+
+/// A textured room seen from a lidar that moves along x. Returns the points
+/// in the lidar frame and the lidar pose of each scan.
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+fn intensity_scene(scan: usize) -> (Vec<PointXYZIT>, Isometry3<f64>) {
+    let pose = Isometry3::new(
+        nalgebra::Vector3::new(0.12 * scan as f64, 0.03 * scan as f64, 1.0),
+        nalgebra::Vector3::new(0.0, 0.0, 0.02 * scan as f64),
+    );
+    let inverse = pose.inverse();
+    let mut points = Vec::new();
+    let mut push = |world: nalgebra::Point3<f64>, value: f64| {
+        let local = inverse * world;
+        points.push(PointXYZIT {
+            x: local.x as f32,
+            y: local.y as f32,
+            z: local.z as f32,
+            intensity: value.clamp(0.0, 1.0) as f32,
+            timestamp: 0.0,
+        });
+    };
+    // Offsets that move with the scan so pixels see new samples.
+    let jitter = 0.0071 * (scan % 7) as f64;
+    for i in 0..160 {
+        for j in 0..160 {
+            // Off the voxel boundaries, as real scans are: the CPU and device
+            // maps assign a point on a boundary within rounding.
+            let (u, v) = (
+                -1.9869 + i as f64 * 0.025 + jitter,
+                -1.9923 + j as f64 * 0.025,
+            );
+            // Floor with stripes across x and a bump in height.
+            let z = 0.21 + 0.01 * (u * 7.0).sin();
+            push(nalgebra::Point3::new(u, v, z), 0.5 + 0.4 * (u * 9.0).sin());
+            // Wall at y = 2.13 with a checker.
+            let check = ((u * 4.0).floor() + (v * 4.0).floor()) as i64 % 2 == 0;
+            push(
+                nalgebra::Point3::new(u, 2.13, v + 2.21),
+                if check { 0.8 } else { 0.2 },
+            );
+        }
+    }
+    (points, pose)
+}
+
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+fn intensity_cpu_map(max_images: usize) -> IVoxHashMap {
+    let mut map = IVoxHashMap::new(0.5, 40000, IVoxNearbyType::Nearby26, 10.0);
+    map.enable_multiresolution(40000, 10.0);
+    map.enable_intensity(pelorus_localmap::IntensitySettings {
+        max_images,
+        min_incidence_deg: 2.0,
+        ..Default::default()
+    });
+    map
+}
+
+/// Pool sizes and normalizations of the device intensity tests: a full pool,
+/// one small enough to evict, and the brightness normalized on the device.
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+const INTENSITY_CASES: [(usize, Option<pelorus_localmap::ScanNormalization>); 3] = [
+    (8000, None),
+    (40, None),
+    (
+        8000,
+        Some(pelorus_localmap::ScanNormalization {
+            scale: 1.0,
+            preprocessed: false,
+        }),
+    ),
+];
+
+/// The scan the CPU images take: normalized on the CPU, or as it is when the
+/// test hands the device normalized intensities.
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+fn cpu_scan(
+    points: &[PointXYZIT],
+    normalization: Option<pelorus_localmap::ScanNormalization>,
+) -> Vec<PointXYZIT> {
+    match normalization {
+        Some(normalization) => {
+            let mut out = pelorus_localmap::NormalizedScan::default();
+            pelorus_localmap::normalize_scan_intensity(points, normalization, &mut out).to_vec()
+        }
+        None => points.to_vec(),
+    }
+}
+
+/// A spinning lidar scan with what the brightness normalization meets:
+/// textured intensities, zeros, negative values, gaps, points without a
+/// position and points on the poles and the seam of the sphere.
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+fn normalization_scan() -> Vec<PointXYZIT> {
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 40) as f32 / (1u64 << 24) as f32
+    };
+    let mut points = Vec::new();
+    for ring in 0..64 {
+        let elevation = (-30.0 + ring as f32 * 0.93).to_radians();
+        for col in 0..1024 {
+            let azimuth = col as f32 / 1024.0 * std::f32::consts::TAU - std::f32::consts::PI;
+            let range = 1.5 + 40.0 * next();
+            let i = points.len();
+            let intensity = match i % 97 {
+                0 => f32::NAN,
+                1 => 0.0,
+                2 => -0.25,
+                3 => f32::INFINITY,
+                // Brighter returns on some rings, as retroreflectors give.
+                _ if ring % 11 == 3 => 0.9 + 0.1 * next(),
+                _ => 0.02 + 0.5 * next() * next(),
+            };
+            points.push(PointXYZIT {
+                x: range * elevation.cos() * azimuth.cos(),
+                y: range * elevation.cos() * azimuth.sin(),
+                z: range * elevation.sin(),
+                intensity,
+                timestamp: i as f32 * 1e-6,
+            });
+        }
+    }
+    let at = |x: f32, y: f32, z: f32| PointXYZIT {
+        x,
+        y,
+        z,
+        intensity: 0.4,
+        timestamp: 0.0,
+    };
+    points.extend([
+        at(f32::NAN, 1.0, 1.0),
+        at(1.0, f32::INFINITY, 0.0),
+        at(0.0, 0.0, 3.0),
+        at(0.0, 0.0, -3.0),
+        at(0.0, 0.0, 0.0),
+        at(-5.0, 0.0, 0.0),
+        at(-5.0, -0.0, 0.0),
+        at(f32::NEG_INFINITY, 2.0, f32::INFINITY),
+    ]);
+    points
+}
+
+/// The normalizations of the device tests, each with its scan.
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+fn normalization_cases() -> Vec<(
+    &'static str,
+    Vec<PointXYZIT>,
+    pelorus_localmap::ScanNormalization,
+)> {
+    let scan = normalization_scan();
+    let brightness = |scale| pelorus_localmap::ScanNormalization {
+        scale,
+        preprocessed: false,
+    };
+    // Synchronization hands preprocessed scans over on the raw scale.
+    let raw: Vec<PointXYZIT> = scan
+        .iter()
+        .map(|p| PointXYZIT {
+            intensity: p.intensity * 255.0,
+            ..*p
+        })
+        .collect();
+    let constant: Vec<PointXYZIT> = scan
+        .iter()
+        .map(|p| PointXYZIT {
+            intensity: 0.5,
+            ..*p
+        })
+        .collect();
+    vec![
+        ("brightness", scan.clone(), brightness(1.0)),
+        ("scaled brightness", scan.clone(), brightness(2.5)),
+        ("small scale", scan.clone(), brightness(0.37)),
+        ("constant", constant, brightness(1.0)),
+        ("empty", Vec::new(), brightness(1.0)),
+        (
+            "preprocessed",
+            raw,
+            pelorus_localmap::ScanNormalization {
+                scale: 1.0,
+                preprocessed: true,
+            },
+        ),
+    ]
+}
+
+/// Relative tolerance of a device brightness normalization against the CPU,
+/// zero where both compute the same operations in the same order.
+///
+/// A device cell sums its k positive terms in any order, so the device and
+/// the CPU sum each lie within (k - 1) u of the exact sum, u = 2^-24, and
+/// differ by at most 2 k u relative. The mean then adds nine cell sums and
+/// divides, and the intensity adds, multiplies and divides, which rounds
+/// twelve times in the same order on both. Each of those roundings of
+/// slightly different inputs widens the gap by at most 2 u. k is the largest
+/// cell of the scan, binned as the CPU bins it, with slack for the points
+/// another arc tangent puts across a cell boundary.
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+fn normalization_tolerance(
+    points: &[PointXYZIT],
+    normalization: pelorus_localmap::ScanNormalization,
+) -> f32 {
+    use pelorus_localmap::{NORMALIZATION_COLUMNS as COLS, NORMALIZATION_ROWS as ROWS};
+    if normalization.preprocessed {
+        return 0.0;
+    }
+    let mut counts = vec![0usize; COLS * ROWS];
+    for p in points {
+        let value = p.intensity * normalization.scale;
+        if !(value.is_finite() && value > 0.0) {
+            continue;
+        }
+        let az = p.y.atan2(p.x) / std::f32::consts::TAU + 0.5;
+        let el = p.z.atan2((p.x * p.x + p.y * p.y).sqrt()) / std::f32::consts::PI + 0.5;
+        let col = ((az * COLS as f32) as usize) % COLS;
+        let row = ((el * ROWS as f32) as usize).min(ROWS - 1);
+        counts[row * COLS + col] += 1;
+    }
+    let k = counts.iter().max().copied().unwrap_or(0) + 64;
+    let u = f32::EPSILON / 2.0;
+    (2 * k + 2 * 12) as f32 * u
+}
+
+/// Check a device normalization against the CPU reference within
+/// [`normalization_tolerance`]. A point is invalid on the device exactly when
+/// it is on the CPU, and positions and times stay as they are.
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+fn assert_normalized_like_cpu(
+    mut device: impl FnMut(&[PointXYZIT], pelorus_localmap::ScanNormalization) -> Vec<PointXYZIT>,
+) {
+    for (label, points, normalization) in normalization_cases() {
+        let tolerance = normalization_tolerance(&points, normalization);
+        let expected = cpu_scan(&points, Some(normalization));
+        let actual = device(&points, normalization);
+        assert_eq!(expected.len(), actual.len(), "{label}: point count");
+        let mut usable = 0;
+        let mut deviation = 0.0f32;
+        for (i, ((e, a), p)) in expected.iter().zip(&actual).zip(&points).enumerate() {
+            let bits = |p: &PointXYZIT| [p.x, p.y, p.z, p.timestamp].map(f32::to_bits);
+            assert_eq!(bits(a), bits(p), "{label}: point {i} moved");
+            if e.intensity.is_nan() {
+                assert!(a.intensity.is_nan(), "{label}: point {i} {}", a.intensity);
+                continue;
+            }
+            usable += 1;
+            assert!(
+                !a.intensity.is_nan(),
+                "{label}: point {i} invalid on the device"
+            );
+            deviation = deviation.max((e.intensity - a.intensity).abs() / e.intensity);
+            if tolerance == 0.0 {
+                assert_eq!(
+                    e.intensity.to_bits(),
+                    a.intensity.to_bits(),
+                    "{label}: point {i} {} vs {}",
+                    e.intensity,
+                    a.intensity
+                );
+            } else {
+                assert!(
+                    (e.intensity - a.intensity).abs() <= tolerance * e.intensity,
+                    "{label}: point {i} {} vs {} beyond {tolerance}",
+                    e.intensity,
+                    a.intensity
+                );
+            }
+        }
+        eprintln!("{label}: relative deviation {deviation:e} within {tolerance:e}");
+        if !matches!(label, "constant" | "empty") {
+            assert!(usable > points.len() / 2, "{label}: {usable} usable points");
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn scan_normalization_cuda_matches_cpu() {
+    let _lock = CUDA_MAP_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let stream = pelorus_cuda::Stream::new();
+    pelorus_cuda::cleanup_map();
+    pelorus_cuda::init_multiresolution_map(&stream, 40000, 0.5, 10.0);
+    let gpu = pelorus_cuda::CudaIntensity::new(
+        &stream,
+        pelorus_localmap::IntensitySettings::default(),
+        0.5,
+    );
+    assert_normalized_like_cpu(|points, normalization| {
+        gpu.load_scan(&stream, points, Some(normalization));
+        gpu.loaded_scan(&stream)
+    });
+    drop(gpu);
+    pelorus_cuda::cleanup_map();
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn scan_normalization_vulkan_matches_cpu() {
+    let _lock = VULKAN_MAP_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    if !pelorus_vulkan::is_multiresolution_available() {
+        return;
+    }
+    let stream = pelorus_vulkan::Stream::new();
+    pelorus_vulkan::cleanup_map();
+    pelorus_vulkan::init_map_with_mode(
+        &stream,
+        40000,
+        0.5,
+        10.0,
+        0.125,
+        pelorus_vulkan::NeighborType::Neighbor26,
+        true,
+    );
+    let mut gpu = pelorus_vulkan::VulkanIntensity::new(
+        &stream,
+        pelorus_localmap::IntensitySettings::default(),
+        0.5,
+    );
+    assert_normalized_like_cpu(|points, normalization| {
+        gpu.load_scan(&stream, points, Some(normalization));
+        gpu.loaded_scan(&stream)
+    });
+    drop(gpu);
+    pelorus_vulkan::cleanup_map();
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn scan_normalization_metal_matches_cpu() {
+    let _lock = METAL_MAP_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    if !pelorus_metal::is_multiresolution_available() {
+        return;
+    }
+    let stream = pelorus_metal::Stream::new();
+    pelorus_metal::cleanup_map();
+    pelorus_metal::init_map_with_mode(
+        &stream,
+        40000,
+        0.5,
+        10.0,
+        0.125,
+        pelorus_metal::NeighborType::Neighbor26,
+        true,
+    );
+    let mut gpu = pelorus_metal::MetalIntensity::new(
+        &stream,
+        pelorus_localmap::IntensitySettings::default(),
+        0.5,
+    );
+    assert_normalized_like_cpu(|points, normalization| {
+        gpu.load_scan(&stream, points, Some(normalization));
+        gpu.loaded_scan(&stream)
+    });
+    drop(gpu);
+    pelorus_metal::cleanup_map();
+}
+
+/// Compare the image views a scan's selection reads. `tolerance` is the
+/// relative deviation of the scan intensities, see [`structure_spread`].
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
+fn assert_views_equal(
+    cpu: &IVoxHashMap,
+    points: &[PointXYZIT],
+    pose: &Isometry3<f64>,
+    backend_views: impl Fn(&[[i32; 3]]) -> Vec<Option<pelorus_localmap::ImageView>>,
+    scan: usize,
+    tolerance: f32,
+) {
+    let structure_tolerance = 1e-6 + structure_spread(tolerance);
+    let settings = pelorus_localmap::IntensitySettings::default();
+    let cells: Vec<[i32; 3]> =
+        pelorus_localmap::IntensityCandidates::new(&settings, 0.5, points, pose)
+            .cells()
+            .collect();
+    let views = backend_views(&cells);
+    for (cell, view) in cells.iter().zip(&views) {
+        let reference = cpu.intensity_view(*cell);
+        match (reference, view) {
+            (None, None) => {}
+            (Some(r), Some(b)) => {
+                assert!(
+                    (r.rotation - b.rotation).norm() < 1e-9,
+                    "scan {scan} cell {cell:?} rotation {} vs {}",
+                    r.rotation,
+                    b.rotation
+                );
+                assert!(
+                    (r.centroid - b.centroid).norm() < 1e-9,
+                    "scan {scan} cell {cell:?} centroid"
+                );
+                assert!(
+                    (r.structure - b.structure).norm()
+                        < structure_tolerance * r.structure.norm().max(1.0),
+                    "scan {scan} cell {cell:?} structure {} vs {}",
+                    r.structure,
+                    b.structure
+                );
+            }
+            (r, b) => panic!(
+                "scan {scan} cell {cell:?} validity {} vs {}",
+                r.is_some(),
+                b.is_some()
+            ),
+        }
+    }
+}
+
+/// How far the structure tensor of an image may move, relative to its norm,
+/// when the scan intensities differ by at most `tolerance` relative. Scaling
+/// all pixels alike moves it by 2 `tolerance`, and pixels that move apart
+/// change the central differences as well. With the brightness normalized on
+/// the device it moved by at most 8e-7 relative, so the bound sits at the
+/// intensity tolerance, twenty times above.
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+fn structure_spread(tolerance: f32) -> f64 {
+    f64::from(tolerance)
+}
+
+/// How far photometric rows may move when the scan intensities differ by at
+/// most `tolerance` relative, as residual and gradient bounds. Pixels average
+/// intensities on the 0..255 scale. The residual subtracts two such values
+/// and the gradient two per image axis over a pixel, both scaled by the
+/// weight, while the Huber weight only shrinks them.
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+fn row_spread(tolerance: f32) -> (f64, f64) {
+    let settings = pelorus_localmap::IntensitySettings::default();
+    let residual = 2.0 * 255.0 * f64::from(tolerance) * settings.weight;
+    (
+        residual,
+        residual * std::f64::consts::SQRT_2 / settings.pixel_size,
+    )
+}
+
+/// Compare selections and photometric rows of a backend with the CPU map.
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
+fn assert_intensity_equivalent(
+    cpu: &IVoxHashMap,
+    cpu_images: usize,
+    backend_images: usize,
+    normalization: Option<pelorus_localmap::ScanNormalization>,
+    backend_sample: impl Fn(&[PointXYZIT], &Isometry3<f64>) -> Vec<pelorus_localmap::IntensitySample>,
+    backend_rows: impl Fn(
+        &[pelorus_localmap::IntensitySample],
+        &Isometry3<f64>,
+    ) -> Vec<Option<pelorus_localmap::PhotometricResidual>>,
+) {
+    assert_eq!(cpu_images, backend_images, "image count differs");
+    let (points, pose) = intensity_scene(11);
+    let expected = cpu.sample_intensity(&cpu_scan(&points, normalization), &pose);
+    let actual = backend_sample(&points, &pose);
+    let tolerance = normalization.map_or(0.0, |n| normalization_tolerance(&points, n));
+    assert!(
+        !expected.is_empty(),
+        "the scene selects no photometric points"
+    );
+    assert_eq!(expected.len(), actual.len(), "selection size differs");
+    for (e, a) in expected.iter().zip(&actual) {
+        assert!((e.point - a.point).norm() < 1e-9, "selected point differs");
+        assert!(
+            (e.intensity - a.intensity).abs() <= f64::from(tolerance) * e.intensity,
+            "intensity {} vs {}",
+            e.intensity,
+            a.intensity
+        );
+    }
+    // Rows at a pose the filter would try during its iterations.
+    let moved = Isometry3::new(
+        pose.translation.vector + nalgebra::Vector3::new(0.013, -0.007, 0.002),
+        pose.rotation.scaled_axis() + nalgebra::Vector3::new(0.0, 0.0, 0.003),
+    );
+    let rows = backend_rows(&expected, &moved);
+    let (residual_spread, gradient_spread) = row_spread(tolerance);
+    let residual_tolerance = 1e-6 + residual_spread;
+    let gradient_tolerance = 1e-6 + gradient_spread;
+    let mut compared = 0;
+    for (sample, row) in expected.iter().zip(&rows) {
+        let world = (moved * sample.point).coords;
+        let reference = cpu.photometric_row(&world, sample);
+        match (reference, row) {
+            (None, None) => {}
+            (Some(r), Some(b)) => {
+                compared += 1;
+                assert!(
+                    (r.residual - b.residual).abs() < residual_tolerance,
+                    "residual {} vs {}",
+                    r.residual,
+                    b.residual
+                );
+                assert!(
+                    (r.gradient - b.gradient).norm()
+                        < gradient_tolerance * r.gradient.norm().max(1.0),
+                    "gradient {:?} vs {:?}",
+                    r.gradient,
+                    b.gradient
+                );
+            }
+            (r, b) => panic!("row validity differs: {r:?} vs {b:?}"),
+        }
+    }
+    assert!(compared > 100, "too few rows compared: {compared}");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn intensity_cuda_matches_cpu() {
+    let _lock = CUDA_MAP_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let stream = pelorus_cuda::Stream::new();
+    // A full pool, then one small enough to evict, then the brightness
+    // normalized on the device.
+    for (max_images, normalization) in INTENSITY_CASES {
+        pelorus_cuda::cleanup_map();
+        pelorus_cuda::init_multiresolution_map(&stream, 40000, 0.5, 10.0);
+        let mut cpu = intensity_cpu_map(max_images);
+        let mut gpu = pelorus_cuda::CudaIntensity::new(
+            &stream,
+            pelorus_localmap::IntensitySettings {
+                max_images,
+                min_incidence_deg: 2.0,
+                ..Default::default()
+            },
+            0.5,
+        );
+        for scan in 0..10 {
+            let (points, pose) = intensity_scene(scan);
+            cpu.add(&points, &pose, scan);
+            cpu.integrate_intensity(&cpu_scan(&points, normalization), &pose);
+            let buffer = pelorus_cuda::CudaBuffer::from_cloud(&stream, &points);
+            pelorus_cuda::add_to_map(
+                &stream,
+                &buffer,
+                &pose.translation.vector.into(),
+                &pose.rotation.into(),
+                scan,
+            );
+            gpu.load_scan(&stream, &points, normalization);
+            gpu.integrate(&stream, &points, &pose, scan);
+            assert_eq!(
+                cpu.intensity_image_count(),
+                gpu.image_count(),
+                "scan {scan}"
+            );
+            assert_views_equal(
+                &cpu,
+                &points,
+                &pose,
+                |cells| gpu.views(&stream, cells),
+                scan,
+                normalization.map_or(0.0, |n| normalization_tolerance(&points, n)),
+            );
+        }
+        assert_intensity_equivalent(
+            &cpu,
+            cpu.intensity_image_count(),
+            gpu.image_count(),
+            normalization,
+            |points, pose| {
+                gpu.load_scan(&stream, points, normalization);
+                gpu.sample(&stream, points, pose)
+            },
+            |samples, pose| gpu.rows(&stream, samples, pose),
+        );
+        pelorus_cuda::cleanup_map();
+    }
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn intensity_vulkan_matches_cpu() {
+    let _lock = VULKAN_MAP_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    if !pelorus_vulkan::is_multiresolution_available() {
+        return;
+    }
+    let stream = pelorus_vulkan::Stream::new();
+    // A full pool, then one small enough to evict, then the brightness
+    // normalized on the device.
+    for (max_images, normalization) in INTENSITY_CASES {
+        pelorus_vulkan::cleanup_map();
+        pelorus_vulkan::init_map_with_mode(
+            &stream,
+            40000,
+            0.5,
+            10.0,
+            0.125,
+            pelorus_vulkan::NeighborType::Neighbor26,
+            true,
+        );
+        let mut cpu = intensity_cpu_map(max_images);
+        let mut gpu = pelorus_vulkan::VulkanIntensity::new(
+            &stream,
+            pelorus_localmap::IntensitySettings {
+                max_images,
+                min_incidence_deg: 2.0,
+                ..Default::default()
+            },
+            0.5,
+        );
+        for scan in 0..10 {
+            let (points, pose) = intensity_scene(scan);
+            cpu.add(&points, &pose, scan);
+            cpu.integrate_intensity(&cpu_scan(&points, normalization), &pose);
+            let buffer = pelorus_vulkan::VulkanBuffer::from_cloud(&stream, &points);
+            pelorus_vulkan::add_to_map(
+                &stream,
+                &buffer,
+                &pose.translation.vector.into(),
+                &pose.rotation.into(),
+                scan,
+            );
+            gpu.load_scan(&stream, &points, normalization);
+            gpu.integrate(&stream, &points, &pose, scan);
+            assert_eq!(
+                cpu.intensity_image_count(),
+                gpu.image_count(),
+                "scan {scan}"
+            );
+            let views = std::cell::RefCell::new(&mut gpu);
+            assert_views_equal(
+                &cpu,
+                &points,
+                &pose,
+                |cells| views.borrow_mut().views(&stream, cells),
+                scan,
+                normalization.map_or(0.0, |n| normalization_tolerance(&points, n)),
+            );
+        }
+        let gpu_images = gpu.image_count();
+        let gpu = std::cell::RefCell::new(gpu);
+        assert_intensity_equivalent(
+            &cpu,
+            cpu.intensity_image_count(),
+            gpu_images,
+            normalization,
+            |points, pose| {
+                let mut gpu = gpu.borrow_mut();
+                gpu.load_scan(&stream, points, normalization);
+                gpu.sample(&stream, points, pose)
+            },
+            |samples, pose| gpu.borrow_mut().rows(&stream, samples, pose),
+        );
+        drop(gpu);
+        pelorus_vulkan::cleanup_map();
+    }
+}
+
+/// The scene of [`intensity_scene`] with up to a millimetre of range noise per
+/// axis, as real scans have. The noise-free scene holds voxels whose points
+/// lie on one line. Their two smallest covariance eigenvalues are equal up to
+/// rounding, so the image frame depends on the rounding of the arithmetic, and
+/// only backends with the same double precision arithmetic as the CPU agree.
+#[cfg(feature = "metal")]
+fn noisy_intensity_scene(scan: usize) -> (Vec<PointXYZIT>, Isometry3<f64>) {
+    let (mut points, pose) = intensity_scene(scan);
+    let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ scan as u64;
+    let mut noise = || {
+        // SplitMix64 to a value in -1..1.
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        ((z >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0) as f32 * 0.001
+    };
+    for point in &mut points {
+        point.x += noise();
+        point.y += noise();
+        point.z += noise();
+    }
+    (points, pose)
+}
+
+/// Largest deviations of the Metal images from the CPU images.
+#[cfg(feature = "metal")]
+#[derive(Debug, Default)]
+struct MetalIntensityDeviation {
+    rotation: f64,
+    centroid: f64,
+    /// Relative to the structure tensor norm, at least one.
+    structure: f64,
+    residual: f64,
+    /// Relative to the gradient norm, at least one.
+    gradient: f64,
+    rows: usize,
+}
+
+#[cfg(feature = "metal")]
+impl MetalIntensityDeviation {
+    fn views(
+        &mut self,
+        cpu: &IVoxHashMap,
+        cells: &[[i32; 3]],
+        views: &[Option<pelorus_localmap::ImageView>],
+        scan: usize,
+    ) {
+        for (cell, view) in cells.iter().zip(views) {
+            match (cpu.intensity_view(*cell), view) {
+                (None, None) => {}
+                (Some(r), Some(b)) => {
+                    self.rotation = self.rotation.max((r.rotation - b.rotation).norm());
+                    self.centroid = self.centroid.max((r.centroid - b.centroid).norm());
+                    self.structure = self
+                        .structure
+                        .max((r.structure - b.structure).norm() / r.structure.norm().max(1.0));
+                }
+                (r, b) => panic!(
+                    "scan {scan} cell {cell:?} validity {} vs {}",
+                    r.is_some(),
+                    b.is_some()
+                ),
+            }
+        }
+    }
+
+    fn rows(
+        &mut self,
+        cpu: &IVoxHashMap,
+        samples: &[pelorus_localmap::IntensitySample],
+        pose: &Isometry3<f64>,
+        rows: &[Option<pelorus_localmap::PhotometricResidual>],
+    ) {
+        for (sample, row) in samples.iter().zip(rows) {
+            let world = (pose * sample.point).coords;
+            match (cpu.photometric_row(&world, sample), row) {
+                (None, None) => {}
+                (Some(r), Some(b)) => {
+                    self.rows += 1;
+                    self.residual = self.residual.max((r.residual - b.residual).abs());
+                    self.gradient = self
+                        .gradient
+                        .max((r.gradient - b.gradient).norm() / r.gradient.norm().max(1.0));
+                }
+                (r, b) => panic!("row validity differs: {r:?} vs {b:?}"),
+            }
+        }
+    }
+
+    /// Metal runs the images in single precision in voxel-local coordinates,
+    /// with float-float point sums and a float-float refinement of the plane
+    /// normal. On the noisy scene that leaves the frames at the rounding of
+    /// their single precision storage (measured 2e-7), centroids and structure
+    /// tensors at double precision (2e-14), the same pixels, and rows whose
+    /// single precision sampling differs by 2e-7 m in the residual and 3e-6
+    /// relative in the gradient. The bounds sit ten times above that, plus
+    /// the [`row_spread`] of scan intensities that differ by `tolerance`.
+    fn check(&self, tolerance: f32) {
+        eprintln!("Metal intensity deviation from the CPU: {self:?}");
+        let (residual_spread, gradient_spread) = row_spread(tolerance);
+        assert!(self.rotation < 2e-6, "rotation {}", self.rotation);
+        assert!(self.centroid < 1e-12, "centroid {}", self.centroid);
+        assert!(
+            self.structure < 1e-12 + structure_spread(tolerance),
+            "structure {}",
+            self.structure
+        );
+        assert!(
+            self.residual < 2e-6 + residual_spread,
+            "residual {}",
+            self.residual
+        );
+        assert!(
+            self.gradient < 3e-5 + gradient_spread,
+            "gradient {}",
+            self.gradient
+        );
+        assert!(self.rows > 100, "too few rows compared: {}", self.rows);
+    }
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn intensity_metal_matches_cpu() {
+    let _lock = METAL_MAP_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    if !pelorus_metal::is_multiresolution_available() {
+        return;
+    }
+    let stream = pelorus_metal::Stream::new();
+    let settings = pelorus_localmap::IntensitySettings::default();
+    // A full pool, then one small enough to evict, then the brightness
+    // normalized on the device.
+    for (max_images, normalization) in INTENSITY_CASES {
+        pelorus_metal::cleanup_map();
+        pelorus_metal::init_map_with_mode(
+            &stream,
+            40000,
+            0.5,
+            10.0,
+            0.125,
+            pelorus_metal::NeighborType::Neighbor26,
+            true,
+        );
+        let mut cpu = intensity_cpu_map(max_images);
+        let mut gpu = pelorus_metal::MetalIntensity::new(
+            &stream,
+            pelorus_localmap::IntensitySettings {
+                max_images,
+                min_incidence_deg: 2.0,
+                ..Default::default()
+            },
+            0.5,
+        );
+        let mut deviation = MetalIntensityDeviation::default();
+        for scan in 0..10 {
+            let (points, pose) = noisy_intensity_scene(scan);
+            cpu.add(&points, &pose, scan);
+            cpu.integrate_intensity(&cpu_scan(&points, normalization), &pose);
+            let buffer = pelorus_metal::MetalBuffer::from_cloud(&stream, &points);
+            pelorus_metal::add_to_map(
+                &stream,
+                &buffer,
+                &pose.translation.vector.into(),
+                &pose.rotation.into(),
+                scan,
+            );
+            gpu.load_scan(&stream, &points, normalization);
+            gpu.integrate(&stream, &points, &pose, scan);
+            assert_eq!(
+                cpu.intensity_image_count(),
+                gpu.image_count(),
+                "scan {scan}"
+            );
+            let cells: Vec<[i32; 3]> =
+                pelorus_localmap::IntensityCandidates::new(&settings, 0.5, &points, &pose)
+                    .cells()
+                    .collect();
+            let views = gpu.views(&stream, &cells);
+            deviation.views(&cpu, &cells, &views, scan);
+        }
+        // Selection reads the views. A different voxel choice is a real
+        // difference, not rounding.
+        let (points, pose) = noisy_intensity_scene(11);
+        let expected = cpu.sample_intensity(&cpu_scan(&points, normalization), &pose);
+        gpu.load_scan(&stream, &points, normalization);
+        let actual = gpu.sample(&stream, &points, &pose);
+        let tolerance = normalization.map_or(0.0, |n| normalization_tolerance(&points, n));
+        assert!(
+            !expected.is_empty(),
+            "the scene selects no photometric points"
+        );
+        assert_eq!(expected.len(), actual.len(), "selection size differs");
+        for (e, a) in expected.iter().zip(&actual) {
+            assert!((e.point - a.point).norm() < 1e-9, "selected point differs");
+            assert!(
+                (e.intensity - a.intensity).abs() <= f64::from(tolerance) * e.intensity,
+                "intensity {} vs {}",
+                e.intensity,
+                a.intensity
+            );
+        }
+        // Rows at a pose the filter would try during its iterations.
+        let moved = Isometry3::new(
+            pose.translation.vector + nalgebra::Vector3::new(0.013, -0.007, 0.002),
+            pose.rotation.scaled_axis() + nalgebra::Vector3::new(0.0, 0.0, 0.003),
+        );
+        let rows = gpu.rows(&stream, &expected, &moved);
+        deviation.rows(&cpu, &expected, &moved, &rows);
+        deviation.check(tolerance);
+        drop(gpu);
+        pelorus_metal::cleanup_map();
     }
 }

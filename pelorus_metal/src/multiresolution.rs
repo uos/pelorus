@@ -3,7 +3,7 @@
 use crate::buffer::MetalBuffer;
 use crate::pipeline::{get_pipelines, grid1d, group1d};
 use crate::stream::Stream;
-use crate::types::{Point, PointNormal as GpuPointNormal, Quaternion, Vector3};
+use crate::types::{PlanePoses, Point, PointNormal as GpuPointNormal, Quaternion, Vector3};
 use bytemuck::{Pod, Zeroable};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -149,17 +149,6 @@ fn parent_key(k: [i32; 3]) -> [i32; 3] {
     [parent_coord(k[0]), parent_coord(k[1]), parent_coord(k[2])]
 }
 
-#[cfg(test)]
-fn neighbor_coord(x: i32, d: i32) -> i32 {
-    if d > 0 && x == i32::MAX {
-        x
-    } else if d < 0 && x == i32::MIN {
-        x
-    } else {
-        x + d
-    }
-}
-
 fn pool(a: &mut Cell, b: &Cell) {
     if b.count == 0 {
         return;
@@ -293,85 +282,9 @@ fn evict_cmp(a: &Cell, b: &Cell, scan: u32) -> Ordering {
     hb.cmp(&ha).then_with(|| key_cmp(&a.key, &b.key))
 }
 
-#[cfg(test)]
-fn find_cell(cells: &[Cell], key: [i32; 3]) -> Option<usize> {
-    cells.binary_search_by(|c| key_cmp(&c.key, &key)).ok()
-}
-
-#[cfg(test)]
-fn fit(cell: &Cell, resolution: f32) -> Fit {
-    let mut f = Fit::default();
-    if cell.count < 6 {
-        return f;
-    }
-    f.status = 1;
-    if cell.cov.iter().any(|v| !v.is_finite()) {
-        return f;
-    }
-    let cov = nalgebra::Matrix3::new(
-        cell.cov[0],
-        cell.cov[1],
-        cell.cov[2],
-        cell.cov[3],
-        cell.cov[4],
-        cell.cov[5],
-        cell.cov[6],
-        cell.cov[7],
-        cell.cov[8],
-    );
-    let eigen = cov.symmetric_eigen();
-    let mut idx = [0usize, 1, 2];
-    idx.sort_by(|&i, &j| {
-        eigen.eigenvalues[i]
-            .partial_cmp(&eigen.eigenvalues[j])
-            .unwrap_or(Ordering::Equal)
-    });
-    let small = eigen.eigenvalues[idx[0]].max(0.0);
-    let middle = eigen.eigenvalues[idx[1]];
-    let large = eigen.eigenvalues[idx[2]];
-    if !middle.is_finite() || !large.is_finite() {
-        return f;
-    }
-    if middle < 1e-4 {
-        f.status = 0;
-        return f;
-    }
-    let thickness = resolution * 0.15;
-    if small > thickness * thickness || small > 0.1 * middle {
-        return f;
-    }
-    f.status = 2;
-    for k in 0..3 {
-        f.mean[k] = cell.mean[k];
-        f.normal[k] = eigen.eigenvectors[(k, idx[0])];
-        f.tangent[k] = eigen.eigenvectors[(k, idx[1])];
-        f.tangent[3 + k] = eigen.eigenvectors[(k, idx[2])];
-    }
-    f.extent[0] = 3.0 * middle.max(0.0).sqrt() + resolution * 0.5;
-    f.extent[1] = 3.0 * large.max(0.0).sqrt() + resolution * 0.5;
-    f.d = -(f.normal[0] * f.mean[0] + f.normal[1] * f.mean[1] + f.normal[2] * f.mean[2]);
-    f
-}
-
-#[cfg(test)]
-fn neighborhood_fit(cells: &[Cell], key: [i32; 3], resolution: f32) -> Fit {
-    let mut pooled = Cell::default();
-    for dx in -1..=1 {
-        for dy in -1..=1 {
-            for dz in -1..=1 {
-                let k = [
-                    neighbor_coord(key[0], dx),
-                    neighbor_coord(key[1], dy),
-                    neighbor_coord(key[2], dz),
-                ];
-                if let Some(i) = find_cell(cells, k) {
-                    pool(&mut pooled, &cells[i]);
-                }
-            }
-        }
-    }
-    fit(&pooled, resolution)
-}
+/// The level whose edge is the configured map resolution, where intensity
+/// images live.
+const IMAGE_LEVEL: usize = 1;
 
 struct Level {
     /// Number of live cells, held in `gpu_cells[level][cur]`.
@@ -831,18 +744,20 @@ impl MultiResolutionMap {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn planes(
         &mut self,
         stream: &Stream,
         cloud: &MetalBuffer,
-        t: &Vector3,
-        q: &Quaternion,
-        ext_t: &Vector3,
-        ext_q: &Quaternion,
+        poses: &PlanePoses,
         out: &mut Vec<PointXYZINormal>,
         out_gpu: &mut MetalBuffer,
     ) -> f64 {
+        let (t, q, ext_t, ext_q) = (
+            &poses.pose_t,
+            &poses.pose_r,
+            &poses.offset_t,
+            &poses.offset_r,
+        );
         use std::time::Instant;
 
         let n = cloud.n;
@@ -1078,6 +993,23 @@ fn state() -> MutexGuard<'static, Option<MultiResolutionMap>> {
         .unwrap()
 }
 
+/// The current cells and hash table of the level at the map resolution, with
+/// the table capacity, for kernels that look cells up on the device. Work
+/// encoded on the map's queue after an `add` sees that add's cells.
+pub(crate) fn image_level() -> (MetalBufferRef, MetalBufferRef, u32) {
+    let guard = state();
+    let m = guard.as_ref().expect("multiresolution map not initialised");
+    let cur = m.levels[IMAGE_LEVEL].cur;
+    (
+        m.gpu_cells[IMAGE_LEVEL][cur].buf.clone(),
+        m.gpu_tables[IMAGE_LEVEL][cur].buf.clone(),
+        m.table_cap as u32,
+    )
+}
+
+/// A retained Metal buffer.
+pub(crate) type MetalBufferRef = Retained<ProtocolObject<dyn objc2_metal::MTLBuffer>>;
+
 pub(crate) fn is_active() -> bool {
     USING_MULTIRES.load(AtomicOrdering::Acquire)
 }
@@ -1106,20 +1038,16 @@ pub(crate) fn add_to_map(
     0.0
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn planes(
     stream: &Stream,
     cloud: &MetalBuffer,
-    t: &Vector3,
-    q: &Quaternion,
-    ext_t: &Vector3,
-    ext_q: &Quaternion,
+    poses: &PlanePoses,
     out: &mut Vec<PointXYZINormal>,
     out_gpu: &mut MetalBuffer,
 ) -> f64 {
     let mut guard = state();
     let m = guard.as_mut().expect("multiresolution map not initialised");
-    m.planes(stream, cloud, t, q, ext_t, ext_q, out, out_gpu)
+    m.planes(stream, cloud, poses, out, out_gpu)
 }
 
 pub(crate) fn get_map() -> Vec<nalgebra::Point3<f32>> {

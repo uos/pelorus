@@ -31,6 +31,7 @@ numpy.workspace = true
 default = ["processing-time-export", "rayon"]
 rayon = ["pelorus/rayon"]
 downsample = ["pelorus/downsample"]
+gpu = ["cuda", "vulkan"]
 cuda = ["pelorus/cuda"]
 metal = ["pelorus/metal"]
 vulkan = ["pelorus/vulkan"]

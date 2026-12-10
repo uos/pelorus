@@ -32,6 +32,8 @@ fn main() {
     if env::var("CARGO_FEATURE_CUDA_ENABLE").is_ok() {
         println!("cargo:rerun-if-env-changed=CUDA_HOME");
         println!("cargo:rerun-if-env-changed=CUDA_PATH");
+        println!("cargo:rerun-if-env-changed=CUDA_ARCHS");
+        println!("cargo:rerun-if-env-changed=PELORUS_CUDA_NATIVE");
 
         let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
@@ -41,6 +43,7 @@ fn main() {
             let source_files = vec![
                 "src/src/lib.cu",
                 "src/src/cuda_context.cu",
+                "src/src/cuda_driver.cu",
                 "src/src/cuda_debug.cu",
                 "src/src/memory_cuda.cu",
                 "src/src/exceptions.cu",
@@ -48,6 +51,7 @@ fn main() {
                 "src/src/localmap.cu",
                 "src/src/multiresolution.cu",
                 "src/src/downsample.cu",
+                "src/src/photometric.cu",
             ];
             let include_paths = vec!["src/include"];
 
@@ -75,12 +79,9 @@ fn main() {
             } else {
                 arches
                     .iter()
-                    .flat_map(|arch| {
-                        let compute = format!("compute_{}", arch);
-                        vec![
-                            // emit PTX only for JIT compilation of newer GPUs
-                            format!("-gencode=arch={},code={}", compute, compute),
-                        ]
+                    .map(|arch| {
+                        // Include native code for deployed devices and PTX for newer GPUs.
+                        format!("-gencode=arch=compute_{arch},code=[sm_{arch},compute_{arch}]")
                     })
                     .collect()
             };
@@ -139,7 +140,9 @@ fn main() {
                         .arg(&obj_path)
                         .arg("-rdc=true"); // needed for device‑link later
 
-                    if source_file.ends_with("multiresolution.cu") {
+                    if source_file.ends_with("multiresolution.cu")
+                        || source_file.ends_with("photometric.cu")
+                    {
                         // Preserve f32 expression rounding used by the CPU reference.
                         cmd.arg("--fmad=false");
                     }
@@ -211,7 +214,7 @@ fn main() {
             println!("cargo:rustc-link-search=native={}", cuda_lib_path.display());
             println!("cargo:rustc-link-lib=static=kernel");
             println!("cargo:rustc-link-lib=stdc++");
-            println!("cargo:rustc-link-lib=cuda");
+            println!("cargo:rustc-link-lib=dl");
             println!("cargo:rustc-link-lib=cudadevrt");
             println!("cargo:rustc-link-lib=static=cudart_static");
 

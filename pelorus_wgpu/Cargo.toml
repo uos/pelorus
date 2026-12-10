@@ -22,4 +22,7 @@ futures-channel = "0.3"
 
 [dev-dependencies]
 futures-lite.workspace = true
+# The CPU references of the device kernels, see the tests.
+libm.workspace = true
+pelorus_sync = { workspace = true, features = ["std"] }
 naga = { version = "30", features = ["wgsl-in"] }

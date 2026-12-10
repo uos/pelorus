@@ -26,11 +26,34 @@ registration {
     # @type integer
     # @min 0
     capacity = 262144
-   
+
     # How strongly a new scan moves the distribution stored in a voxel. Higher
     # values track changes in the environment faster and keep less history.
     # @type number
     distribution_update_sensitivity = 10.0
+  }
+
+  # Photometric registration from lidar intensity, for weakly constrained
+  # geometry such as tunnels.
+  intensity {
+    # Raw intensity factor. Zero disables photometric registration.
+    # @type number
+    # @min 0
+    scale = 0.0
+
+    # Voxels with photometric rows per scan.
+    # @type integer
+    # @min 0
+    voxels = 100
+
+    # Smallest angle between ray and surface.
+    # @type angle
+    min_incidence = 15deg
+
+    # Maximum voxels with an intensity image, about 4 KB each.
+    # @type integer
+    # @min 1
+    max_images = 8000
   }
 
   # Maximum filter correction iterations per scan.
@@ -57,6 +80,52 @@ registration {
 # points before they cost anything downstream, so anything excluded here is work
 # the registration never has to do.
 preprocessing {
+  # Where all preprocessing runs, from the brightness normalization to the
+  # downsampling. Backend uses the active acceleration backend when one is
+  # available, CPU always uses the CPU. Registration keeps the backend either
+  # way.
+  # CPU | Backend
+  # @enum cpu, backend
+  # @enum_case insensitive
+  backend = Backend
+
+  # Brightness normalization of the raw scan intensity for
+  # registration.intensity.
+  # @type boolean
+  photometric = false
+  photometric {
+    # Scan points arrive in image order, as from an Ouster.
+    # @type boolean
+    organized = false
+
+    # Image size in columns and rows.
+    # @type integer
+    # @min 1
+    width = 720
+    # @type integer
+    # @min 1
+    height = 180
+
+    # Vertical field of view of a projected image.
+    # @type number
+    fov_up_deg = 90.0
+    # @type number
+    fov_down_deg = -90.0
+
+    # Odd window size of the mean brightness in columns and rows.
+    window = [31, 7]
+
+    # Per-row column shift of an organized image.
+    offset_lut = []
+
+    # Scan line removal filters. Empty skips the removal.
+    high_pass_fir = []
+    low_pass_fir = []
+
+    # Ignored image rectangles [column, row, width, height].
+    masks = []
+  }
+
   # Reduces the number of points that reach the registration.
   downsample {
     # @recommended
@@ -69,13 +138,6 @@ preprocessing {
     # @type integer
     # @min 0
     point_skip = 1
-
-    # Where the downsampling runs. Backend uses the active acceleration backend
-    # when one is available, CPU always uses the CPU path.
-    # CPU | Backend
-    # @enum cpu, backend
-    # @enum_case insensitive
-    backend = Backend
 
     # Expected feature size in the incoming scan, as a factor of
     # registration.map.resolution. Values between 0.0 and 1.0 are expected.

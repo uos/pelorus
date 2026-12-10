@@ -1189,10 +1189,7 @@ fn relevance_color(score: f32) -> rerun::Color {
 /// as ellipsoids, colored by the same recency-based relevance score as the
 /// flat map (`log_map_snapshot_to_rerun`). Each level gets its own entity
 /// path so it can be toggled independently in Rerun.
-#[cfg(all(
-    feature = "rerun",
-    not(any(feature = "cuda", feature = "metal", feature = "vulkan"))
-))]
+#[cfg(feature = "rerun")]
 fn log_multires_snapshot_to_rerun(
     rec: &rerun::RecordingStream,
     distributions: Vec<(pelorus_localmap::localmap::VoxelDistributionLru, u8)>,
@@ -1246,10 +1243,7 @@ fn log_multires_snapshot_to_rerun(
 
 /// Publishes the CPU registration map to Rerun as ellipsoids.
 /// Color goes from warm (evicted soon) to cool (most relevant), by LRU score.
-#[cfg(all(
-    feature = "rerun",
-    not(any(feature = "cuda", feature = "metal", feature = "vulkan"))
-))]
+#[cfg(feature = "rerun")]
 fn log_map_snapshot_to_rerun(
     rec: &rerun::RecordingStream,
     distributions: Vec<pelorus_localmap::localmap::VoxelDistributionLru>,
@@ -3109,9 +3103,12 @@ fn lio_with_ready_signal(
         let mut sync_node = sync_node;
 
         let mut core = LioCore::new(config.clone(), pipeline);
-        log_active_backend(&config, core.active_backend());
-        if let Some(ref stats) = shared_stats {
-            set_backend_from_runtime(stats, &config, core.active_backend());
+        {
+            let backend = core.active_backend();
+            log_active_backend(&config, backend);
+            if let Some(ref stats) = shared_stats {
+                set_backend_from_runtime(stats, &config, backend);
+            }
         }
 
         let mut trajectory_file = match export_trajectory_for_worker {
@@ -3884,39 +3881,18 @@ fn lio_with_ready_signal(
                 if due {
                     last_map_snapshot_time = Some(current_cloud_time);
 
-                    #[cfg(not(any(feature = "cuda", feature = "metal", feature = "vulkan")))]
+                    let device_map: Option<Vec<(nalgebra::Point3<f32>, u8, u32)>> = match core
+                        .active_backend()
                     {
-                        // The map is in the computation frame, the rest of the
-                        // recording in the world.
-                        let map = core.map();
-                        let map = map.lock();
-                        let offset = map.origin.offset().cast::<f32>();
-                        if config.map_multiresolution {
-                            let mut distributions = map.get_distributions_with_levels();
-                            drop(map);
-                            for (voxel, _) in &mut distributions {
-                                voxel.distribution.mean += offset;
-                            }
-                            log_multires_snapshot_to_rerun(rec, distributions, map_config);
-                        } else {
-                            let mut distributions = map.get_distributions_with_lru_scores();
-                            drop(map);
-                            for voxel in &mut distributions {
-                                voxel.distribution.mean += offset;
-                            }
-                            log_map_snapshot_to_rerun(rec, distributions, map_config);
-                        }
-                    }
-
-                    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
-                    {
+                        ActiveBackend::Cpu => None,
                         #[cfg(feature = "cuda")]
-                        let total_map = pelorus_cuda::get_map_with_recency();
+                        ActiveBackend::Cuda(_) => Some(pelorus_cuda::get_map_with_recency()),
                         #[cfg(feature = "metal")]
-                        let total_map = pelorus_metal::get_map_with_recency();
+                        ActiveBackend::Metal(_) => Some(pelorus_metal::get_map_with_recency()),
                         #[cfg(feature = "vulkan")]
-                        let total_map = pelorus_vulkan::get_map_with_recency();
-
+                        ActiveBackend::Vulkan(_) => Some(pelorus_vulkan::get_map_with_recency()),
+                    };
+                    if let Some(total_map) = device_map {
                         // GPU backends have no true LRU list, but every backend's map
                         // cell carries the scan it was last touched on. A raw age-based
                         // decay would make almost the entire map read as "irrelevant"
@@ -3950,6 +3926,27 @@ fn lio_with_ready_signal(
                             ) {
                                 error!("Error sending map snapshot to rerun {err}");
                             }
+                        }
+                    } else {
+                        // The map is in the computation frame, the rest of the
+                        // recording in the world.
+                        let map = core.map();
+                        let map = map.lock();
+                        let offset = map.origin.offset().cast::<f32>();
+                        if config.map_multiresolution {
+                            let mut distributions = map.get_distributions_with_levels();
+                            drop(map);
+                            for (voxel, _) in &mut distributions {
+                                voxel.distribution.mean += offset;
+                            }
+                            log_multires_snapshot_to_rerun(rec, distributions, map_config);
+                        } else {
+                            let mut distributions = map.get_distributions_with_lru_scores();
+                            drop(map);
+                            for voxel in &mut distributions {
+                                voxel.distribution.mean += offset;
+                            }
+                            log_map_snapshot_to_rerun(rec, distributions, map_config);
                         }
                     }
                 }
@@ -4846,7 +4843,15 @@ fn effective_cpu_cores(_config: &LioConfig) -> usize {
 }
 
 fn set_backend_from_config(shared_stats: &SharedStats, config: &LioConfig) {
-    let (backend, accelerator, details) = match ActiveBackend::detect(config) {
+    set_backend_from_runtime(shared_stats, config, &ActiveBackend::detect(config));
+}
+
+fn set_backend_from_runtime(
+    shared_stats: &SharedStats,
+    config: &LioConfig,
+    active: &ActiveBackend,
+) {
+    let (backend, accelerator, details) = match active {
         ActiveBackend::Cpu => (cpu_backend_label(config), None, None),
         #[cfg(feature = "cuda")]
         ActiveBackend::Cuda(_) => (
@@ -4867,7 +4872,6 @@ fn set_backend_from_config(shared_stats: &SharedStats, config: &LioConfig) {
             pelorus_vulkan::get_vulkan_metadata().map(|m| format_vulkan_metadata_details(&m)),
         ),
     };
-
     shared_stats.set_backend_info(backend, accelerator, details);
 }
 
@@ -4906,11 +4910,6 @@ fn format_cuda_metadata_details(metadata: &pelorus_cuda::CudaMetadata) -> String
 #[cfg(feature = "vulkan")]
 fn format_vulkan_metadata_details(metadata: &pelorus_vulkan::VulkanMetadata) -> String {
     format!("v{} - {}", metadata.api_version, metadata.device_name)
-}
-
-#[cfg(all(test, feature = "cuda"))]
-mod backend_details_tests {
-    use super::format_cuda_metadata_details;
 }
 
 #[cfg(all(test, feature = "r2r"))]
@@ -4955,42 +4954,6 @@ mod ros_args_tests {
 
         assert_eq!(args, strings(&["pelorus", "online", "--local-only"]));
     }
-}
-
-#[cfg(all(test, feature = "vulkan"))]
-mod vulkan_backend_details_tests {
-    use super::format_vulkan_metadata_details;
-}
-
-#[cfg(any(
-    feature = "mt_pubsub",
-    feature = "ros2-client",
-    feature = "r2r",
-    feature = "hiroz"
-))]
-fn set_backend_from_runtime(
-    shared_stats: &SharedStats,
-    config: &LioConfig,
-    active: &ActiveBackend,
-) {
-    let backend = cpu_backend_label(config);
-    let (accelerator, details) = match active {
-        ActiveBackend::Cpu => (None, None),
-        #[cfg(feature = "cuda")]
-        ActiveBackend::Cuda(_) => (
-            Some("CUDA".to_string()),
-            pelorus_cuda::get_cuda_metadata().map(|m| format_cuda_metadata_details(&m)),
-        ),
-        #[cfg(feature = "metal")]
-        ActiveBackend::Metal(_) => (Some("Metal".to_string()), None),
-        #[cfg(feature = "vulkan")]
-        ActiveBackend::Vulkan(_) => (
-            Some("Vulkan".to_string()),
-            pelorus_vulkan::get_vulkan_metadata().map(|m| format_vulkan_metadata_details(&m)),
-        ),
-    };
-
-    shared_stats.set_backend_info(backend, accelerator, details);
 }
 
 #[cfg(feature = "rat")]

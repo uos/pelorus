@@ -1,0 +1,716 @@
+#version 450
+
+// Brightness normalization of the raw scan intensity image, the device
+// version of pelorus_sync/src/photometric.rs, and the one of the full scan for
+// photometric registration, the device version of normalize_scan_intensity in
+// pelorus_localmap/src/intensity.rs. One define selects the kernel. The PM_*
+// kernels normalize the image, the SN_* kernels the full scan, each with its
+// own bindings.
+//
+// The image matches the CPU bit for bit, and the scan up to the order of the
+// additions in its cell sums. Every float result is `precise`, so the
+// compiler neither contracts nor reorders the operations Rust performs.
+// Vulkan rounds addition, subtraction and multiplication correctly but not
+// division and square root, so pm_div and pm_sqrt compute them with integer
+// arithmetic. The arc tangent is the libm (musl) algorithm.
+
+layout(local_size_x = 256) in;
+
+#if defined(SN_PREPROCESSED) || defined(SN_CLEAR) || defined(SN_CELLS) || defined(SN_MEANS) ||    \
+    defined(SN_APPLY)
+#define SN_LAYOUT
+#endif
+
+#ifdef SN_LAYOUT
+// Push constants: n items, resolution the factor on the raw intensity.
+layout(std430, set = 0, binding = 0) buffer Scan { Point scan[]; };
+// The cell of each point.
+layout(std430, set = 0, binding = 1) buffer PointCells { uint point_cells[]; };
+// The point count of each cell, then the bounds of the usable raw intensities.
+layout(std430, set = 0, binding = 2) buffer CellCounts { uint cell_counts[]; };
+// The sum of each cell. Without float atomics the cells hold float bits for
+// compare and swap.
+#ifdef SN_FLOAT_ATOMICS
+#extension GL_EXT_shader_atomic_float : require
+layout(std430, set = 0, binding = 3) buffer CellSums { float cell_sums[]; };
+#define SN_SUM(c) cell_sums[c]
+#define SN_ZERO 0.0
+#else
+layout(std430, set = 0, binding = 3) buffer CellSums { uint cell_sums[]; };
+#define SN_SUM(c) uintBitsToFloat(cell_sums[c])
+#define SN_ZERO 0u
+#endif
+layout(std430, set = 0, binding = 4) buffer CellMeans { float cell_means[]; };
+#else
+layout(std430, set = 0, binding = 0) readonly buffer Points { Point points[]; };
+layout(std430, set = 0, binding = 1) buffer PixelOf { int pixel_of[]; };
+layout(std430, set = 0, binding = 2) buffer Winner { int winner[]; };
+layout(std430, set = 0, binding = 3) buffer Image { float image[]; };
+layout(std430, set = 0, binding = 4) buffer High { float high[]; };
+layout(std430, set = 0, binding = 5) buffer Sums { float sums[]; };
+layout(std430, set = 0, binding = 6) buffer Counts { float counts[]; };
+layout(std430, set = 0, binding = 7) buffer Out { float out_intensity[]; };
+layout(std430, set = 0, binding = 8) readonly buffer Params { uint params[]; };
+
+// Word indices of the parameter block header, see
+// pelorus_sync::photometric::device_params.
+const uint P_ORGANIZED = 0u;
+const uint P_WIDTH = 1u;
+const uint P_HEIGHT = 2u;
+const uint P_FOV_UP = 3u;
+const uint P_FOV_DOWN = 4u;
+const uint P_FOV_RANGE = 5u;
+const uint P_WIDTH_F = 6u;
+const uint P_HEIGHT_F = 7u;
+const uint P_SCALE = 8u;
+const uint P_RX = 9u;
+const uint P_RY = 10u;
+const uint P_HP_LEN = 11u;
+const uint P_LP_LEN = 12u;
+const uint P_MASK_COUNT = 13u;
+const uint P_OFF_START = 15u;
+const uint P_HP_START = 16u;
+const uint P_LP_START = 17u;
+const uint P_MASK_START = 18u;
+
+float pf(uint i) {
+    return uintBitsToFloat(params[i]);
+}
+#endif
+
+#define PM_NAN uintBitsToFloat(0x7fc00000u)
+
+bool pm_is_nan(float v) {
+    return (floatBitsToUint(v) & 0x7fffffffu) > 0x7f800000u;
+}
+
+bool pm_is_finite(float v) {
+    return (floatBitsToUint(v) & 0x7f800000u) != 0x7f800000u;
+}
+
+// Correctly rounded a / b, round to nearest even.
+float pm_div(float a, float b) {
+    uint ua = floatBitsToUint(a);
+    uint ub = floatBitsToUint(b);
+    uint sign = (ua ^ ub) & 0x80000000u;
+    uint ea = (ua >> 23) & 0xffu;
+    uint eb = (ub >> 23) & 0xffu;
+    uint ma = ua & 0x7fffffu;
+    uint mb = ub & 0x7fffffu;
+    if (ea == 255u) {
+        if (ma != 0u || eb == 255u) {
+            return PM_NAN;
+        }
+        return uintBitsToFloat(sign | 0x7f800000u);
+    }
+    if (eb == 255u) {
+        if (mb != 0u) {
+            return PM_NAN;
+        }
+        return uintBitsToFloat(sign);
+    }
+    bool a_zero = ea == 0u && ma == 0u;
+    bool b_zero = eb == 0u && mb == 0u;
+    if (a_zero) {
+        return b_zero ? PM_NAN : uintBitsToFloat(sign);
+    }
+    if (b_zero) {
+        return uintBitsToFloat(sign | 0x7f800000u);
+    }
+    int exp_a = int(ea);
+    int exp_b = int(eb);
+    if (ea == 0u) {
+        int shift = 23 - findMSB(ma);
+        ma <<= uint(shift);
+        exp_a = 1 - shift;
+    } else {
+        ma |= 0x800000u;
+    }
+    if (eb == 0u) {
+        int shift = 23 - findMSB(mb);
+        mb <<= uint(shift);
+        exp_b = 1 - shift;
+    } else {
+        mb |= 0x800000u;
+    }
+    int e = exp_a - exp_b + 127;
+    if (ma < mb) {
+        ma <<= 1u;
+        e -= 1;
+    }
+    // 26 quotient bits: 24 of the significand, a guard bit and one more.
+    uint q = 0u;
+    uint rem = ma;
+    for (int i = 0; i < 26; ++i) {
+        q <<= 1u;
+        if (rem >= mb) {
+            rem -= mb;
+            q |= 1u;
+        }
+        rem <<= 1u;
+    }
+    bool sticky = rem != 0u;
+    if (e <= 0) {
+        int s = 1 - e;
+        if (s >= 32) {
+            sticky = sticky || q != 0u;
+            q = 0u;
+        } else {
+            sticky = sticky || (q & ((1u << uint(s)) - 1u)) != 0u;
+            q >>= uint(s);
+        }
+        e = 0;
+    }
+    uint mant = q >> 2u;
+    bool guard = ((q >> 1u) & 1u) != 0u;
+    bool rest = (q & 1u) != 0u || sticky;
+    if (guard && (rest || (mant & 1u) != 0u)) {
+        mant += 1u;
+    }
+    uint bits;
+    if (e == 0) {
+        bits = mant;
+    } else {
+        if (e >= 255) {
+            return uintBitsToFloat(sign | 0x7f800000u);
+        }
+        bits = (uint(e - 1) << 23) + mant;
+        if (bits >= 0x7f800000u) {
+            bits = 0x7f800000u;
+        }
+    }
+    return uintBitsToFloat(sign | bits);
+}
+
+// Correctly rounded square root, bit by bit as FreeBSD's e_sqrtf.c.
+float pm_sqrt(float x) {
+    int ix = floatBitsToInt(x);
+    if ((ix & 0x7f800000) == 0x7f800000) {
+        return ix == 0x7f800000 ? x : PM_NAN;
+    }
+    if (ix <= 0) {
+        if ((ix & 0x7fffffff) == 0) {
+            return x;
+        }
+        return PM_NAN;
+    }
+    int m = ix >> 23;
+    if (m == 0) {
+        int i = 0;
+        while ((ix & 0x00800000) == 0) {
+            ix <<= 1;
+            i += 1;
+        }
+        m -= i - 1;
+    }
+    m -= 127;
+    ix = (ix & 0x007fffff) | 0x00800000;
+    if ((m & 1) != 0) {
+        ix += ix;
+    }
+    m >>= 1;
+    ix += ix;
+    int q = 0;
+    int s = 0;
+    int r = 0x01000000;
+    while (r != 0) {
+        int t = s + r;
+        if (t <= ix) {
+            s = t + r;
+            ix -= t;
+            q += r;
+        }
+        ix += ix;
+        r >>= 1;
+    }
+    if (ix != 0) {
+        q += q & 1;
+    }
+    ix = (q >> 1) + 0x3f000000;
+    ix += m << 23;
+    return intBitsToFloat(ix);
+}
+
+// musl atanf.
+float pm_atanf(float x_in) {
+    float AT0 = uintBitsToFloat(0x3eaaaaa9u);
+    float AT1 = uintBitsToFloat(0xbe4cca98u);
+    float AT2 = uintBitsToFloat(0x3e11f50du);
+    float AT3 = uintBitsToFloat(0xbdda1247u);
+    float AT4 = uintBitsToFloat(0x3d7cac25u);
+    float atanhi[4] = float[4](
+        uintBitsToFloat(0x3eed6338u), uintBitsToFloat(0x3f490fdau),
+        uintBitsToFloat(0x3f7b985eu), uintBitsToFloat(0x3fc90fdau));
+    float atanlo[4] = float[4](
+        uintBitsToFloat(0x31ac3769u), uintBitsToFloat(0x33222168u),
+        uintBitsToFloat(0x33140fb4u), uintBitsToFloat(0x33a22168u));
+
+    precise float x = x_in;
+    uint ix = floatBitsToUint(x);
+    bool negative = (ix >> 31) != 0u;
+    ix &= 0x7fffffffu;
+    if (ix >= 0x4c800000u) {
+        if (ix > 0x7f800000u) {
+            return x;
+        }
+        return negative ? -atanhi[3] : atanhi[3];
+    }
+    int id;
+    if (ix < 0x3ee00000u) {
+        if (ix < 0x39800000u) {
+            return x;
+        }
+        id = -1;
+    } else {
+        x = abs(x);
+        if (ix < 0x3f980000u) {
+            if (ix < 0x3f300000u) {
+                precise float num = 2.0 * x - 1.0;
+                precise float den = 2.0 + x;
+                x = pm_div(num, den);
+                id = 0;
+            } else {
+                precise float num = x - 1.0;
+                precise float den = x + 1.0;
+                x = pm_div(num, den);
+                id = 1;
+            }
+        } else if (ix < 0x401c0000u) {
+            precise float num = x - 1.5;
+            precise float den = 1.0 + 1.5 * x;
+            x = pm_div(num, den);
+            id = 2;
+        } else {
+            x = pm_div(-1.0, x);
+            id = 3;
+        }
+    }
+    precise float z = x * x;
+    precise float w = z * z;
+    precise float s1 = z * (AT0 + w * (AT2 + w * AT4));
+    precise float s2 = w * (AT1 + w * AT3);
+    if (id < 0) {
+        precise float r = x - x * (s1 + s2);
+        return r;
+    }
+    precise float r = atanhi[id] - ((x * (s1 + s2) - atanlo[id]) - x);
+    return negative ? -r : r;
+}
+
+// musl atan2f.
+float pm_atan2f(float y, float x) {
+    float PI = uintBitsToFloat(0x40490fdbu);
+    float PI_LO = uintBitsToFloat(0xb3bbbd2eu);
+    float PI_2 = uintBitsToFloat(0x3fc90fdbu);
+    float PI_4 = uintBitsToFloat(0x3f490fdbu);
+    float PI3_4 = uintBitsToFloat(0x4016cbe4u);
+
+    if (pm_is_nan(x) || pm_is_nan(y)) {
+        return PM_NAN;
+    }
+    uint ix = floatBitsToUint(x);
+    uint iy = floatBitsToUint(y);
+    if (ix == 0x3f800000u) {
+        return pm_atanf(y);
+    }
+    uint m = ((iy >> 31) & 1u) | ((ix >> 30) & 2u);
+    ix &= 0x7fffffffu;
+    iy &= 0x7fffffffu;
+    if (iy == 0u) {
+        if (m < 2u) {
+            return y;
+        }
+        return m == 2u ? PI : -PI;
+    }
+    if (ix == 0u) {
+        return (m & 1u) != 0u ? -PI_2 : PI_2;
+    }
+    if (ix == 0x7f800000u) {
+        if (iy == 0x7f800000u) {
+            if (m == 0u) return PI_4;
+            if (m == 1u) return -PI_4;
+            if (m == 2u) return PI3_4;
+            return -PI3_4;
+        }
+        if (m == 0u) return 0.0;
+        if (m == 1u) return -0.0;
+        if (m == 2u) return PI;
+        return -PI;
+    }
+    if (ix + (26u << 23) < iy || iy == 0x7f800000u) {
+        return (m & 1u) != 0u ? -PI_2 : PI_2;
+    }
+    precise float z;
+    if ((m & 2u) != 0u && iy + (26u << 23) < ix) {
+        z = 0.0;
+    } else {
+        z = pm_atanf(abs(pm_div(y, x)));
+    }
+    if (m == 0u) {
+        return z;
+    }
+    if (m == 1u) {
+        return -z;
+    }
+    if (m == 2u) {
+        precise float r = PI - (z - PI_LO);
+        return r;
+    }
+    precise float r = (z - PI_LO) - PI;
+    return r;
+}
+
+// Interior indices take the first branch, so the running sums rarely pay for
+// the modulo.
+uint pm_reflect(int index, uint size, bool repeat_edge) {
+    if (index >= 0 && index < int(size)) {
+        return uint(index);
+    }
+    if (size == 1u) {
+        return 0u;
+    }
+    int period = repeat_edge ? int(2u * size) : int(2u * size - 2u);
+    // GLSL leaves % of negative operands undefined.
+    int i = index >= 0 ? index % period : period - 1 - (-index - 1) % period;
+    if (i < int(size)) {
+        return uint(i);
+    }
+    return repeat_edge ? uint(int(2u * size) - i - 1) : uint(int(2u * size) - i - 2);
+}
+
+// Rust's saturating float to unsigned conversion, capped at u32.
+uint pm_to_index(float v) {
+    if (!(v > 0.0)) {
+        return 0u;
+    }
+    if (v >= 4294967296.0) {
+        return 0xffffffffu;
+    }
+    return uint(v);
+}
+
+#ifdef SN_LAYOUT
+// Brightness normalization of the full scan for photometric registration.
+// Each point falls into a cell of a coarse sphere, and every cell sums the
+// scaled intensities of its points with atomic additions. The order of those
+// additions varies, so the sums and with them the intensities match the CPU
+// within the rounding of a float sum, while every other operation follows the
+// CPU in order and rounding.
+const uint SN_COLS = 90u;
+const uint SN_ROWS = 45u;
+const uint SN_CELL_COUNT = SN_COLS * SN_ROWS;
+const uint SN_LOW = SN_CELL_COUNT;
+const uint SN_HIGH = SN_CELL_COUNT + 1u;
+const uint SN_NO_LOW = 0x7f800000u;
+
+// The cell of normalization_bin in pelorus_localmap/src/intensity.rs.
+uint sn_cell(Point p) {
+    const float tau = uintBitsToFloat(0x40c90fdbu);
+    const float pi = uintBitsToFloat(0x40490fdbu);
+    precise float az = pm_div(pm_atan2f(p.y, p.x), tau) + 0.5;
+    precise float r2 = p.x * p.x + p.y * p.y;
+    precise float el = pm_div(pm_atan2f(p.z, pm_sqrt(r2)), pi) + 0.5;
+    precise float col_f = az * float(SN_COLS);
+    precise float row_f = el * float(SN_ROWS);
+    uint col = pm_to_index(col_f) % SN_COLS;
+    uint row = min(pm_to_index(row_f), SN_ROWS - 1u);
+    return row * SN_COLS + col;
+}
+
+bool sn_usable(float value) {
+    return pm_is_finite(value) && value > 0.0;
+}
+
+#ifdef SN_CELLS
+shared uint sn_low;
+shared uint sn_high;
+
+// Atomic float addition, through compare and swap on devices without float
+// atomics.
+void sn_add(uint cell, float value) {
+#ifdef SN_FLOAT_ATOMICS
+    atomicAdd(cell_sums[cell], value);
+#else
+    uint seen = cell_sums[cell];
+    while (true) {
+        precise float sum = uintBitsToFloat(seen) + value;
+        uint old = atomicCompSwap(cell_sums[cell], seen, floatBitsToUint(sum));
+        if (old == seen) {
+            break;
+        }
+        seen = old;
+    }
+#endif
+}
+#endif
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+#if defined(SN_PREPROCESSED)
+    if (i < pc.n) {
+        scan[i].i = pm_div(scan[i].i, 255.0);
+    }
+#elif defined(SN_CLEAR)
+    // The sums and counts of the cells and the bounds of the raw intensities.
+    if (i < SN_CELL_COUNT) {
+        cell_counts[i] = 0u;
+        cell_sums[i] = SN_ZERO;
+    } else if (i == SN_LOW) {
+        cell_counts[i] = SN_NO_LOW;
+    } else if (i == SN_HIGH) {
+        cell_counts[i] = 0u;
+    }
+#elif defined(SN_CELLS)
+    // The cell of each point, the sum and count of each cell, and the bounds
+    // of the usable raw intensities. Positive floats order like their bits.
+    if (gl_LocalInvocationID.x == 0u) {
+        sn_low = SN_NO_LOW;
+        sn_high = 0u;
+    }
+    barrier();
+    if (i < pc.n) {
+        Point p = scan[i];
+        uint cell = sn_cell(p);
+        point_cells[i] = cell;
+        precise float value = p.i * pc.resolution;
+        if (sn_usable(value)) {
+            sn_add(cell, value);
+            atomicAdd(cell_counts[cell], 1u);
+        }
+        if (sn_usable(p.i)) {
+            atomicMin(sn_low, floatBitsToUint(p.i));
+            atomicMax(sn_high, floatBitsToUint(p.i));
+        }
+    }
+    barrier();
+    if (gl_LocalInvocationID.x == 0u) {
+        if (sn_low != SN_NO_LOW) {
+            atomicMin(cell_counts[SN_LOW], sn_low);
+        }
+        if (sn_high != 0u) {
+            atomicMax(cell_counts[SN_HIGH], sn_high);
+        }
+    }
+#elif defined(SN_MEANS)
+    // The mean of each cell over its neighbourhood, in the CPU order.
+    if (i >= SN_CELL_COUNT) {
+        return;
+    }
+    uint row = i / SN_COLS;
+    uint col = i % SN_COLS;
+    uint first = row > 0u ? row - 1u : 0u;
+    uint last = min(row + 1u, SN_ROWS - 1u);
+    uint xs[3] = uint[3]((col + SN_COLS - 1u) % SN_COLS, col, (col + 1u) % SN_COLS);
+    precise float sum = 0.0;
+    uint count = 0u;
+    for (uint y = first; y <= last; ++y) {
+        for (uint k = 0u; k < 3u; ++k) {
+            uint c = y * SN_COLS + xs[k];
+            sum = sum + SN_SUM(c);
+            count += cell_counts[c];
+        }
+    }
+    cell_means[i] = pm_div(sum, float(count + 1u));
+#elif defined(SN_APPLY)
+    if (i >= pc.n) {
+        return;
+    }
+    // Some point layouts supply a constant placeholder for missing intensity.
+    precise float spread =
+        uintBitsToFloat(cell_counts[SN_HIGH]) - uintBitsToFloat(cell_counts[SN_LOW]);
+    if (spread < uintBitsToFloat(0x38d1b717u)) {
+        scan[i].i = PM_NAN;
+        return;
+    }
+    precise float value = scan[i].i * pc.resolution;
+    float intensity = PM_NAN;
+    if (sn_usable(value)) {
+        precise float numerator = pm_div(140.0, 255.0) * value;
+        precise float denominator = cell_means[point_cells[i]] + pm_div(1.0, 255.0);
+        float ratio = pm_div(numerator, denominator);
+        // f32::min, which takes 1 for NaN.
+        intensity = ratio <= 1.0 ? ratio : 1.0;
+    }
+    scan[i].i = intensity;
+#endif
+}
+#else
+bool pm_masked(uint col, uint row) {
+    uint count = params[P_MASK_COUNT];
+    uint start = params[P_MASK_START];
+    for (uint i = 0u; i < count; ++i) {
+        uint m = start + 4u * i;
+        if (col >= params[m] && col < params[m + 1u] && row >= params[m + 2u] &&
+            row < params[m + 3u]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+#ifdef PM_BOX_ROWS
+// Rows up to this width go through shared memory, 16 KiB, the least every
+// Vulkan device offers.
+const uint PM_SHARED_ROW = 4096u;
+shared float row_cache[PM_SHARED_ROW];
+#endif
+
+float pm_valid(float v) {
+    return v > 0.0 ? 1.0 : 0.0;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) {
+        return;
+    }
+    uint width = params[P_WIDTH];
+    uint height = params[P_HEIGHT];
+
+#if defined(PM_CLEAR)
+    winner[i] = -1;
+    image[i] = 0.0;
+#elif defined(PM_PROJECT)
+    int pixel = -1;
+    if (params[P_ORGANIZED] != 0u) {
+        uint row = i / width;
+        uint col = (i % width + params[params[P_OFF_START] + row]) % width;
+        pixel = int(row * width + col);
+    } else {
+        Point p = points[i];
+        precise float r2 = p.x * p.x + p.y * p.y;
+        float horizontal = pm_sqrt(r2);
+        precise float elevation = pm_atan2f(p.z, horizontal) * uintBitsToFloat(0x42652ee1u);
+        float azimuth = pm_atan2f(p.y, p.x);
+        float fov_up = pf(P_FOV_UP);
+        precise float row_num = fov_up - elevation;
+        precise float row_f = pm_div(row_num, pf(P_FOV_RANGE)) * pf(P_HEIGHT_F);
+        precise float col_num = azimuth + uintBitsToFloat(0x40490fdbu);
+        precise float col_f = pm_div(col_num, uintBitsToFloat(0x40c90fdbu)) * pf(P_WIDTH_F);
+        uint row = pm_to_index(row_f);
+        uint col = pm_to_index(col_f) % width;
+        if (pm_is_finite(elevation) && pm_is_finite(azimuth) && elevation <= fov_up &&
+            elevation >= pf(P_FOV_DOWN) && row < height) {
+            pixel = int(row * width + col);
+        }
+    }
+    pixel_of[i] = pixel;
+    if (pixel >= 0) {
+        atomicMax(winner[pixel], int(i));
+    }
+#elif defined(PM_SCATTER)
+    // The last point of a pixel in scan order writes it, as on the CPU.
+    int pixel = pixel_of[i];
+    if (pixel < 0 || winner[pixel] != int(i)) {
+        return;
+    }
+    if (params[P_ORGANIZED] == 0u && pm_masked(uint(pixel) % width, uint(pixel) / width)) {
+        return;
+    }
+    precise float value = points[i].i * 255.0 * pf(P_SCALE);
+    image[pixel] = pm_is_finite(value) ? (value > 0.0 ? value : 0.0) : 0.0;
+#elif defined(PM_FIR_V)
+    uint x = i % width;
+    int y = int(i / width);
+    uint len = params[P_HP_LEN];
+    uint start = params[P_HP_START];
+    int radius = int(len / 2u);
+    precise float value = 0.0;
+    for (uint k = 0u; k < len; ++k) {
+        uint v = pm_reflect(y + int(k) - radius, height, false);
+        value += uintBitsToFloat(params[start + k]) * image[v * width + x];
+    }
+    high[i] = value;
+#elif defined(PM_FIR_H)
+    int x = int(i % width);
+    uint row = i - uint(x);
+    uint len = params[P_LP_LEN];
+    uint start = params[P_LP_START];
+    int radius = int(len / 2u);
+    precise float line = 0.0;
+    for (uint k = 0u; k < len; ++k) {
+        uint u = pm_reflect(x + int(k) - radius, width, false);
+        line += uintBitsToFloat(params[start + k]) * high[row + u];
+    }
+    precise float value = image[i] - line;
+    image[i] = value > 0.0 ? value : 0.0;
+#elif defined(PM_BOX_ROWS)
+    // Running box sums along a row in CPU order. One workgroup per row loads
+    // the row to shared memory, then one invocation runs the sum and another
+    // the count.
+    uint y = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    uint row = y * width;
+    bool cached = width <= PM_SHARED_ROW;
+    if (cached) {
+        for (uint x = t; x < width; x += 256u) {
+            row_cache[x] = image[row + x];
+        }
+    }
+    memoryBarrierShared();
+    barrier();
+    if (t > 1u) {
+        return;
+    }
+    bool counting = t == 1u;
+    int rx = int(params[P_RX]);
+    precise float sum = -0.0;
+    for (int x = -rx; x <= rx; ++x) {
+        uint u = pm_reflect(x, width, true);
+        float v = cached ? row_cache[u] : image[row + u];
+        sum = sum + (counting ? pm_valid(v) : v);
+    }
+    for (uint x = 0u; x < width; ++x) {
+        if (counting) {
+            counts[row + x] = sum;
+        } else {
+            sums[row + x] = sum;
+        }
+        uint ua = pm_reflect(int(x) + rx + 1, width, true);
+        uint ub = pm_reflect(int(x) - rx, width, true);
+        float a = cached ? row_cache[ua] : image[row + ua];
+        float b = cached ? row_cache[ub] : image[row + ub];
+        precise float d = counting ? pm_valid(a) - pm_valid(b) : a - b;
+        sum = sum + d;
+    }
+#elif defined(PM_BOX_COLUMNS)
+    // Running box sums along column i in CPU order and the normalization.
+    int ry = int(params[P_RY]);
+    bool organized = params[P_ORGANIZED] != 0u;
+    precise float sum = -0.0;
+    precise float count = -0.0;
+    for (int y = -ry; y <= ry; ++y) {
+        uint v = pm_reflect(y, height, true);
+        sum = sum + sums[v * width + i];
+        count = count + counts[v * width + i];
+    }
+    for (uint y = 0u; y < height; ++y) {
+        uint index = y * width + i;
+        precise float numerator = 140.0 * image[index];
+        precise float count_one = count + 1.0;
+        precise float mean_one = pm_div(sum, count_one) + 1.0;
+        float value = pm_div(numerator, mean_one);
+        if (value < 0.0) {
+            value = 0.0;
+        }
+        if (value > 255.0) {
+            value = 255.0;
+        }
+        value = pm_div(value, 255.0);
+        if (organized && pm_masked(i, y)) {
+            value = -1.0;
+        }
+        image[index] = value;
+        uint a = pm_reflect(int(y) + ry + 1, height, true);
+        uint b = pm_reflect(int(y) - ry, height, true);
+        precise float d = sums[a * width + i] - sums[b * width + i];
+        precise float dc = counts[a * width + i] - counts[b * width + i];
+        sum = sum + d;
+        count = count + dc;
+    }
+#elif defined(PM_GATHER)
+    int pixel = pixel_of[i];
+    out_intensity[i] = pixel < 0 ? -1.0 : image[pixel];
+#endif
+}
+#endif

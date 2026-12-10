@@ -49,6 +49,9 @@ pub struct RegistrationSettings {
     pub parallelism_decision_threshold_stddevs: Real,
     pub parallelism_decision_samples_per_mode: usize,
     pub parallelism_execution_policy: pelorus_core::adaptive_execution::ExecutionPolicy,
+    /// Where the scan preprocessing of the registration runs, the brightness
+    /// normalization of photometric registration.
+    pub preprocessing_backend: pelorus_core::PreprocessingBackend,
 }
 
 impl RegistrationSettings {
@@ -67,6 +70,7 @@ impl RegistrationSettings {
                 .sync_params
                 .parallelism_decision_samples_per_mode,
             parallelism_execution_policy: defaults.sync_params.parallelism_execution_policy,
+            preprocessing_backend: defaults.sync_params.preprocessing_backend,
         }
     }
 }
@@ -87,6 +91,23 @@ pub struct RegistrationState {
     pub base_to_lidar: Isometry3<Real>,
     pub planes_cpu_buffer: Vec<PointXYZINormal>,
     pub planes_gpu_buffer: Option<GpuPlanesBuffer>,
+    /// Raw intensity scale and whether synchronization already normalized the
+    /// scan, while photometric registration is enabled.
+    intensity: Option<(f32, bool)>,
+    /// Where the brightness normalization of the full scan runs.
+    preprocessing_backend: pelorus_core::PreprocessingBackend,
+    /// Normalized full scan of the current registration, reused across scans.
+    normalized_scan: pelorus_localmap::NormalizedScan,
+    /// Intensity images of the device map, when a device holds the map.
+    #[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+    pub device_intensity: Option<crate::device_intensity::DeviceIntensity>,
+    /// Where the intensity images live when WebGPU accelerates the CPU map.
+    #[cfg(feature = "webgpu")]
+    webgpu_images: WebGpuImages,
+    /// Whether the WebGPU images normalized the intensities of the current
+    /// scan, which the host holds raw.
+    #[cfg(feature = "webgpu")]
+    webgpu_normalized: bool,
     #[cfg(feature = "rayon")]
     execution_planner: Arc<Mutex<AdaptiveExecutionPlanner>>,
     #[cfg(feature = "vulkan")]
@@ -229,6 +250,7 @@ impl RegistrationState {
             parallelism_decision_threshold_stddevs,
             parallelism_decision_samples_per_mode,
             parallelism_execution_policy,
+            preprocessing_backend,
         } = settings;
         #[cfg(not(feature = "rayon"))]
         let _ = (
@@ -269,6 +291,15 @@ impl RegistrationState {
             base_to_lidar: *base_to_lidar,
             planes_cpu_buffer: Vec::new(),
             planes_gpu_buffer: None,
+            intensity: None,
+            preprocessing_backend,
+            normalized_scan: Default::default(),
+            #[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+            device_intensity: None,
+            #[cfg(feature = "webgpu")]
+            webgpu_images: WebGpuImages::Unused,
+            #[cfg(feature = "webgpu")]
+            webgpu_normalized: false,
             #[cfg(feature = "rayon")]
             execution_planner: Arc::new(Mutex::new(AdaptiveExecutionPlanner::new(
                 pelorus_core::double(parallelism_decision_threshold_stddevs),
@@ -317,11 +348,19 @@ impl RegistrationState {
         let _ = (phase, mode, normalized_duration);
     }
 
-    fn add_to_map(
+    /// Add photometric rows to the registration. The map must hold intensity
+    /// images, see `IVoxHashMap::enable_intensity`.
+    pub fn enable_intensity(&mut self, scale: f32, preprocessed: bool) {
+        self.intensity = Some((scale, preprocessed));
+    }
+
+    async fn add_to_map(
         &mut self,
         cloud: &LocatedBufferView<PointXYZIT>,
+        full_cloud: Option<&[PointXYZIT]>,
         pose: Isometry3<Real>,
         scan_id: usize,
+        #[cfg(feature = "webgpu")] webgpu: Option<&mut pelorus_wgpu::Correspondence>,
     ) -> anyhow::Result<()> {
         #[allow(irrefutable_let_patterns)]
         let LocatedBufferView::Ram(cloud) = cloud else {
@@ -339,7 +378,113 @@ impl RegistrationState {
                 normalized_duration,
             );
         }
+        if self.intensity.is_some() {
+            // The images take the full scan, the distributions keep their own input.
+            let points = full_cloud.unwrap_or(cloud);
+            #[cfg(feature = "webgpu")]
+            if self
+                .integrate_webgpu_images(webgpu, points, &pose, scan_id)
+                .await
+            {
+                return Ok(());
+            }
+            // The CPU map takes over from WebGPU images that normalized the scan.
+            #[cfg(feature = "webgpu")]
+            if self.webgpu_normalized
+                && let Some(normalization) = self
+                    .intensity
+                    .and_then(|(scale, preprocessed)| ScanNormalization::new(scale, preprocessed))
+            {
+                let mut normalized = NormalizedScan::default();
+                let points = normalize_scan_intensity(points, normalization, &mut normalized);
+                self.map.integrate_intensity(points, &pose);
+                return Ok(());
+            }
+            self.map.integrate_intensity(points, &pose);
+        }
         Ok(())
+    }
+
+    /// Image-level cells the map moved by in total, which key the WebGPU images.
+    #[cfg(feature = "webgpu")]
+    fn image_shift(&self) -> Option<[i32; 3]> {
+        let factor =
+            (f64::from(self.map.origin_cell()) / self.map.image_resolution()).round() as i64;
+        let cells = self
+            .origin
+            .cells
+            .map(|cells| i32::try_from(cells.checked_mul(factor)?).ok());
+        Some([cells[0]?, cells[1]?, cells[2]?])
+    }
+
+    /// Move the intensity images onto the WebGPU device when it accelerates
+    /// this map. The CPU map then keeps none.
+    #[cfg(feature = "webgpu")]
+    async fn activate_webgpu_images(&mut self, webgpu: Option<&mut pelorus_wgpu::Correspondence>) {
+        let Some(gpu) = webgpu else {
+            return;
+        };
+        if self.webgpu_images != WebGpuImages::Unused || self.intensity.is_none() {
+            return;
+        }
+        let Some(settings) = self.map.intensity_settings().copied() else {
+            return;
+        };
+        match gpu
+            .enable_intensity(settings, self.map.image_resolution())
+            .await
+        {
+            Ok(()) => {
+                self.map.clear_intensity_images();
+                self.webgpu_images = WebGpuImages::Active;
+            }
+            Err(error) => {
+                log::warn!("intensity images stay on the CPU, WebGPU refused them: {error:#}");
+                self.webgpu_images = WebGpuImages::Refused;
+            }
+        }
+    }
+
+    /// The CPU map takes the intensity images back from WebGPU for good. They
+    /// rebuild from the scans that follow.
+    #[cfg(feature = "webgpu")]
+    fn lose_webgpu_images(&mut self) {
+        if self.webgpu_images == WebGpuImages::Active {
+            log::warn!("WebGPU lost the intensity images, the CPU map rebuilds them from now on");
+            self.webgpu_images = WebGpuImages::Lost;
+        }
+    }
+
+    /// Integrate a scan into the WebGPU images. False when the CPU map has to.
+    #[cfg(feature = "webgpu")]
+    async fn integrate_webgpu_images(
+        &mut self,
+        webgpu: Option<&mut pelorus_wgpu::Correspondence>,
+        points: &[PointXYZIT],
+        pose: &Isometry3<Real>,
+        scan_id: usize,
+    ) -> bool {
+        if self.webgpu_images != WebGpuImages::Active {
+            return false;
+        }
+        let (Some(gpu), Some(shift)) =
+            (webgpu.filter(|gpu| gpu.has_intensity()), self.image_shift())
+        else {
+            self.lose_webgpu_images();
+            return false;
+        };
+        match gpu
+            .integrate_intensity(&self.map, points, &pose.cast(), scan_id, shift)
+            .await
+        {
+            Ok(()) => true,
+            Err(error) => {
+                log::warn!("WebGPU disabled, using CPU correspondences: {error:#}");
+                gpu.disable(error);
+                self.lose_webgpu_images();
+                false
+            }
+        }
     }
 
     pub fn get_entire_map(&self) -> Vec<nalgebra::Point3<f32>> {
@@ -348,6 +493,13 @@ impl RegistrationState {
 
     pub fn clear_localmap(&mut self, backend: &ActiveBackend) {
         self.map.clear();
+        // The next scan sets up fresh WebGPU images, so none of the old
+        // trajectory survive the reset.
+        #[cfg(feature = "webgpu")]
+        if self.webgpu_images == WebGpuImages::Active {
+            self.webgpu_images = WebGpuImages::Unused;
+            self.webgpu_normalized = false;
+        }
         match backend {
             ActiveBackend::Cpu => {}
             #[cfg(feature = "cuda")]
@@ -496,10 +648,244 @@ fn matrix6_to_array(matrix: SMatrix<Real, 6, 6>) -> [Real; 36] {
     out
 }
 
+/// Where the intensity images of a WebGPU-accelerated CPU map live.
+#[cfg(feature = "webgpu")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WebGpuImages {
+    /// No device offered to take them yet.
+    Unused,
+    Active,
+    /// The device lost them, the CPU map keeps them for good.
+    Lost,
+    /// The device could not hold them, the CPU map keeps them for good.
+    Refused,
+}
+
+/// The lidar pose in the map of a filter state.
+fn lidar_to_world(state: &crate::eqf::StateIKFom) -> Isometry3<f64> {
+    (Isometry3::from_parts(Translation3::from(state.pos), *state.rot.quaternion())
+        * Isometry3::from_parts(
+            Translation3::from(state.offset_t_l_i),
+            *state.offset_r_l_i.quaternion(),
+        ))
+    .cast()
+}
+
+/// What one filter iteration asks of the WebGPU device.
+#[cfg(feature = "webgpu")]
+struct WebGpuIteration<'a> {
+    /// The IMU pose and the lidar offset of a correspondence search.
+    search: Option<(Isometry3<f64>, Isometry3<f64>)>,
+    planes: &'a mut Vec<PointXYZINormal>,
+    /// The full scan, the lidar pose and the image shift of photometric rows.
+    photometric: Option<(&'a [PointXYZIT], Isometry3<f64>, [i32; 3])>,
+    samples: &'a mut Option<Vec<IntensitySample>>,
+}
+
+/// The correspondences and photometric rows of one filter iteration, which
+/// read back together. The samples are chosen on the first iteration of a scan.
+#[cfg(feature = "webgpu")]
+async fn webgpu_iteration(
+    gpu: &mut pelorus_wgpu::Correspondence,
+    iteration: WebGpuIteration<'_>,
+) -> anyhow::Result<Option<Vec<Option<PhotometricResidual>>>> {
+    let WebGpuIteration {
+        search,
+        planes,
+        photometric,
+        samples,
+    } = iteration;
+    if let Some((points, pose, shift)) = &photometric
+        && samples.is_none()
+    {
+        *samples = Some(gpu.sample_intensity(points, pose, *shift).await?);
+    }
+    let mut rows = Vec::new();
+    gpu.iterate(pelorus_wgpu::Iteration {
+        planes: search
+            .as_ref()
+            .map(|(pose, offset)| pelorus_wgpu::PlanesRequest {
+                pose,
+                offset,
+                out: planes,
+            }),
+        rows: photometric
+            .as_ref()
+            .map(|(_, pose, shift)| pelorus_wgpu::RowsRequest {
+                pose,
+                shift: *shift,
+                out: &mut rows,
+            }),
+    })
+    .await?;
+    Ok(photometric.is_some().then_some(rows))
+}
+
+/// The scan of one registration as photometric registration reads it.
+struct IntensityScan<'a, 'g> {
+    /// The deskewed scan before downsampling.
+    full_cloud: Option<&'a [PointXYZIT]>,
+    cloud: &'a LocatedBufferView<PointXYZIT>,
+    backend: &'a ActiveBackend,
+    #[cfg(feature = "webgpu")]
+    webgpu: Option<&'g mut pelorus_wgpu::Correspondence>,
+    #[cfg(not(feature = "webgpu"))]
+    webgpu: ::core::marker::PhantomData<&'g ()>,
+}
+
 impl RegistrationState {
+    /// Bring the intensities of the full scan onto the 0..1 scale of
+    /// photometric registration and hand the scan to the device images.
+    /// The normalization runs where `preprocessing_backend` puts it. On the
+    /// device, the images normalize the scan they hold, and the host scan
+    /// keeps its raw intensities. The device images are the ones of the native
+    /// backend or the WebGPU ones. Otherwise the CPU normalizes into `out`.
+    /// The scan the caller passed in stays as it is either way. Returns the
+    /// full scan the registration reads on the host.
+    fn prepare_intensity_scan<'a>(
+        &mut self,
+        scan: IntensityScan<'a, '_>,
+        out: &'a mut NormalizedScan,
+    ) -> Option<&'a [PointXYZIT]> {
+        let IntensityScan {
+            full_cloud,
+            cloud,
+            backend,
+            webgpu,
+        } = scan;
+        #[allow(irrefutable_let_patterns)]
+        let points = match (full_cloud, cloud) {
+            (Some(points), _) => Some(points),
+            (None, LocatedBufferView::Ram(points)) => Some(&points[..]),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        };
+        let normalization = self
+            .intensity
+            .and_then(|(scale, preprocessed)| ScanNormalization::new(scale, preprocessed));
+        let on_backend = self.preprocessing_backend == pelorus_core::PreprocessingBackend::Backend;
+        #[cfg(feature = "webgpu")]
+        {
+            self.webgpu_normalized = false;
+        }
+        #[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+        if let Some(images) = &mut self.device_intensity {
+            if on_backend {
+                images.load_scan(backend, points.unwrap_or(&[]), normalization);
+                return full_cloud;
+            }
+            let normalized = normalization.zip(points).map(|(normalization, points)| {
+                normalize_scan_intensity(points, normalization, out)
+            });
+            images.load_scan(backend, normalized.or(full_cloud).unwrap_or(&[]), None);
+            return normalized.or(full_cloud);
+        }
+        // The WebGPU images take the scan with `prepare_intensity` during
+        // the registration, which keeps a scan loaded here.
+        #[cfg(feature = "webgpu")]
+        if let (true, WebGpuImages::Active, Some(gpu), Some(normalization), Some(points)) = (
+            on_backend,
+            self.webgpu_images,
+            webgpu.filter(|gpu| gpu.has_intensity()),
+            normalization,
+            points,
+        ) {
+            match gpu.load_intensity_scan(points, normalization) {
+                Ok(()) => {
+                    self.webgpu_normalized = true;
+                    return full_cloud;
+                }
+                Err(error) => {
+                    log::warn!("the CPU normalizes the scan intensities, WebGPU failed: {error:#}")
+                }
+            }
+        }
+        let _ = (backend, on_backend);
+        #[cfg(not(feature = "webgpu"))]
+        let _ = webgpu;
+        normalization
+            .zip(points)
+            .map(|(normalization, points)| normalize_scan_intensity(points, normalization, out))
+            .or(full_cloud)
+    }
+
     pub async fn register_and_map_async(
         &mut self,
         scan: crate::RegistrationScan<'_>,
+        ready_for_next: Option<&dyn crate::ReadyForNext>,
+        eval: &mut RuntimeEvaluator,
+        backend: &ActiveBackend,
+        #[cfg(feature = "webgpu")] webgpu: Option<&mut pelorus_wgpu::Correspondence>,
+    ) -> anyhow::Result<Option<crate::CloudRegisterResult>> {
+        self.register_and_map_with_full_cloud(
+            scan,
+            None,
+            ready_for_next,
+            eval,
+            backend,
+            #[cfg(feature = "webgpu")]
+            webgpu,
+        )
+        .await
+    }
+
+    /// Register and map a scan. `full_cloud` is the deskewed scan before
+    /// downsampling, which photometric registration uses when enabled.
+    pub(crate) async fn register_and_map_with_full_cloud(
+        &mut self,
+        scan: crate::RegistrationScan<'_>,
+        full_cloud: Option<&[PointXYZIT]>,
+        ready_for_next: Option<&dyn crate::ReadyForNext>,
+        eval: &mut RuntimeEvaluator,
+        backend: &ActiveBackend,
+        #[cfg(feature = "webgpu")] webgpu: Option<&mut pelorus_wgpu::Correspondence>,
+    ) -> anyhow::Result<Option<crate::CloudRegisterResult>> {
+        // Photometric registration compares intensities on one 0..1 scale. The
+        // buffers leave self for the registration, which borrows self mutably.
+        let mut normalized_scan = ::core::mem::take(&mut self.normalized_scan);
+        // The WebGPU images take the scan once they are on the device.
+        #[cfg(feature = "webgpu")]
+        let mut webgpu = webgpu;
+        #[cfg(feature = "webgpu")]
+        if matches!(backend, ActiveBackend::Cpu) {
+            self.activate_webgpu_images(webgpu.as_deref_mut()).await;
+        }
+        let started = self.intensity.is_some() && eval.start("intensity_normalize").is_ok();
+        let full_cloud = self.prepare_intensity_scan(
+            IntensityScan {
+                full_cloud,
+                cloud: scan.cloud,
+                backend,
+                #[cfg(feature = "webgpu")]
+                webgpu: webgpu.as_deref_mut(),
+                #[cfg(not(feature = "webgpu"))]
+                webgpu: ::core::marker::PhantomData,
+            },
+            &mut normalized_scan,
+        );
+        if started {
+            let _ = eval.stop("intensity_normalize");
+        }
+        let result = self
+            .register_and_map_scan(
+                scan,
+                full_cloud,
+                ready_for_next,
+                eval,
+                backend,
+                #[cfg(feature = "webgpu")]
+                webgpu,
+            )
+            .await;
+        self.normalized_scan = normalized_scan;
+        result
+    }
+
+    /// `register_and_map_with_full_cloud` after the intensity normalization.
+    async fn register_and_map_scan(
+        &mut self,
+        scan: crate::RegistrationScan<'_>,
+        full_cloud: Option<&[PointXYZIT]>,
         ready_for_next: Option<&dyn crate::ReadyForNext>,
         eval: &mut RuntimeEvaluator,
         backend: &ActiveBackend,
@@ -527,7 +913,17 @@ impl RegistrationState {
         if map_only {
             Self::ensure_cloud_matches_backend(backend, cloud)?;
             match backend {
-                ActiveBackend::Cpu => self.add_to_map(cloud, imu_transform, scan_id)?,
+                ActiveBackend::Cpu => {
+                    self.add_to_map(
+                        cloud,
+                        full_cloud,
+                        imu_transform,
+                        scan_id,
+                        #[cfg(feature = "webgpu")]
+                        webgpu.as_deref_mut(),
+                    )
+                    .await?
+                }
                 #[cfg(feature = "cuda")]
                 ActiveBackend::Cuda(stream) => {
                     let LocatedBufferView::Cuda { buffer } = cloud else {
@@ -559,6 +955,10 @@ impl RegistrationState {
                     let rot_quat: pelorus_vulkan::Quaternion = imu_transform.rotation.into();
                     pelorus_vulkan::add_to_map(stream, buffer, transl, &rot_quat, scan_id);
                 }
+            }
+            #[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+            if let (Some(images), Some(points)) = (&mut self.device_intensity, full_cloud) {
+                images.integrate(backend, points, &imu_transform.cast(), scan_id);
             }
             return Ok(None);
         }
@@ -679,6 +1079,19 @@ impl RegistrationState {
             let planes_vulkan_counter_buffer_ptr =
                 ::core::ptr::addr_of_mut!(self.planes_vulkan_counter_buffer);
             let map_ptr = ::core::ptr::addr_of!(self.map);
+            let intensity_enabled = self.intensity.is_some();
+            // With a device map, the images live on the device. The filter
+            // awaits this callback before the map changes.
+            #[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+            let device_images = self
+                .device_intensity
+                .as_mut()
+                .map(|images| images as *mut crate::device_intensity::DeviceIntensity);
+            let mut intensity_samples: Option<Vec<IntensitySample>> = None;
+            #[cfg(feature = "webgpu")]
+            let webgpu_images = self.webgpu_images == WebGpuImages::Active;
+            #[cfg(feature = "webgpu")]
+            let image_shift = self.image_shift();
             #[cfg(feature = "rayon")]
             let execution_planner = Arc::clone(&self.execution_planner);
 
@@ -706,16 +1119,26 @@ impl RegistrationState {
             if let Some(gpu) = webgpu.as_deref_mut() {
                 let prepared = match cloud {
                     LocatedBufferView::Ram(points) if matches!(backend, ActiveBackend::Cpu) => {
-                        gpu.prepare(&self.map, points)
+                        // The full scan goes first, so the device downsamples
+                        // it while the host builds the map snapshot.
+                        let images = if intensity_enabled && webgpu_images {
+                            gpu.prepare_intensity(full_cloud.unwrap_or(points))
+                        } else {
+                            Ok(())
+                        };
+                        images.and_then(|()| gpu.prepare(&self.map, points))
                     }
                     _ => Err(anyhow::anyhow!("WebGPU requires a CPU map and cloud")),
                 };
                 if let Err(error) = prepared {
-                    log::warn!("WebGPU disabled; using CPU correspondences: {error:#}");
+                    log::warn!("WebGPU disabled, using CPU correspondences: {error:#}");
                     gpu.disable(error);
                     webgpu = None;
                 }
             }
+            // The filter borrows the device, the map update takes it back.
+            #[cfg(feature = "webgpu")]
+            let webgpu_slot = &mut webgpu;
 
             let correction = self.ekf.correct_async(
                 self.laser_point_noise_cov,
@@ -742,31 +1165,58 @@ impl RegistrationState {
                             .start("ekf_correct/model/planes")
                             .unwrap();
                     }
+                    // Correspondences and photometric rows of the WebGPU
+                    // device, awaited before the evaluator lock is taken.
                     #[cfg(feature = "webgpu")]
-                    let used_webgpu = if reuse {
-                        false
-                    } else if let Some(gpu) = webgpu.as_deref_mut() {
-                        let pose = Isometry3::from_parts(
-                            Translation3::from(ekf_state.pos),
-                            *ekf_state.rot.quaternion(),
-                        );
-                        let offset = Isometry3::from_parts(
-                            Translation3::from(ekf_state.offset_t_l_i),
-                            *ekf_state.offset_r_l_i.quaternion(),
-                        );
-                        // The filter awaits this callback before touching its buffers again.
-                        let out = unsafe { &mut *planes_cpu_buffer_ptr };
-                        match gpu.query(&pose, &offset, out).await {
-                            Ok(()) => true,
-                            Err(error) => {
-                                log::warn!("WebGPU disabled; using CPU correspondences: {error:#}");
-                                gpu.disable(error);
-                                webgpu = None;
-                                false
+                    let (used_webgpu, webgpu_rows) = match webgpu_slot.as_deref_mut() {
+                        Some(gpu) => {
+                            let search = (!reuse).then(|| {
+                                (
+                                    Isometry3::from_parts(
+                                        Translation3::from(ekf_state.pos),
+                                        *ekf_state.rot.quaternion(),
+                                    ),
+                                    Isometry3::from_parts(
+                                        Translation3::from(ekf_state.offset_t_l_i),
+                                        *ekf_state.offset_r_l_i.quaternion(),
+                                    ),
+                                )
+                            });
+                            let photometric = match (intensity_enabled && webgpu_images, image_shift)
+                            {
+                                (true, Some(shift)) => {
+                                    #[allow(irrefutable_let_patterns)]
+                                    let points = match (full_cloud, cloud) {
+                                        (Some(points), _) => points,
+                                        (None, LocatedBufferView::Ram(points)) => &points[..],
+                                        #[allow(unreachable_patterns)]
+                                        _ => &[],
+                                    };
+                                    Some((points, lidar_to_world(ekf_state), shift))
+                                }
+                                _ => None,
+                            };
+                            let searching = search.is_some();
+                            // The filter awaits this callback before touching its buffers again.
+                            let iteration = WebGpuIteration {
+                                search,
+                                planes: unsafe { &mut *planes_cpu_buffer_ptr },
+                                photometric,
+                                samples: &mut intensity_samples,
+                            };
+                            match webgpu_iteration(gpu, iteration).await {
+                                Ok(rows) => (searching, rows),
+                                Err(error) => {
+                                    log::warn!(
+                                        "WebGPU disabled, using CPU correspondences: {error:#}"
+                                    );
+                                    gpu.disable(error);
+                                    *webgpu_slot = None;
+                                    (false, None)
+                                }
                             }
                         }
-                    } else {
-                        false
+                        None => (false, None),
                     };
                     #[cfg(not(feature = "webgpu"))]
                     let used_webgpu = false;
@@ -867,26 +1317,42 @@ impl RegistrationState {
                                 .lock()
                                 .mode_for(HeavyPhase::PlaneCorrespondence);
                             #[cfg(feature = "rayon")]
-                            let started = pelorus_core::Instant::now();
-
+                            let mut match_planes = || {
+                                let started = pelorus_core::Instant::now();
+                                match mode {
+                                    ExecutionMode::Sequential => {
+                                        planes_buf
+                                            .extend(cloud_pts.iter().filter_map(point_to_plane));
+                                    }
+                                    ExecutionMode::Rayon => {
+                                        planes_buf.par_extend(
+                                            cloud_pts.par_iter().filter_map(point_to_plane),
+                                        );
+                                    }
+                                }
+                                started.elapsed()
+                            };
+                            // The first search of a scan also selects the photometric
+                            // points at the same state, so both run side by side.
                             #[cfg(feature = "rayon")]
-                            match mode {
-                                ExecutionMode::Sequential => {
-                                    planes_buf.extend(cloud_pts.iter().filter_map(point_to_plane));
-                                }
-                                ExecutionMode::Rayon => {
-                                    planes_buf.par_extend(
-                                        cloud_pts.par_iter().filter_map(point_to_plane),
-                                    );
-                                }
-                            }
+                            let elapsed = if intensity_enabled && intensity_samples.is_none() {
+                                let points = full_cloud.unwrap_or(cloud_pts);
+                                let pose = lidar_to_world(ekf_state);
+                                let (elapsed, samples) = rayon::join(match_planes, || {
+                                    map.sample_intensity(points, &pose)
+                                });
+                                intensity_samples = Some(samples);
+                                elapsed
+                            } else {
+                                match_planes()
+                            };
                             #[cfg(not(feature = "rayon"))]
                             planes_buf.extend(cloud_pts.iter().filter_map(point_to_plane));
                             #[cfg(feature = "rayon")]
                             if let Some(decision) = execution_planner.lock().record(
                                 HeavyPhase::PlaneCorrespondence,
                                 mode,
-                                started.elapsed().as_nanos() as f64 / cloud_pts.len().max(1) as f64,
+                                elapsed.as_nanos() as f64 / cloud_pts.len().max(1) as f64,
                             ) {
                                 log::info!(
                                     "{}: using {} ({:.2}x faster)",
@@ -986,14 +1452,18 @@ impl RegistrationState {
                             pelorus_metal::planes_metal(
                                 stream,
                                 buffer,
-                                &pelorus_metal::Vector3::new(pose_t.x, pose_t.y, pose_t.z),
-                                &pose_q,
-                                &pelorus_metal::Vector3::new(
-                                    ekf_state.offset_t_l_i.x,
-                                    ekf_state.offset_t_l_i.y,
-                                    ekf_state.offset_t_l_i.z,
-                                ),
-                                &offset_q,
+                                &pelorus_metal::PlanePoses {
+                                    pose_t: pelorus_metal::Vector3::new(
+                                        pose_t.x, pose_t.y, pose_t.z,
+                                    ),
+                                    pose_r: pose_q,
+                                    offset_t: pelorus_metal::Vector3::new(
+                                        ekf_state.offset_t_l_i.x,
+                                        ekf_state.offset_t_l_i.y,
+                                        ekf_state.offset_t_l_i.z,
+                                    ),
+                                    offset_r: offset_q,
+                                },
                                 planes_buf,
                                 planes_gpu,
                             );
@@ -1136,6 +1606,102 @@ impl RegistrationState {
 
                         h[i] = -pd2;
                     }
+                    if intensity_enabled {
+                        // Photometric rows in the voxels whose intensity texture
+                        // runs along the directions the planes constrain least.
+                        // The points are chosen once per scan at the predicted pose.
+                        // The filter awaits this callback before the map changes.
+                        let map = unsafe { &*map_ptr };
+                        let lidar_to_world = lidar_to_world(ekf_state);
+                        let samples = intensity_samples.get_or_insert_with(|| {
+                            #[allow(irrefutable_let_patterns)]
+                            let points = match (full_cloud, cloud) {
+                                (Some(points), _) => points,
+                                (None, LocatedBufferView::Ram(points)) => &points[..],
+                                #[allow(unreachable_patterns)]
+                                _ => &[],
+                            };
+                            #[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+                            if let Some(images) = device_images {
+                                return unsafe { &mut *images }.sample(
+                                    backend,
+                                    points,
+                                    &lidar_to_world,
+                                );
+                            }
+                            map.sample_intensity(points, &lidar_to_world)
+                        });
+                        // Larger buffers keep the plane rows written above.
+                        let rows = *num_measurements + samples.len();
+                        if rows > h.nrows() {
+                            let mut grown =
+                                faer::Col::<crate::eqf::Real>::zeros(cloud_len_alloc.max(rows));
+                            for i in 0..*num_measurements {
+                                grown[i] = h[i];
+                            }
+                            *h = grown;
+                        }
+                        if rows > h_x.nrows() {
+                            let mut grown =
+                                faer::Mat::<crate::eqf::Real>::zeros(cloud_len_alloc.max(rows), 12);
+                            for i in 0..*num_measurements {
+                                for col in 0..12 {
+                                    grown[(i, col)] = h_x[(i, col)];
+                                }
+                            }
+                            *h_x = grown;
+                        }
+                        #[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+                        let device_rows = device_images.map(|images| {
+                            unsafe { &mut *images }.rows(backend, samples, &lidar_to_world)
+                        });
+                        #[cfg(not(any(feature = "cuda", feature = "vulkan", feature = "metal")))]
+                        let device_rows: Option<Vec<Option<PhotometricResidual>>> = None;
+                        #[cfg(feature = "webgpu")]
+                        let device_rows = device_rows.or(webgpu_rows);
+                        for (k, sample) in samples.iter().enumerate() {
+                            let world = (lidar_to_world * sample.point).coords;
+                            let row = match &device_rows {
+                                Some(rows) => rows[k],
+                                None => map.photometric_row(&world, sample),
+                            };
+                            let Some(row) = row else {
+                                continue;
+                            };
+                            let i = *num_measurements;
+                            let grad: Vector3<Real> = row.gradient.cast();
+                            let a_vec = skew_symmetric_na(&(world.cast::<Real>() - anchor)) * grad;
+                            for axis in 0..3 {
+                                h_x[(i, axis)] = grad[axis];
+                                h_x[(i, axis + 3)] = a_vec[axis];
+                                h_x[(i, axis + 6)] = if extrinsic_est { a_vec[axis] } else { 0.0 };
+                                h_x[(i, axis + 9)] = if extrinsic_est { grad[axis] } else { 0.0 };
+                            }
+                            h[i] = -row.residual as Real;
+                            *num_measurements += 1;
+                        }
+                        if iteration == 0 && scan_id.is_multiple_of(100) {
+                            #[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+                            let image_count = device_images.map_or_else(
+                                || map.intensity_image_count(),
+                                |images| unsafe { &*images }.image_count(),
+                            );
+                            #[cfg(not(any(feature = "cuda", feature = "vulkan", feature = "metal")))]
+                            let image_count = map.intensity_image_count();
+                            #[cfg(feature = "webgpu")]
+                            let image_count = match webgpu_slot.as_deref() {
+                                Some(gpu) if webgpu_images => gpu.intensity_image_count(),
+                                _ => image_count,
+                            };
+                            log::info!(
+                                "intensity: scan {scan_id}, {} planes, {} photometric of {} samples, {} images",
+                                planes.len(),
+                                *num_measurements - planes.len(),
+                                samples.len(),
+                                image_count,
+                            );
+                        }
+                    }
                     eval_actual.stop("ekf_correct/model/jacobian").unwrap();
                 },
             );
@@ -1163,7 +1729,17 @@ impl RegistrationState {
         }
 
         match backend {
-            ActiveBackend::Cpu => self.add_to_map(cloud, t_w_l, scan_id)?,
+            ActiveBackend::Cpu => {
+                self.add_to_map(
+                    cloud,
+                    full_cloud,
+                    t_w_l,
+                    scan_id,
+                    #[cfg(feature = "webgpu")]
+                    webgpu,
+                )
+                .await?
+            }
             #[cfg(feature = "cuda")]
             ActiveBackend::Cuda(stream) => {
                 let LocatedBufferView::Cuda { buffer } = cloud else {
@@ -1204,6 +1780,10 @@ impl RegistrationState {
                 let rot_quat: pelorus_vulkan::Quaternion = t_w_l.rotation.into();
                 pelorus_vulkan::add_to_map(stream, buffer, transl, &rot_quat, scan_id);
             }
+        }
+        #[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+        if let (Some(images), Some(points)) = (&mut self.device_intensity, full_cloud) {
+            images.integrate(backend, points, &t_w_l.cast(), scan_id);
         }
         {
             let mut eval_guard = eval_cb.write();

@@ -1,6 +1,8 @@
 #include <cassert>
 #include <core/cuda_debug.cuh>
+#include <core/cuda_driver.cuh>
 #include <core/cuda_stream.cuh>
+#include <core/stream_context_guard.cuh>
 #include <core/memory.cuh>
 #include <core/memory_cuda.cuh>
 #include <cstdint>
@@ -15,42 +17,6 @@ namespace rm = rmagine;
 
 static_assert(sizeof(Point) % 4 == 0, "Point is not aligned properly");
 
-// CUDA contexts are current per host thread. Streams are shared with the ROS
-// processing workers, so every C ABI entry point that uses a stream must make
-// the stream's owning context current before calling the CUDA runtime. Without
-// this, a worker can pass a valid stream handle to a thread with no current
-// context, which the CUDA runtime may report as an invalid handle or crash.
-class StreamContextGuard {
-public:
-  explicit StreamContextGuard(rm::CudaStream *stream) {
-    if (stream == nullptr) {
-      throw std::invalid_argument("CUDA stream is null");
-    }
-
-    CUresult status = cuCtxGetCurrent(&previous_);
-    if (status != CUDA_SUCCESS) {
-      throw std::runtime_error("failed to get current CUDA context");
-    }
-
-    status = cuCtxSetCurrent(stream->context()->ref());
-    if (status != CUDA_SUCCESS) {
-      throw std::runtime_error("failed to activate CUDA stream context");
-    }
-  }
-
-  ~StreamContextGuard() {
-    // There is no useful recovery at this FFI boundary if restoration fails.
-    // Do not throw from a destructor.
-    cuCtxSetCurrent(previous_);
-  }
-
-  StreamContextGuard(const StreamContextGuard &) = delete;
-  StreamContextGuard &operator=(const StreamContextGuard &) = delete;
-
-private:
-  CUcontext previous_ = nullptr;
-};
-
 // Convert C NearbyType enum (0/1/2/3) to neighbor count (0/6/18/26)
 static uint32_t nbtype_to_count(NearbyType t) {
     switch (t) {
@@ -64,10 +30,10 @@ static uint32_t nbtype_to_count(NearbyType t) {
 extern "C" {
 
 bool cupcl_is_available() {
-  CUresult r = cuInit(0);
-  if (r != CUDA_SUCCESS) return false;
-  CUdevice dev;
-  return cuDeviceGet(&dev, 0) == CUDA_SUCCESS;
+  const auto *driver = rm::try_cuda_driver();
+  CUdevice device;
+  return driver && driver->init(0) == CUDA_SUCCESS &&
+         driver->device_get(&device, 0) == CUDA_SUCCESS;
 }
 
 void *cupcl_create_empty_buffer(void *stream, unsigned int element_size,
@@ -267,6 +233,100 @@ void init_multiresolution_map(void *stream, uint32_t capacity, float resolution,
     std::exit(1);
   }
 }
+
+#define INTENSITY_CALL(body)                                                   \
+  try {                                                                        \
+    body                                                                       \
+  } catch (const std::exception &e) {                                          \
+    std::cerr << "CUDA intensity: " << e.what() << std::endl;                  \
+    std::exit(1);                                                              \
+  }
+
+void cuda_intensity_init(void *stream, uint32_t max_images, uint32_t side,
+                         double pixel_size, double tolerance) {
+  INTENSITY_CALL({
+    auto *stream_ = static_cast<rm::CudaStream *>(stream);
+    StreamContextGuard context_guard(stream_);
+    intensity_init_impl(max_images, side, pixel_size, tolerance);
+  })
+}
+uint32_t cuda_intensity_upload(void *stream, const Point *points, uint32_t n,
+                               ScanNormalization normalization) {
+  INTENSITY_CALL({
+    auto *stream_ = static_cast<rm::CudaStream *>(stream);
+    StreamContextGuard context_guard(stream_);
+    return intensity_upload_impl(stream_->handle(), points, n, normalization);
+  })
+  return 0;
+}
+uint32_t cuda_intensity_scan(void *stream, Point *out, uint32_t capacity) {
+  INTENSITY_CALL({
+    auto *stream_ = static_cast<rm::CudaStream *>(stream);
+    StreamContextGuard context_guard(stream_);
+    return intensity_scan_impl(stream_->handle(), out, capacity);
+  })
+  return 0;
+}
+uint32_t cuda_intensity_downsample(void *stream, double step, Pose pose,
+                                   double inverse, IntensityDown *out,
+                                   uint32_t capacity) {
+  INTENSITY_CALL({
+    auto *stream_ = static_cast<rm::CudaStream *>(stream);
+    StreamContextGuard context_guard(stream_);
+    return intensity_downsample_impl(stream_->handle(), step, pose, inverse,
+                                     out, capacity);
+  })
+  return 0;
+}
+uint32_t cuda_intensity_groups(void *stream, Pose pose, IntensityGroup *out,
+                               uint32_t capacity) {
+  INTENSITY_CALL({
+    auto *stream_ = static_cast<rm::CudaStream *>(stream);
+    StreamContextGuard context_guard(stream_);
+    return intensity_groups_impl(stream_->handle(), pose, out, capacity);
+  })
+  return 0;
+}
+void cuda_intensity_apply(void *stream, const uint32_t *evicted,
+                          uint32_t n_evicted, const IntensityAssign *assigned,
+                          uint32_t n_assigned) {
+  INTENSITY_CALL({
+    auto *stream_ = static_cast<rm::CudaStream *>(stream);
+    StreamContextGuard context_guard(stream_);
+    intensity_apply_impl(stream_->handle(), evicted, n_evicted, assigned,
+                         n_assigned);
+  })
+}
+uint32_t cuda_intensity_take_views(void *stream, IntensityView *out,
+                                   uint32_t capacity) {
+  INTENSITY_CALL({
+    auto *stream_ = static_cast<rm::CudaStream *>(stream);
+    StreamContextGuard context_guard(stream_);
+    return intensity_take_views_impl(stream_->handle(), out, capacity);
+  })
+  return 0;
+}
+uint32_t cuda_intensity_take_freed(uint32_t *out, uint32_t capacity) {
+  INTENSITY_CALL({ return intensity_take_freed_impl(out, capacity); })
+  return 0;
+}
+void cuda_intensity_samples(void *stream, const IntensitySample *samples,
+                            uint32_t n) {
+  INTENSITY_CALL({
+    auto *stream_ = static_cast<rm::CudaStream *>(stream);
+    StreamContextGuard context_guard(stream_);
+    intensity_samples_impl(stream_->handle(), samples, n);
+  })
+}
+void cuda_intensity_rows(void *stream, uint32_t n, Pose pose, double weight,
+                         double huber, IntensityRow *out) {
+  INTENSITY_CALL({
+    auto *stream_ = static_cast<rm::CudaStream *>(stream);
+    StreamContextGuard context_guard(stream_);
+    intensity_rows_impl(stream_->handle(), n, pose, weight, huber, out);
+  })
+}
+void cuda_intensity_cleanup() { INTENSITY_CALL({ intensity_cleanup_impl(); }) }
 
 void get_map(Point *points, uint32_t *points_size) {
   try {

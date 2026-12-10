@@ -48,10 +48,6 @@
 
 namespace rmagine {
 
-static void printCudaInfo() {
-  // Removed prints to prevent bleeding into TUI
-}
-
 struct CudaVersion {
     int driver;
     int runtime;
@@ -61,9 +57,6 @@ extern "C" {
     CudaVersion get_cuda_versions();
     bool get_cuda_device_name(char* out, size_t out_len);
 }
-
-bool cuda_initialized();
-void cuda_initialize();
 
 class CudaContext : std::enable_shared_from_this<CudaContext> {
 

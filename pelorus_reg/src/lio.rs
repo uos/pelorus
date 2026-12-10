@@ -141,15 +141,17 @@ impl LioCore {
             #[cfg(feature = "cuda")]
             ActiveBackend::Cuda(_) if pelorus_cuda::get_map_size() > 0 => {}
             #[cfg(feature = "cuda")]
-            ActiveBackend::Cuda(stream) => pelorus_cuda::init_map_with_mode(
-                stream,
-                config.map_capacity,
-                config.map_resolution as f32,
-                config.dist_update_sensitivity,
-                config.neighbor_max_range as f32,
-                pelorus_cuda::NeighborType::Neighbor26,
-                config.map_multiresolution,
-            ),
+            ActiveBackend::Cuda(stream) => {
+                pelorus_cuda::init_map_with_mode(
+                    stream,
+                    config.map_capacity,
+                    config.map_resolution as f32,
+                    config.dist_update_sensitivity,
+                    config.neighbor_max_range as f32,
+                    pelorus_cuda::NeighborType::Neighbor26,
+                    config.map_multiresolution,
+                );
+            }
             #[cfg(feature = "metal")]
             ActiveBackend::Metal(_) if pelorus_metal::get_map_size() > 0 => {}
             #[cfg(feature = "metal")]
@@ -176,6 +178,11 @@ impl LioCore {
             ),
         }
 
+        #[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+        {
+            map.lock().device_intensity =
+                crate::device_intensity::DeviceIntensity::new(&active_backend, &config);
+        }
         #[cfg(feature = "cuda")]
         let persistent_cuda_cloud_bufs = if let ActiveBackend::Cuda(stream) = &active_backend {
             Some([
@@ -336,6 +343,77 @@ impl LioCore {
         }
     }
 
+    /// Whether [`preprocess_webgpu`](Self::preprocess_webgpu) runs steps on
+    /// the WebGPU device: it is enabled and `preprocessing.backend` puts the
+    /// preprocessing on the backend.
+    #[cfg(feature = "webgpu")]
+    pub fn webgpu_preprocesses(&self, params: &pelorus_core::SyncParameters) -> bool {
+        params.preprocessing_backend == pelorus_core::PreprocessingBackend::Backend
+            && self
+                .webgpu
+                .as_ref()
+                .is_some_and(|gpu| gpu.failure().is_none())
+    }
+
+    /// Preprocess a cloud as [`pelorus_sync::Preprocessor::process`] does,
+    /// with the photometric normalization and the downsampling on the WebGPU
+    /// device when [`webgpu_preprocesses`](Self::webgpu_preprocesses). The
+    /// readbacks are awaited, nothing blocks a browser. A step the device
+    /// fails runs on the CPU. The photometric normalization matches the CPU
+    /// bit for bit. The downsampling can choose other medoids where points
+    /// of a voxel share a time, see the pelorus_wgpu README.
+    #[cfg(feature = "webgpu")]
+    pub async fn preprocess_webgpu(
+        &mut self,
+        preprocessor: &mut pelorus_sync::Preprocessor,
+        labeled: pelorus_sync::LabeledPointCloud2Msg,
+    ) -> Option<pelorus_sync::FilteredCloudMsg> {
+        if !self.webgpu_preprocesses(preprocessor.params()) {
+            return preprocessor.process(labeled);
+        }
+        let params = preprocessor.params();
+        let photometric = params.photometric.clone();
+        let (point_skip, voxel_size) = (params.downsample.point_skip, params.downsample.voxel_size);
+        let mut decoded = preprocessor.decode(labeled)?;
+        let mut device_ms = None;
+        if let (Some(config), Some(points), Some(gpu)) = (
+            photometric,
+            decoded.photometric_points(),
+            self.webgpu.as_mut(),
+        ) {
+            let started = Instant::now();
+            let block = pelorus_sync::photometric::device_params(points.len(), &config);
+            match gpu.normalize_photometric(points, &block).await {
+                Ok(()) => device_ms = Some(milliseconds_since(started)),
+                Err(error) => {
+                    log::warn!(
+                        "photometric preprocessing runs on the CPU, WebGPU failed: {error:#}"
+                    )
+                }
+            }
+        }
+        let filtered = preprocessor.filter(decoded, device_ms)?;
+        let mut downsampled = None;
+        if let Some(gpu) = self.webgpu.as_mut() {
+            let started = Instant::now();
+            match gpu
+                .downsample(filtered.points(), point_skip, voxel_size)
+                .await
+            {
+                Ok(points) => {
+                    downsampled = Some(pelorus_sync::DeviceDownsampled {
+                        points,
+                        milliseconds: milliseconds_since(started),
+                    })
+                }
+                Err(error) => {
+                    log::warn!("downsampling runs on the CPU, WebGPU failed: {error:#}")
+                }
+            }
+        }
+        preprocessor.finish(filtered, downsampled)
+    }
+
     // A scan updates the map atomically for the predictor thread, as in the
     // synchronous path. The only await is the WebGPU readback, and no other task
     // contends for the map in the meantime.
@@ -448,7 +526,7 @@ impl LioCore {
                 _ => &self.persistent_cloud_buf,
             };
             match map
-                .register_and_map_async(
+                .register_and_map_with_full_cloud(
                     RegistrationScan {
                         cloud: cloud_for_reg,
                         imu_transform: init_guess_lidar,
@@ -456,6 +534,7 @@ impl LioCore {
                         scan_id: scan_id as usize,
                         map_only: should_map_only,
                     },
+                    passthrough.as_deref(),
                     ready_for_next,
                     &mut self.eval,
                     &self.active_backend,
@@ -547,7 +626,10 @@ impl LioCore {
             odom_time,
             current_cloud_time,
             imu_buffer,
-            passthrough,
+            // The full scan goes out only on request. Intensity alone keeps it
+            // for the images.
+            passthrough: passthrough
+                .filter(|_| self.config.sync_params.downsample.bypass_output_downsample),
             register_pose,
             ekf_state,
             t_world: self.t_world,
@@ -663,6 +745,11 @@ impl LioCore {
                 config.map_multiresolution,
             ),
         };
+        #[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+        {
+            map.device_intensity =
+                crate::device_intensity::DeviceIntensity::new(&self.active_backend, &self.config);
+        }
         drop(map);
         self.t_world = Isometry3::identity();
         self.t_last_current = Isometry3::identity();
@@ -742,4 +829,9 @@ fn lidar_motion(
     };
     let last_current_lidar = output_to_lidar.inverse() * t_last_current * output_to_lidar;
     (world_lidar, last_current_lidar)
+}
+
+#[cfg(feature = "webgpu")]
+fn milliseconds_since(started: Instant) -> Real {
+    started.elapsed().as_secs_f64() as Real * 1000.0
 }

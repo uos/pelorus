@@ -1,7 +1,7 @@
 //! Bounded CPU distribution pyramid. Each level receives the
 //! same observations exactly once. Only one level contributes a query residual.
 //! Inspired by VoxelMap's geometry-dependent support and MARS's surfel pyramid.
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use core::hash::BuildHasher;
 // Float maths through libm without std. With std the inherent methods take precedence.
 #[allow(unused_imports)]
@@ -10,6 +10,7 @@ use nalgebra::{Isometry3, Matrix3, Point3, Vector3};
 use pelorus_core::sync::{OnceLock, RwLock};
 use pelorus_core::{PointXYZIT, Real};
 
+use crate::intensity::{self, IntensityImage, IntensitySettings};
 use crate::{FxHashMap, FxHashSet, VoxelDistribution};
 
 type Grid = (i32, i32, i32);
@@ -245,6 +246,9 @@ struct Level {
     index: FxHashMap<Grid, u32>,
     keys: Vec<Grid>,
     cells: Vec<Cell>,
+    /// Intensity image of each cell, used at the image level only. Kept apart
+    /// from the cells so finding the images reads little memory.
+    images: Vec<Option<Box<IntensityImage>>>,
     miss: MissCache,
 }
 
@@ -256,6 +260,7 @@ impl Level {
             index: FxHashMap::with_capacity_and_hasher(2 * capacity, Default::default()),
             keys: Vec::with_capacity(capacity),
             cells: Vec::with_capacity(capacity),
+            images: Vec::with_capacity(capacity),
             miss: MissCache::new(),
         }
     }
@@ -272,6 +277,7 @@ impl Level {
         self.index.clear();
         self.keys.clear();
         self.cells.clear();
+        self.images.clear();
         self.miss.clear();
     }
 
@@ -282,6 +288,7 @@ impl Level {
         let slot = slot as usize;
         self.keys.swap_remove(slot);
         self.cells.swap_remove(slot);
+        self.images.swap_remove(slot);
         if slot < self.keys.len() {
             self.index.insert(self.keys[slot], slot as u32);
         }
@@ -355,6 +362,7 @@ impl Level {
                 distribution,
                 neighborhood: OnceLock::new(),
             });
+            self.images.push(None);
         }
     }
 
@@ -368,9 +376,14 @@ impl Level {
         for (slot, key) in self.keys.iter().enumerate() {
             self.index.insert(*key, slot as u32);
         }
+        let metres = Vector3::new(cells.0 as f64, cells.1 as f64, cells.2 as f64)
+            * f64::from(self.resolution);
         for cell in &mut self.cells {
             cell.distribution.mean -= offset;
             cell.neighborhood = OnceLock::new();
+        }
+        for image in self.images.iter_mut().flatten() {
+            image.shift([cells.0, cells.1, cells.2], metres);
         }
         self.miss.clear();
     }
@@ -430,7 +443,12 @@ pub(crate) struct MultiResolutionMap {
     max_thickness: f32,
     /// Normal of the scan plane of a planar lidar, see [`crate::IVoxHashMap::set_planar`].
     planar_up: Option<Vector3<f32>>,
+    /// Intensity images at the level of the map resolution.
+    intensity: Option<IntensitySettings>,
 }
+
+/// The level whose edge is the configured map resolution.
+const IMAGE_LEVEL: usize = 1;
 
 /// Borrowed moments and original grid keys for one level of the map pyramid.
 pub struct DistributionLevel<'a> {
@@ -480,6 +498,115 @@ impl MultiResolutionMap {
             sensitivity,
             max_thickness: resolution * 0.15,
             planar_up: None,
+            intensity: None,
+        }
+    }
+
+    pub fn enable_intensity(&mut self, settings: IntensitySettings) {
+        self.intensity = Some(settings);
+    }
+
+    pub fn intensity_settings(&self) -> Option<&IntensitySettings> {
+        self.intensity.as_ref()
+    }
+
+    pub fn image_resolution(&self) -> f64 {
+        f64::from(self.levels[IMAGE_LEVEL].resolution)
+    }
+
+    /// Whether the image level holds a cell.
+    pub(crate) fn holds_image_cell(&self, cell: &intensity::Cell) -> bool {
+        self.levels[IMAGE_LEVEL]
+            .get(&(cell[0], cell[1], cell[2]))
+            .is_some()
+    }
+
+    /// The observed intensity image of an image-level cell.
+    pub(crate) fn intensity_image(&self, cell: &intensity::Cell) -> Option<&IntensityImage> {
+        let level = &self.levels[IMAGE_LEVEL];
+        let slot = *level.index.get(&(cell[0], cell[1], cell[2]))?;
+        level.images[slot as usize]
+            .as_deref()
+            .filter(|image| image.is_observed())
+    }
+
+    pub fn intensity_image_count(&self) -> usize {
+        self.levels[IMAGE_LEVEL].images.iter().flatten().count()
+    }
+
+    pub fn clear_intensity_images(&mut self) {
+        self.levels[IMAGE_LEVEL].images.fill_with(|| None);
+    }
+
+    /// Feed one scan into the intensity images of the image level. Its distributions
+    /// already hold this scan.
+    pub(crate) fn integrate_intensity(
+        &mut self,
+        points: &[PointXYZIT],
+        transform: &Isometry3<Real>,
+        scan: usize,
+    ) {
+        let Some(settings) = self.intensity else {
+            return;
+        };
+        let transform: Isometry3<f64> = transform.cast();
+        let level = &mut self.levels[IMAGE_LEVEL];
+        let (points, scan_groups) = intensity::group_scan(points, &transform, level.resolution);
+        let resolution = f64::from(level.resolution);
+        // The voxels the map holds, then free pool space for this scan's new images.
+        let groups: Vec<(usize, Grid, core::ops::Range<usize>)> = scan_groups
+            .into_iter()
+            .filter_map(|(cell, range)| {
+                let key = (cell[0], cell[1], cell[2]);
+                let slot = *level.index.get(&key)?;
+                Some((slot as usize, key, range))
+            })
+            .collect();
+        let count = level.images.iter().flatten().count();
+        let new = groups
+            .iter()
+            .filter(|(slot, _, _)| level.images[*slot].is_none())
+            .count();
+        let free = settings.max_images.saturating_sub(count);
+        let mut images = count;
+        if new > free {
+            let mut touched: Vec<usize> = groups.iter().map(|(slot, _, _)| *slot).collect();
+            touched.sort_unstable();
+            let mut ranks: Vec<(f64, intensity::Cell, usize)> =
+                intensity::filter_map_ordered(&level.images, |i, image| {
+                    let image = image.as_ref()?;
+                    touched
+                        .binary_search(&i)
+                        .is_err()
+                        .then(|| (image.eviction_rank(scan), image.cell(), i))
+                });
+            let drop = (new - free).min(ranks.len());
+            if drop > 0 && drop < ranks.len() {
+                ranks.select_nth_unstable_by(drop, intensity::rank_order);
+            }
+            for &(_, _, i) in &ranks[..drop] {
+                level.images[i] = None;
+                images -= 1;
+            }
+        }
+        let mut available = settings.max_images.saturating_sub(images);
+        let mut slots = Vec::with_capacity(groups.len());
+        let mut work = Vec::with_capacity(groups.len());
+        for (slot, key, range) in groups {
+            let image = match level.images[slot].take() {
+                Some(image) => image,
+                None if available > 0 => {
+                    available -= 1;
+                    Box::new(IntensityImage::new([key.0, key.1, key.2]))
+                }
+                None => continue,
+            };
+            slots.push(slot);
+            work.push((image, &points[range]));
+        }
+        intensity::integrate_images(&mut work, &settings, resolution, scan);
+        for (slot, (image, _)) in slots.into_iter().zip(work) {
+            level.images[slot] = Some(image);
         }
     }
 

@@ -69,3 +69,30 @@ uint32_t multiresolution_capacity_impl();
 uint32_t multiresolution_size_impl();
 void get_multiresolution_impl(Point*, uint32_t*);
 void cleanup_multiresolution_impl();
+bool intensity_active_impl();
+void intensity_init_impl(uint32_t max_images, uint32_t side, double pixel_size,
+                         double tolerance);
+uint32_t intensity_upload_impl(cudaStream_t stream, const Point *points,
+                               uint32_t n, ScanNormalization normalization);
+uint32_t intensity_scan_impl(cudaStream_t stream, Point *out,
+                             uint32_t capacity);
+uint32_t intensity_downsample_impl(cudaStream_t stream, double step,
+                                   Pose pose, double inverse,
+                                   IntensityDown *out, uint32_t capacity);
+// Normalize the intensities of the n device points in place, see
+// photometric.cu. Enqueued on stream without waiting.
+void scan_normalize_impl(cudaStream_t stream, Point *points, uint32_t n,
+                         ScanNormalization normalization);
+uint32_t intensity_groups_impl(cudaStream_t stream, Pose pose,
+                               IntensityGroup *out, uint32_t capacity);
+void intensity_apply_impl(cudaStream_t stream, const uint32_t *evicted,
+                          uint32_t n_evicted, const IntensityAssign *assigned,
+                          uint32_t n_assigned);
+uint32_t intensity_take_views_impl(cudaStream_t stream, IntensityView *out,
+                                   uint32_t capacity);
+uint32_t intensity_take_freed_impl(uint32_t *out, uint32_t capacity);
+void intensity_samples_impl(cudaStream_t stream,
+                            const IntensitySample *samples, uint32_t n);
+void intensity_rows_impl(cudaStream_t stream, uint32_t n, Pose pose,
+                         double weight, double huber, IntensityRow *out);
+void intensity_cleanup_impl();
