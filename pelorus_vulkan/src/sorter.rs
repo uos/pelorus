@@ -24,6 +24,12 @@ unsafe extern "C" {
         p_sorter: *mut VrdxSorter,
     ) -> i32;
     pub(crate) fn vrdxDestroySorter(sorter: VrdxSorter);
+    /// Resolves the sort's Vulkan entry points for `device`. Zero on success.
+    pub(crate) fn vrdxLoadFunctions(
+        get_instance_proc_addr: vk::PFN_vkGetInstanceProcAddr,
+        instance: vk::Instance,
+        device: vk::Device,
+    ) -> i32;
     pub(crate) fn vrdxGetSorterKeyValueStorageRequirements(
         sorter: VrdxSorter,
         max_element_count: u32,

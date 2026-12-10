@@ -5,13 +5,15 @@ use nalgebra::Isometry3;
 use pelorus_core::{LioConfig, PointXYZIT};
 use pelorus_localmap::{IntensitySample, PhotometricResidual, ScanNormalization};
 
+/// One per map, so the images sit behind a box and the backends of the
+/// portable build do not size each other.
 pub enum DeviceIntensity {
     #[cfg(feature = "cuda")]
-    Cuda(pelorus_cuda::CudaIntensity),
+    Cuda(Box<pelorus_cuda::CudaIntensity>),
     #[cfg(feature = "vulkan")]
-    Vulkan(pelorus_vulkan::VulkanIntensity),
+    Vulkan(Box<pelorus_vulkan::VulkanIntensity>),
     #[cfg(feature = "metal")]
-    Metal(pelorus_metal::MetalIntensity),
+    Metal(Box<pelorus_metal::MetalIntensity>),
 }
 
 impl DeviceIntensity {
@@ -23,20 +25,16 @@ impl DeviceIntensity {
         let settings = crate::pipeline::intensity_settings(config);
         match backend {
             #[cfg(feature = "cuda")]
-            ActiveBackend::Cuda(stream) => Some(Self::Cuda(pelorus_cuda::CudaIntensity::new(
-                stream,
-                settings,
-                config.map_resolution,
+            ActiveBackend::Cuda(stream) => Some(Self::Cuda(Box::new(
+                pelorus_cuda::CudaIntensity::new(stream, settings, config.map_resolution),
             ))),
             #[cfg(feature = "vulkan")]
-            ActiveBackend::Vulkan(stream) => Some(Self::Vulkan(
+            ActiveBackend::Vulkan(stream) => Some(Self::Vulkan(Box::new(
                 pelorus_vulkan::VulkanIntensity::new(stream, settings, config.map_resolution),
-            )),
+            ))),
             #[cfg(feature = "metal")]
-            ActiveBackend::Metal(stream) => Some(Self::Metal(pelorus_metal::MetalIntensity::new(
-                stream,
-                settings,
-                config.map_resolution,
+            ActiveBackend::Metal(stream) => Some(Self::Metal(Box::new(
+                pelorus_metal::MetalIntensity::new(stream, settings, config.map_resolution),
             ))),
             _ => None,
         }

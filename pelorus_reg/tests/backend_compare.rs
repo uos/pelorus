@@ -106,7 +106,7 @@ fn test_backends() {
     let _lock = METAL_MAP_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(feature = "cuda")]
     let _lock = CUDA_MAP_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-    #[cfg(feature = "vulkan")]
+    #[cfg(all(feature = "vulkan", not(feature = "cuda")))]
     let _lock = VULKAN_MAP_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
 
     let params = ImuParameters::default();
@@ -152,9 +152,9 @@ fn test_backends() {
         (map_resolution / 4.0) as f32,
         pelorus_cuda::NeighborType::Neighbor26,
     );
-    #[cfg(feature = "vulkan")]
+    #[cfg(all(feature = "vulkan", not(feature = "cuda")))]
     let stream = pelorus_vulkan::Stream::new();
-    #[cfg(feature = "vulkan")]
+    #[cfg(all(feature = "vulkan", not(feature = "cuda")))]
     pelorus_vulkan::init_map(
         &stream,
         10000,
@@ -190,7 +190,7 @@ fn test_backends() {
             ActiveBackend::Cuda(stream),
         )
     };
-    #[cfg(feature = "vulkan")]
+    #[cfg(all(feature = "vulkan", not(feature = "cuda")))]
     let (simple_view, complex_view, active_backend) = {
         (
             LocatedBufferView::copy_from_slice_vulkan(&stream, &simple_cloud),
@@ -300,7 +300,7 @@ fn test_backends() {
     pelorus_cuda::cleanup_map();
     #[cfg(feature = "metal")]
     pelorus_metal::cleanup_map();
-    #[cfg(feature = "vulkan")]
+    #[cfg(all(feature = "vulkan", not(feature = "cuda")))]
     pelorus_vulkan::cleanup_map();
 }
 

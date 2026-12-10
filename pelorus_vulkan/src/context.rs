@@ -188,6 +188,21 @@ impl VulkanContext {
             }
         };
 
+        let loaded = unsafe {
+            crate::sorter::vrdxLoadFunctions(
+                entry.static_fn().get_instance_proc_addr,
+                instance.handle(),
+                device.handle(),
+            )
+        };
+        if loaded != 0 {
+            unsafe {
+                device.destroy_device(None);
+                instance.destroy_instance(None);
+            }
+            return Err("the Vulkan driver lacks entry points the radix sort needs".to_string());
+        }
+
         let queue = unsafe { device.get_device_queue(queue_family_index, 0) };
 
         let pool_ci = vk::CommandPoolCreateInfo::default()

@@ -28,9 +28,15 @@ fn main() {
         let sdk = PathBuf::from(sdk);
         build.include(sdk.join("include"));
     }
-    build.compile("vk_radix_sort");
-
-    if pkg_config::probe_library("vulkan").is_err() {
-        println!("cargo:rustc-link-lib=vulkan");
+    // Only the headers. The loader is opened at runtime, so nothing links
+    // against libvulkan.
+    if let Ok(vulkan) = pkg_config::Config::new()
+        .cargo_metadata(false)
+        .probe("vulkan")
+    {
+        for path in vulkan.include_paths {
+            build.include(path);
+        }
     }
+    build.compile("vk_radix_sort");
 }
