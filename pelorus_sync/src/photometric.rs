@@ -83,19 +83,144 @@ fn mask(image: &mut [f32], config: &PhotometricParameters, value: f32) {
     }
 }
 
-/// Inputs and outputs use the point decoder's raw/255 intensity convention.
-/// Preserve scan order until this completes, including invalid point placeholders.
-pub(crate) fn normalize(
+/// An organized image needs exactly one point per pixel.
+fn check_shape(points: usize, config: &PhotometricParameters) -> anyhow::Result<()> {
+    let pixels = config.width * config.height;
+    anyhow::ensure!(
+        !config.organized || points == pixels,
+        "photometric organized image expects {pixels} points, received {points}"
+    );
+    Ok(())
+}
+
+/// Words of the device parameter block header.
+const HEADER_WORDS: usize = 20;
+
+/// The parameter block of the device kernels for `points` points, as 32-bit
+/// words. The header holds, by word: 0 organized, 1 width, 2 height, 3 upper
+/// and 4 lower field of view edge, 5 field of view span, 6 width and 7 height
+/// as floats, 8 intensity scale, 9 and 10 box window radii, 11 high-pass and
+/// 12 low-pass FIR length, 13 mask count, 14 point count, then the start words
+/// of 15 the row offsets, 16 the high-pass and 17 the low-pass FIR and 18 the
+/// masks. Floats are stored by their bits. Row offsets are reduced to
+/// 0..width, masks are clipped to the image as [column start, column end, row
+/// start, row end).
+pub fn device_params(points: usize, config: &PhotometricParameters) -> Vec<u32> {
+    let (width, height) = (config.width, config.height);
+    let offsets = if config.organized { height } else { 0 };
+    let hp_start = HEADER_WORDS + offsets;
+    let lp_start = hp_start + config.high_pass_fir.len();
+    let mask_start = lp_start + config.low_pass_fir.len();
+    let mut words = vec![0u32; mask_start + 4 * config.masks.len()];
+    let header = [
+        u32::from(config.organized),
+        width as u32,
+        height as u32,
+        config.fov_up_deg.to_bits(),
+        config.fov_down_deg.to_bits(),
+        (config.fov_up_deg - config.fov_down_deg).to_bits(),
+        (width as f32).to_bits(),
+        (height as f32).to_bits(),
+        config.intensity_scale.to_bits(),
+        (config.window[0] / 2) as u32,
+        (config.window[1] / 2) as u32,
+        config.high_pass_fir.len() as u32,
+        config.low_pass_fir.len() as u32,
+        config.masks.len() as u32,
+        points as u32,
+        HEADER_WORDS as u32,
+        hp_start as u32,
+        lp_start as u32,
+        mask_start as u32,
+        0,
+    ];
+    words[..HEADER_WORDS].copy_from_slice(&header);
+    for row in 0..offsets {
+        let offset = i64::from(config.offset_lut.get(row).copied().unwrap_or(0));
+        words[HEADER_WORDS + row] = offset.rem_euclid(width as i64) as u32;
+    }
+    for (word, value) in words[hp_start..]
+        .iter_mut()
+        .zip(config.high_pass_fir.iter().chain(&config.low_pass_fir))
+    {
+        *word = value.to_bits();
+    }
+    for (i, &[x, y, w, h]) in config.masks.iter().enumerate() {
+        words[mask_start + 4 * i..mask_start + 4 * i + 4].copy_from_slice(&[
+            x.min(width) as u32,
+            x.saturating_add(w).min(width) as u32,
+            y.min(height) as u32,
+            y.saturating_add(h).min(height) as u32,
+        ]);
+    }
+    words
+}
+
+/// Normalizes on the first available GPU backend in the order CUDA, Metal,
+/// Vulkan, the order of the downsample. Returns false without a backend, then
+/// the points are unchanged.
+#[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+pub(crate) fn normalize_on_backend(
     points: &mut [PointXYZIT],
     config: &PhotometricParameters,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
+    check_shape(points.len(), config)?;
+    if points.is_empty() {
+        return Ok(true);
+    }
+    let params = device_params(points.len(), config);
+    let mut intensities = vec![0.0f32; points.len()];
+    let mut done = false;
+    #[cfg(feature = "cuda")]
+    {
+        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !done && *AVAILABLE.get_or_init(pelorus_cuda::is_available) {
+            done = crate::CUDA_DOWNSAMPLE_STREAM.with(|stream| {
+                pelorus_cuda::photometric_normalize_cuda(stream, points, &params, &mut intensities)
+            });
+        }
+    }
+    #[cfg(feature = "metal")]
+    {
+        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !done && *AVAILABLE.get_or_init(pelorus_metal::is_available) {
+            done = crate::METAL_DOWNSAMPLE_STREAM.with(|stream| {
+                pelorus_metal::photometric_normalize_metal(
+                    stream,
+                    points,
+                    &params,
+                    &mut intensities,
+                )
+            });
+        }
+    }
+    #[cfg(feature = "vulkan")]
+    {
+        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !done && *AVAILABLE.get_or_init(pelorus_vulkan::is_available) {
+            done = crate::VULKAN_DOWNSAMPLE_STREAM.with(|stream| {
+                pelorus_vulkan::photometric_normalize_vulkan(
+                    stream,
+                    points,
+                    &params,
+                    &mut intensities,
+                )
+            });
+        }
+    }
+    if done {
+        for (point, intensity) in points.iter_mut().zip(intensities) {
+            point.intensity = intensity;
+        }
+    }
+    Ok(done)
+}
+
+/// Inputs and outputs use the point decoder's raw/255 intensity convention.
+/// Preserve scan order until this completes, including invalid point placeholders.
+pub fn normalize(points: &mut [PointXYZIT], config: &PhotometricParameters) -> anyhow::Result<()> {
     let (width, height) = (config.width, config.height);
-    anyhow::ensure!(
-        !config.organized || points.len() == width * height,
-        "photometric organized image expects {} points, received {}",
-        width * height,
-        points.len()
-    );
+    check_shape(points.len(), config)?;
     let mut image = vec![0.0; width * height];
     let mut indices = Vec::with_capacity(points.len());
     for (index, point) in points.iter().enumerate() {
@@ -165,7 +290,6 @@ mod tests {
 
     fn config() -> PhotometricParameters {
         PhotometricParameters {
-            enabled: true,
             organized: true,
             width: 3,
             height: 1,
@@ -220,6 +344,187 @@ mod tests {
         for (point, expected) in points.iter().zip(expected) {
             assert!((point.intensity * 255.0 - expected).abs() < 1e-4);
         }
+    }
+
+    /// A 64-beam spinning scan of a room with a ground plane, in scan order
+    /// with one row per beam. Beams have their own gain, which the FIR filters
+    /// remove. Some returns are missing and some point outside the field of
+    /// view.
+    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+    fn synthetic_scan(columns: usize) -> Vec<PointXYZIT> {
+        let mut points = Vec::with_capacity(64 * columns);
+        for ring in 0..64 {
+            let elevation = (52.0 - ring as f32 * 104.0 / 63.0).to_radians();
+            let gain = 1.0 + 0.3 * ((ring % 4) as f32 - 1.5) / 1.5;
+            for column in 0..columns {
+                let index = ring * columns + column;
+                let azimuth = column as f32 / columns as f32 * core::f32::consts::TAU
+                    - core::f32::consts::PI
+                    + 0.001 * ((index * 7919) % 13) as f32;
+                let (sin_e, cos_e) = libm::sincosf(elevation);
+                let (sin_a, cos_a) = libm::sincosf(azimuth);
+                let wall = 8.0 / cos_a.abs().max(sin_a.abs() * 1.6);
+                let ground = if sin_e < 0.0 { 1.6 / -sin_e } else { f32::MAX };
+                let range = wall.min(ground) / cos_e.max(0.05);
+                let range = range.min(60.0) * (1.0 + 0.01 * libm::sinf(index as f32));
+                let mut point = PointXYZIT {
+                    x: range * cos_e * cos_a,
+                    y: range * cos_e * sin_a,
+                    z: range * sin_e,
+                    timestamp: index as f32 * 1e-6,
+                    intensity: gain
+                        * (40.0
+                            + 30.0 * libm::sinf(azimuth * 7.0)
+                            + 15.0 * libm::cosf(range * 3.0)
+                            + if index % 211 < 5 { 600.0 } else { 0.0 })
+                        / 255.0,
+                };
+                if index.is_multiple_of(97) {
+                    point = PointXYZIT {
+                        x: f32::NAN,
+                        y: f32::NAN,
+                        z: f32::NAN,
+                        intensity: 0.0,
+                        timestamp: f32::NAN,
+                    };
+                } else if index.is_multiple_of(101) {
+                    point.intensity = 0.0;
+                } else if index.is_multiple_of(389) {
+                    point.z = range * 4.0;
+                }
+                points.push(point);
+            }
+        }
+        points
+    }
+
+    fn filters(parameters: &mut PhotometricParameters) {
+        parameters.high_pass_fir = vec![-0.25, 0.5, -0.25];
+        parameters.low_pass_fir = vec![0.1, 0.2, 0.4, 0.2, 0.1];
+        parameters.masks = vec![[10, 5, 20, 8], [300, 60, 100, 100]];
+        parameters.window = [31, 7];
+    }
+
+    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+    fn unorganized() -> PhotometricParameters {
+        let mut parameters = config();
+        parameters.organized = false;
+        parameters.width = 360;
+        parameters.height = 64;
+        parameters.fov_up_deg = 53.0;
+        parameters.fov_down_deg = -53.0;
+        parameters.intensity_scale = 1.3;
+        filters(&mut parameters);
+        parameters
+    }
+
+    fn organized() -> PhotometricParameters {
+        let mut parameters = config();
+        parameters.width = 512;
+        parameters.height = 64;
+        parameters.offset_lut = (0..64)
+            .map(|row| (row % 4) * 3 - 4 + 512 * (row % 3 - 1))
+            .collect();
+        filters(&mut parameters);
+        parameters
+    }
+
+    #[test]
+    fn device_params_layout() {
+        let parameters = organized();
+        let words = device_params(64 * 512, &parameters);
+        assert_eq!(words[1], 512);
+        assert_eq!(words[14], 64 * 512);
+        assert_eq!(
+            words[words[15] as usize + 1],
+            (-1i32 - 512).rem_euclid(512) as u32
+        );
+        assert_eq!(f32::from_bits(words[words[17] as usize + 2]), 0.4);
+        let masks = words[18] as usize;
+        assert_eq!(words[masks + 4..masks + 8], [300, 400, 60, 64]);
+    }
+
+    /// Runs the backend and the CPU on the same scan. None without a device.
+    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+    fn backend_and_cpu(
+        points: &[PointXYZIT],
+        parameters: &PhotometricParameters,
+    ) -> Option<(Vec<f32>, Vec<f32>)> {
+        let mut device = points.to_vec();
+        if !normalize_on_backend(&mut device, parameters).unwrap() {
+            std::eprintln!("no GPU backend available, skipping");
+            return None;
+        }
+        let mut cpu = points.to_vec();
+        normalize(&mut cpu, parameters).unwrap();
+        Some((
+            device.iter().map(|p| p.intensity).collect(),
+            cpu.iter().map(|p| p.intensity).collect(),
+        ))
+    }
+
+    /// CUDA and Vulkan match the CPU bit for bit. Metal sums the box windows
+    /// in a different order, so it matches within a tight tolerance.
+    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+    fn assert_backend_matches(points: &[PointXYZIT], parameters: &PhotometricParameters) {
+        let Some((device, cpu)) = backend_and_cpu(points, parameters) else {
+            return;
+        };
+        let valid = cpu.iter().filter(|v| **v >= 0.0).count();
+        assert!(valid > points.len() / 2, "only {valid} points have a pixel");
+        let differing: Vec<_> = device
+            .iter()
+            .zip(&cpu)
+            .enumerate()
+            .filter(|(_, (a, b))| a.to_bits() != b.to_bits())
+            .collect();
+        if cfg!(any(feature = "cuda", feature = "vulkan")) {
+            assert!(
+                differing.is_empty(),
+                "{} of {} intensities differ, first {:?}",
+                differing.len(),
+                cpu.len(),
+                &differing[..differing.len().min(8)]
+            );
+        } else {
+            let largest = differing
+                .iter()
+                .map(|(_, (a, b))| (**a - **b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(largest <= 5e-5, "intensities differ by up to {largest}");
+            assert!(
+                device
+                    .iter()
+                    .zip(&cpu)
+                    .all(|(a, b)| (*a < 0.0) == (*b < 0.0))
+            );
+        }
+    }
+
+    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+    #[test]
+    fn backend_matches_cpu_unorganized() {
+        let mut parameters = unorganized();
+        assert_backend_matches(&synthetic_scan(600), &parameters);
+        parameters.high_pass_fir.clear();
+        parameters.masks.clear();
+        assert_backend_matches(&synthetic_scan(600), &parameters);
+    }
+
+    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+    #[test]
+    fn backend_matches_cpu_organized() {
+        let mut parameters = organized();
+        assert_backend_matches(&synthetic_scan(512), &parameters);
+        parameters.offset_lut.clear();
+        parameters.window = [5, 1];
+        assert_backend_matches(&synthetic_scan(512), &parameters);
+    }
+
+    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+    #[test]
+    fn backend_rejects_organized_shape_mismatch() {
+        assert!(normalize_on_backend(&mut synthetic_scan(100), &organized()).is_err());
     }
 
     #[test]
