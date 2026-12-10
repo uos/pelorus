@@ -334,3 +334,94 @@ jobs:
               --include=cmake_install.cmake build/ament-glim
             echo "GLIM absent, node configures without the plugin"
           fi
+
+  # The release builds, run with the release scripts on the release images.
+  # Their packages are discarded, only the build has to succeed.
+  release-debs:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: docker.io/stelzo/ubuntu-dev:lyrical-cu13-4
+            repo: resolute
+          - image: docker.io/stelzo/ubuntu-dev:noble-cu12-6
+            repo: noble
+          - image: docker.io/stelzo/ubuntu-dev:jammy-cu12-6
+            repo: jammy
+    runs-on: ubuntu-dev-resolute
+    container:
+      image: ${{ matrix.image }}
+    env:
+      CUDA_HOME: /usr/local/cuda
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        env:
+          ARCH: amd64
+        run: bash scripts/release/rawlibs.bash
+      - name: Check packages
+        run: |
+          set -euo pipefail
+          ls -l dist/amd64
+          for name in libpelorus libpelorus-dev pelorus libpelorus-vulkan pelorus-cuda12-6; do
+            ls dist/amd64/${name}_*.deb
+          done
+      - name: Upload
+        uses: actions/upload-artifact@v3
+        with:
+          name: ci-rawlibs-${{ matrix.repo }}
+          path: dist/
+
+  release-ros-debs:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: docker.io/stelzo/ubuntu-dev:lyrical-cu13-4
+          - image: docker.io/stelzo/ubuntu-dev:jazzy-cu12-6
+          - image: docker.io/stelzo/ubuntu-dev:humble-cu12-6
+    runs-on: ubuntu-dev-resolute
+    container:
+      image: ${{ matrix.image }}
+    env:
+      CUDA_HOME: /usr/local/cuda
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: bash scripts/release/ros-debs.bash
+      - name: Check packages
+        run: |
+          set -euo pipefail
+          ls -l *.deb
+          ls ros-*-pelorus_*.deb ros-*-pelorus-vulkan_*.deb
+
+  release-glim:
+    needs:
+      - release-debs
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: docker.io/stelzo/ubuntu-dev:glim-noble
+            repo: noble
+          - image: docker.io/stelzo/ubuntu-dev:glim-jammy
+            repo: jammy
+    runs-on: ubuntu-dev-resolute
+    container:
+      image: ${{ matrix.image }}
+    env:
+      ARCH: amd64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download libpelorus
+        uses: actions/download-artifact@v3
+        with:
+          name: ci-rawlibs-${{ matrix.repo }}
+          path: deb-artifacts
+      - name: Install libpelorus and build
+        run: bash scripts/release/glim.bash
+      - name: Check packages
+        run: |
+          set -euo pipefail
+          ls -l dist/amd64
+          ls dist/amd64/libpelorus_glim_odometry_*.deb dist/amd64/libpelorus_glim_odometry-vulkan_*.deb

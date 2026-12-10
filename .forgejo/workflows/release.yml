@@ -184,8 +184,8 @@ jobs:
           path: |
             dist/*
 
-  # glibc wheels for PyPI. Jammy pins glibc 2.35, so maturin tags them
-  # manylinux_2_35, which covers Ubuntu 22.04+, Debian 12+ and JetPack 6. A
+  # glibc wheels for PyPI. Jammy has glibc 2.35, so maturin tags them
+  # manylinux_2_35 or lower, which covers Ubuntu 22.04+, Debian 12+ and JetPack 6. A
   # newer image would raise that floor, and on the resolute runner maturin
   # knows no manylinux policy for its glibc and falls back to `linux_*`, which
   # PyPI rejects.

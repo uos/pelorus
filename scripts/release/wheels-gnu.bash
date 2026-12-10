@@ -2,7 +2,7 @@
 # Release build step, run by .forgejo/workflows/release.yml from the repository root.
 #
 # Builds the glibc Linux wheels with CUDA, Vulkan and CPU backends. Built on
-# jammy, maturin tags them manylinux_2_35, which covers Ubuntu 22.04 and newer,
+# jammy with glibc 2.35, maturin tags them manylinux_2_35 or lower, which covers Ubuntu 22.04 and newer,
 # Debian 12 and newer, and JetPack 6. maturin calls patchelf to bundle libraries
 # outside the manylinux policy, such as libgcc_s, into the wheel.
 set -euo pipefail
