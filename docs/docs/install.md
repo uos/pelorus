@@ -2,7 +2,7 @@
 
 ## Ubuntu packages
 
-Install Pelorus from the [steado PPA](https://ppa.steado.tech/) for your Ubuntu LTS version and receive updates automatically. Linux packages are available in CPU and GPU variants. The GPU build selects CUDA, Vulkan, or CPU at runtime. CUDA uses the installed NVIDIA driver when available. Vulkan requires a compatible driver for your GPU.
+Install Pelorus from the [steado PPA](https://ppa.steado.tech/) for your Ubuntu LTS version and receive updates automatically. The Linux packages carry CUDA and Vulkan and run on any machine. Pelorus picks the backend at startup and uses the CPU when no GPU driver is installed, see [GPU drivers](#gpu-drivers).
 
 ??? note "Set up the PPA"
 
@@ -22,9 +22,6 @@ Install Pelorus from the [steado PPA](https://ppa.steado.tech/) for your Ubuntu 
 
     ~~~sh
     sudo apt install ros-$ROS_DISTRO-pelorus
-
-    # or with GPU support
-    sudo apt install ros-$ROS_DISTRO-pelorus-gpu
     ~~~
 
 === "CLI and C library"
@@ -32,24 +29,26 @@ Install Pelorus from the [steado PPA](https://ppa.steado.tech/) for your Ubuntu 
     ~~~sh
     sudo apt install pelorus
 
-    # or with GPU support
-    sudo apt install pelorus-gpu libpelorus-gpu
+    # the C library and its headers
+    sudo apt install libpelorus-dev
     ~~~
 
 === "GLIM plugin"
 
-    ~~~sh
-    sudo apt install pelorus-glim-odometry
+    Available for Ubuntu 22.04 and 24.04.
 
-    # or with GPU support
-    sudo apt install libpelorus-glim-odometry-gpu
+    ~~~sh
+    sudo apt install libpelorus_glim_odometry
     ~~~
 
 ## PyPI
 
 Two packages are published on PyPI, and which one you want depends on what you
 are doing. `pelorus` is the library you import. `pelorus-cli` carries the
-`pelorus` executable. The GPU wheel index carries both packages for Linux amd64 and arm64.
+`pelorus` executable. The glibc wheels for Linux amd64 and arm64 carry CUDA
+and Vulkan like the Ubuntu packages and need glibc 2.35 or newer, as on Ubuntu
+22.04, Debian 12 and JetPack 6. The macOS wheels carry Metal. The musl and armv7
+wheels run on the CPU.
 
 We recommend `uv`:
 
@@ -65,9 +64,6 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 
     ~~~sh
     uv tool install "pelorus-cli[rerun]"
-
-    # or with GPU support
-    uv tool install "pelorus-cli[rerun]" --extra-index-url https://ppa.steado.tech/whl/gpu/
     ~~~
 
 === "The Python library"
@@ -79,9 +75,6 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
     ~~~sh
     uv venv
     uv pip install "pelorus[all]"
-
-    # or with GPU support
-    uv pip install "pelorus[all]" --extra-index-url https://ppa.steado.tech/whl/gpu/
 
     # without uv
     pip install "pelorus[all]"
@@ -104,8 +97,8 @@ brew install uos/tools/pelorus
 ## Arch Linux
 
 The [`pelorus-bin`](https://aur.archlinux.org/packages/pelorus-bin) package on
-the AUR installs the CPU build of the CLI and the C library for x86_64 and
-aarch64. Install it with an AUR helper of your choice.
+the AUR installs the CLI and the C library for x86_64 and aarch64, the same
+build as the Ubuntu packages. Install it with an AUR helper of your choice.
 
 ```sh
 yay -S pelorus-bin
@@ -119,9 +112,8 @@ where the platform offers both.
 
 | Archive | Contents |
 | --- | --- |
-| `pelorus-<version>-linux-<series>-<arch>` | CLI and C library for Ubuntu `resolute`, `noble` or `jammy` |
-| `pelorus-<version>-linux-<series>-<arch>-gpu` | CLI and C library with CUDA and Vulkan |
-| `pelorus-<version>-linux-musl-<arch>` | Statically linked CLI for any Linux distribution |
+| `pelorus-<version>-linux-<series>-<arch>` | CLI and C library with CUDA and Vulkan for Ubuntu `resolute`, `noble` or `jammy` |
+| `pelorus-<version>-linux-musl-<arch>` | Statically linked CLI for any Linux distribution, CPU only |
 | `pelorus-<version>-linux-musl-dds-<arch>` | Static CLI that runs as a ROS 2 node over DDS |
 | `pelorus-<version>-linux-musl-hiroz-<arch>` | Static CLI that talks to ROS 2 over Zenoh without a ROS installation, see [standalone](standalone.md) |
 | `pelorus-<version>-macos-arm64` | CLI, C library, headers and CMake files for Apple Silicon with Metal |
@@ -130,22 +122,25 @@ where the platform offers both.
 The musl and macOS archives are mirrored at
 [ppa.steado.tech/bin](https://ppa.steado.tech/bin/).
 
-## Vulkan from source
+## GPU drivers
 
-Linux GPU wheels and archives need the system Vulkan loader. For Vulkan acceleration, install the Vulkan driver for your GPU as well.
+The Linux packages, wheels and glibc archives bring their own CUDA runtime and load the GPU drivers when Pelorus starts. They need no CUDA toolkit and no Vulkan package to install or run. Which backend registration uses depends on the drivers installed on the machine:
+
+| Installed | Backend |
+| --- | --- |
+| NVIDIA driver | CUDA |
+| Vulkan loader and a Vulkan driver for the GPU | Vulkan |
+| Neither | CPU |
+
+`parallelism.backend` in the configuration picks a backend by name instead. A named backend whose driver is missing stops Pelorus with an error.
+
+CUDA needs the NVIDIA driver 580 or newer for the Ubuntu 26.04 packages and 525 or newer for 22.04 and 24.04. Check the installed driver with `nvidia-smi`.
+
+For Vulkan, install the loader and the driver for your GPU:
 
 ```sh
-sudo apt update
 sudo apt install libvulkan1 vulkan-tools
 ```
-
-When building Pelorus from source, install the development packages as well:
-
-```sh
-sudo apt install build-essential pkg-config libshaderc-dev libvulkan-dev libvulkan1 vulkan-tools
-```
-
-Then install a GPU driver:
 
 - **NVIDIA.** Install the `libnvidia-gl-<branch>` package matching your installed driver. Despite the name, this package contains the Vulkan ICD, which is the vendor driver the loader uses. Compute-only installations often lack it. Check your driver branch and the available package versions first, and do not copy a version number from elsewhere:
 
@@ -158,7 +153,7 @@ Then install a GPU driver:
 
 - **AMD and Intel.** Install `mesa-vulkan-drivers`.
 
-### Verifying
+Check which device Vulkan sees:
 
 ```sh
 vulkaninfo --summary
@@ -167,3 +162,11 @@ vulkaninfo --summary
 Under `Devices`, check that `deviceName` names your intended GPU and that `deviceType` is a discrete or integrated GPU. Pelorus requires Vulkan 1.2 or newer.
 
 If the only device is `llvmpipe` with `PHYSICAL_DEVICE_TYPE_CPU`, Vulkan is running through Mesa's Lavapipe software implementation. Pelorus skips such devices and runs on its CPU backend instead, which is much faster than a GPU emulated on the CPU.
+
+### Building from source
+
+Building the GPU features needs the CUDA toolkit for `cuda` and the Vulkan headers and shader compiler for `vulkan`:
+
+```sh
+sudo apt install build-essential pkg-config libshaderc-dev libvulkan-dev
+```

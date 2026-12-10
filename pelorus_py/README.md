@@ -12,9 +12,10 @@ pip install maturin
 maturin develop --release
 ```
 
-Select at most one GPU backend when building:
+The default build runs on the CPU. Add GPU backends when building:
 
 ```bash
+maturin develop --release --features gpu      # CUDA and Vulkan, picked at runtime
 maturin develop --release --features cuda
 maturin develop --release --features vulkan
 maturin develop --release --features metal

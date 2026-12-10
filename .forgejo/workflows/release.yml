@@ -74,43 +74,10 @@ jobs:
           rustc --version
           ./scripts/api-regression-tests.bash
 
+  # Linux builds carry CUDA and Vulkan and fall back to the CPU at runtime.
+  # NVIDIA publishes Ubuntu 26.04 images only for CUDA 13.3 and newer, so
+  # resolute and Lyrical get 13.4.
   rawlibs:
-    needs:
-      - sanity
-      - examples-regression
-    strategy:
-      matrix:
-        include:
-          - image: docker.io/stelzo/ubuntu-dev:resolute
-            arch: amd64
-            repo: resolute
-            runner: ubuntu-latest
-          - image: docker.io/stelzo/ubuntu-dev:noble
-            arch: amd64
-            repo: noble
-            runner: ubuntu-latest
-          - image: docker.io/stelzo/ubuntu-dev:jammy
-            arch: amd64
-            repo: jammy
-            runner: ubuntu-latest
-    runs-on: ${{ matrix.runner }}
-    container:
-      image: ${{ matrix.image }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build
-        env:
-          IMAGE: ${{ matrix.image }}
-          ARCH: ${{ matrix.arch }}
-        run: bash scripts/release/rawlibs.bash
-
-      - name: Upload
-        uses: actions/upload-artifact@v3
-        with:
-          name: artifacts-rawlibs-${{ matrix.repo }}
-          path: dist/
-
-  rawlibs-gpu:
     needs:
       - sanity
       - examples-regression
@@ -139,12 +106,12 @@ jobs:
       - name: Build
         env:
           ARCH: ${{ matrix.arch }}
-        run: bash scripts/release/rawlibs-gpu.bash
+        run: bash scripts/release/rawlibs.bash
 
       - name: Upload
         uses: actions/upload-artifact@v3
         with:
-          name: artifacts-rawlibs-${{ matrix.repo }}-gpu
+          name: artifacts-rawlibs-${{ matrix.repo }}
           path: dist/
 
   ros-debs:
@@ -154,38 +121,6 @@ jobs:
     strategy:
       matrix:
         include:
-          - image: docker.io/stelzo/ubuntu-dev:lyrical
-            repo: resolute
-            runner: ubuntu-latest
-          - image: docker.io/stelzo/ubuntu-dev:jazzy
-            repo: noble
-            runner: ubuntu-latest
-          - image: docker.io/stelzo/ubuntu-dev:humble
-            repo: jammy
-            runner: ubuntu-latest
-    runs-on: ${{ matrix.runner }}
-    container:
-      image: ${{ matrix.image }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build
-        run: bash scripts/release/ros-debs.bash
-
-      - name: Upload deb
-        uses: actions/upload-artifact@v3
-        with:
-          name: artifacts-ros-debs-${{ matrix.repo }}
-          path: |
-            *.deb
-
-  ros-debs-gpu:
-    needs:
-      - sanity
-      - examples-regression
-    strategy:
-      matrix:
-        include:
-          # NVIDIA publishes Ubuntu 26.04 images only for CUDA 13.3 and newer, so Lyrical gets 13.4.
           - image: docker.io/stelzo/ubuntu-dev:lyrical-cu13-4
             repo: resolute
             runner: ubuntu-latest
@@ -203,12 +138,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build
-        run: bash scripts/release/ros-debs-gpu.bash
+        run: bash scripts/release/ros-debs.bash
 
       - name: Upload deb
         uses: actions/upload-artifact@v3
         with:
-          name: artifacts-ros-debs-${{ matrix.repo }}-gpu
+          name: artifacts-ros-debs-${{ matrix.repo }}
           path: |
             *.deb
 
@@ -249,14 +184,19 @@ jobs:
           path: |
             dist/*
 
-  wheels-gpu:
+  # glibc wheels for PyPI. Jammy pins glibc 2.35, so maturin tags them
+  # manylinux_2_35, which covers Ubuntu 22.04+, Debian 12+ and JetPack 6. A
+  # newer image would raise that floor, and on the resolute runner maturin
+  # knows no manylinux policy for its glibc and falls back to `linux_*`, which
+  # PyPI rejects.
+  wheels-gnu:
     needs:
       - sanity
       - examples-regression
     strategy:
       matrix:
         include:
-          - image: docker.io/stelzo/ubuntu-dev:noble-cu12-6
+          - image: docker.io/stelzo/ubuntu-dev:jammy-cu12-6
             target: x86_64-unknown-linux-gnu
             runner: ubuntu-latest
     runs-on: ${{ matrix.runner }}
@@ -267,71 +207,19 @@ jobs:
       TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
-      - name: Build GPU wheels
-        run: bash scripts/release/wheels-gpu.bash
+      - name: Build wheels
+        run: bash scripts/release/wheels-gnu.bash
 
       - name: Upload wheels
         uses: actions/upload-artifact@v3
         with:
-          name: wheels-gpu
+          name: wheels
           path: target/wheels
 
   rawlibs-arm64:
     needs:
       - sanity
       - examples-regression
-    strategy:
-      matrix:
-        include:
-          - image: docker.io/stelzo/ubuntu-dev:resolute
-            arch: arm64
-            repo: resolute
-            runner: ubuntu-latest-arm
-          - image: docker.io/stelzo/ubuntu-dev:noble
-            arch: arm64
-            repo: noble
-            runner: ubuntu-latest-arm
-          - image: docker.io/stelzo/ubuntu-dev:jammy
-            repo: jammy
-            arch: arm64
-            runner: ubuntu-latest-arm
-    runs-on: ${{ matrix.runner }}
-    container:
-      image: ${{ matrix.image }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build
-        env:
-          IMAGE: ${{ matrix.image }}
-          ARCH: ${{ matrix.arch }}
-        run: bash scripts/release/rawlibs.bash
-
-      - name: Upload
-        uses: actions/upload-artifact@v3
-        with:
-          name: artifacts-rawlibs-${{ matrix.repo }}
-          path: dist/
-
-  clean-1:
-    if: always()
-    needs:
-      - rawlibs-arm64
-    strategy:
-      matrix:
-        include:
-          - runner: macos-latest
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - name: Docker clean
-        run: |
-          docker system prune -af --volumes
-          docker builder prune -af
-
-  rawlibs-gpu-arm64:
-    needs:
-      - sanity
-      - examples-regression
-      - clean-1
     strategy:
       matrix:
         include:
@@ -357,18 +245,18 @@ jobs:
       - name: Build
         env:
           ARCH: ${{ matrix.arch }}
-        run: bash scripts/release/rawlibs-gpu.bash
+        run: bash scripts/release/rawlibs.bash
 
       - name: Upload
         uses: actions/upload-artifact@v3
         with:
-          name: artifacts-rawlibs-${{ matrix.repo }}-gpu
+          name: artifacts-rawlibs-${{ matrix.repo }}
           path: dist/
 
-  clean-2:
+  clean-1:
     if: always()
     needs:
-      - rawlibs-gpu-arm64
+      - rawlibs-arm64
     strategy:
       matrix:
         include:
@@ -384,58 +272,10 @@ jobs:
     needs:
       - sanity
       - examples-regression
-      - clean-2
+      - clean-1
     strategy:
       matrix:
         include:
-          - image: docker.io/stelzo/ubuntu-dev:lyrical
-            repo: resolute
-            runner: ubuntu-latest-arm
-          - image: docker.io/stelzo/ubuntu-dev:jazzy
-            repo: noble
-            runner: ubuntu-latest-arm
-          - image: docker.io/stelzo/ubuntu-dev:humble
-            repo: jammy
-            runner: ubuntu-latest-arm
-    runs-on: ${{ matrix.runner }}
-    container:
-      image: ${{ matrix.image }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build
-        run: bash scripts/release/ros-debs.bash
-
-      - name: Upload deb
-        uses: actions/upload-artifact@v3
-        with:
-          name: artifacts-ros-debs-${{ matrix.repo }}
-          path: |
-            *.deb
-
-  clean-4:
-    if: always()
-    needs:
-      - ros-debs-arm64
-    strategy:
-      matrix:
-        include:
-          - runner: macos-latest
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - name: Docker clean
-        run: |
-          docker system prune -af --volumes
-          docker builder prune -af
-
-  ros-debs-gpu-arm64:
-    needs:
-      - sanity
-      - examples-regression
-      - clean-4
-    strategy:
-      matrix:
-        include:
-          # NVIDIA publishes Ubuntu 26.04 images only for CUDA 13.3 and newer, so Lyrical gets 13.4.
           - image: docker.io/stelzo/ubuntu-dev:lyrical-cu13-4
             repo: resolute
             runner: ubuntu-latest-arm
@@ -453,19 +293,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build
-        run: bash scripts/release/ros-debs-gpu.bash
+        run: bash scripts/release/ros-debs.bash
 
       - name: Upload deb
         uses: actions/upload-artifact@v3
         with:
-          name: artifacts-ros-debs-${{ matrix.repo }}-gpu
+          name: artifacts-ros-debs-${{ matrix.repo }}
           path: |
             *.deb
 
-  clean-5:
+  clean-2:
     if: always()
     needs:
-      - ros-debs-gpu-arm64
+      - ros-debs-arm64
     strategy:
       matrix:
         include:
@@ -483,7 +323,7 @@ jobs:
       - examples-regression
       - rawlibs
       - rawlibs-arm64
-      - clean-5
+      - clean-2
     strategy:
       matrix:
         include:
@@ -517,15 +357,15 @@ jobs:
           path: |
             dist/*
 
-  wheels-gpu-arm64:
+  wheels-gnu-arm64:
     needs:
       - sanity
       - examples-regression
-      - clean-7
+      - clean-3
     strategy:
       matrix:
         include:
-          - image: docker.io/stelzo/ubuntu-dev:noble-cu12-6
+          - image: docker.io/stelzo/ubuntu-dev:jammy-cu12-6
             target: aarch64-unknown-linux-gnu
             runner: ubuntu-latest-arm
     runs-on: ${{ matrix.runner }}
@@ -536,16 +376,16 @@ jobs:
       TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
-      - name: Build GPU wheels
-        run: bash scripts/release/wheels-gpu.bash
+      - name: Build wheels
+        run: bash scripts/release/wheels-gnu.bash
 
       - name: Upload wheels
         uses: actions/upload-artifact@v3
         with:
-          name: wheels-gpu
+          name: wheels
           path: target/wheels
 
-  clean-7:
+  clean-3:
     if: always()
     needs:
       - glim-arm64
@@ -667,9 +507,6 @@ jobs:
           - target: aarch64-apple-darwin # MacOS Apple Silicon
             runner: macos-latest
             zig: "no"
-          - target: x86_64-unknown-linux-gnu # x64 gnu
-            runner: ubuntu-dev-resolute
-            zig: "yes"
           - target: x86_64-unknown-linux-musl # musl manylinux x64
             runner: ubuntu-dev-resolute
             zig: "yes"
@@ -755,71 +592,19 @@ jobs:
           name: wheels
           path: target/wheels
 
-  wheels-aarch64-gnu:
-    # Split out of `wheels` because this target needs both a native arm64 build
-    # (zig cannot link aarch64, see the note there) and a pinned glibc floor.
-    # Built natively on the resolute arm runner the wheel came out tagged
-    # `linux_aarch64`: that runner's glibc is newer than any manylinux policy
-    # maturin knows, so it gave up on a manylinux tag, and PyPI rejects
-    # `linux_*` outright. Jammy pins glibc 2.35 -> manylinux_2_35_aarch64, which
-    # still covers Ubuntu 22.04+ / Debian 12+ / JetPack 6. The
-    # arm-runner-plus-container shape is the same one `wheels-gpu` uses to
-    # build this target with maturin.
-    needs:
-      - sanity
-      - examples-regression
-    runs-on: ubuntu-latest-arm
-    container:
-      image: docker.io/stelzo/ubuntu-dev:jammy
-    env:
-      TARGET: aarch64-unknown-linux-gnu
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build wheels
-        run: |
-          set -euo pipefail
-          ulimit -n 65536
-          # maturin shells out to patchelf when it bundles libgcc_s into the
-          # pelorus_py wheel
-          apt-get update -y
-          apt-get install -y patchelf
-          rustup self update
-          rustup toolchain uninstall stable
-          rustup toolchain install stable
-          rustup default stable
-          rustc --version
-          rustup target add "$TARGET"
-
-          # for ring
-          export CFLAGS_aarch64_unknown_linux_gnu="-D__ARM_ARCH=8"
-
-          maturin build --manifest-path pelorus_cli/Cargo.toml --release --target-dir wheels --features rerun --target "$TARGET"
-          maturin build --manifest-path pelorus_py/Cargo.toml --release --target-dir wheels --target "$TARGET"
-
-      - name: Upload wheels
-        uses: actions/upload-artifact@v3
-        with:
-          name: wheels
-          path: target/wheels
-
   tarball:
     needs:
       - cli-musl
       - macos
       - wheels
-      - wheels-aarch64-gnu
       - rawlibs
-      - rawlibs-gpu
       - ros-debs
-      - ros-debs-gpu
       - glim
-      - wheels-gpu
+      - wheels-gnu
       - rawlibs-arm64
-      - rawlibs-gpu-arm64
       - ros-debs-arm64
-      - ros-debs-gpu-arm64
       - glim-arm64
-      - wheels-gpu-arm64
+      - wheels-gnu-arm64
     runs-on: ubuntu-dev-resolute
     steps:
       - uses: actions/checkout@v4
@@ -884,16 +669,6 @@ jobs:
               "dl/artifacts-macos/${arch}/pelorus.pc" \
               "dl/artifacts-macos/${arch}/pelorusConfig.cmake" \
               "dl/artifacts-macos/${arch}/pelorusConfigVersion.cmake"
-          done
-
-          echo "=== Linux GPU ==="
-          for repo in resolute noble jammy; do
-            for arch in amd64 arm64; do
-              make_tarball "pelorus-${VERSION}-linux-${repo}-${arch}-gpu" \
-                "dl/artifacts-rawlibs-${repo}-gpu/${arch}/pelorus" \
-                "dl/artifacts-rawlibs-${repo}-gpu/${arch}/libpelorus.so" \
-                "dl/artifacts-rawlibs-${repo}-gpu/${arch}/libpelorus.a"
-            done
           done
 
           echo "=== glim plugin ==="
@@ -1007,11 +782,10 @@ jobs:
           See the documentation for installation instructions.
 
           ### Artifacts
-          - **tar.gz** archives for Linux (resolute, noble, jammy, musl, musl-dds, musl-hiroz) and macOS (amd64, arm64)
-          - **CUDA** variants
-          - **Vulkan** variants
+          - **tar.gz** archives for Linux (resolute, noble, jammy, musl, musl-dds, musl-hiroz) and macOS (arm64)
+          - Linux glibc builds carry CUDA and Vulkan and fall back to the CPU, macOS builds carry Metal
           - **.deb** packages published to [PPA](https://ppa.steado.tech)
-          - **Python wheels** on PyPI and custom indexes for CUDA and Vulkan variants" \
+          - **Python wheels** on PyPI" \
             ${ASSET_FLAGS}; then
 
             echo "Release may already exist, trying to add assets individually..."
@@ -1066,19 +840,9 @@ jobs:
             find "dl/artifacts-rawlibs-${repo}" -name '*.deb' -exec cp {} "staging/${repo}/" \; 2>/dev/null || true
           done
 
-          # rawlibs-gpu
-          for repo in resolute noble jammy; do
-            find "dl/artifacts-rawlibs-${repo}-gpu" -name '*.deb' -exec cp {} "staging/${repo}/" \; 2>/dev/null || true
-          done
-
           # ros-debs
           for repo in resolute noble jammy; do
             find "dl/artifacts-ros-debs-${repo}" -name '*.deb' -exec cp {} "staging/${repo}/" \; 2>/dev/null || true
-          done
-
-          # ros-debs-gpu
-          for repo in resolute noble jammy; do
-            find "dl/artifacts-ros-debs-${repo}-gpu" -name '*.deb' -exec cp {} "staging/${repo}/" \; 2>/dev/null || true
           done
 
           # glim
@@ -1091,20 +855,13 @@ jobs:
           echo "resolute: $(ls staging/resolute/*.deb 2>/dev/null | wc -l) packages"
           echo "jammy:  $(ls staging/jammy/*.deb 2>/dev/null | wc -l) packages"
 
-          # ── Collect wheels by variant ─────────────────────────
-          mkdir -p staging-whl/cpu staging-whl/gpu
-
-          # CPU wheels
-          find "dl/wheels" -name '*.whl' -exec cp {} staging-whl/cpu/ \; 2>/dev/null || true
-
-          # GPU wheels
-          find "dl/wheels-gpu" -name '*.whl' -exec cp {} staging-whl/gpu/ \; 2>/dev/null || true
+          # ── Collect wheels ────────────────────────────────────
+          mkdir -p staging-whl
+          find "dl/wheels" -name '*.whl' -exec cp {} staging-whl/ \; 2>/dev/null || true
 
           echo ""
           echo "=== Collected wheels ==="
-          for v in cpu gpu; do
-            echo "${v}: $(ls staging-whl/${v}/*.whl 2>/dev/null | wc -l) wheels"
-          done
+          echo "$(ls staging-whl/*.whl 2>/dev/null | wc -l) wheels"
 
           # ── Upload layout expected by the PPA server ──────────
           mkdir -p upload/bin
@@ -1112,10 +869,8 @@ jobs:
             mkdir -p "upload/ubuntu/pool/main/${series}"
             cp staging/${series}/*.deb "upload/ubuntu/pool/main/${series}/" 2>/dev/null || true
           done
-          for variant in cpu gpu; do
-            mkdir -p "upload/whl/${variant}"
-            cp staging-whl/${variant}/*.whl "upload/whl/${variant}/" 2>/dev/null || true
-          done
+          mkdir -p upload/whl/cpu
+          cp staging-whl/*.whl upload/whl/cpu/ 2>/dev/null || true
           find "dl/release-tarballs" -name 'pelorus-*-macos-*.tar.gz' -exec cp {} upload/bin/ \; 2>/dev/null || true
           find "dl/release-tarballs" -name 'pelorus-*-linux-musl-*.tar.gz' -exec cp {} upload/bin/ \; 2>/dev/null || true
 
@@ -1134,7 +889,6 @@ jobs:
           echo "=== PPA published ==="
           echo "Debs:   https://ppa.steado.tech/ubuntu/pool/main/"
           echo "Wheels: pip install pelorus --extra-index-url https://ppa.steado.tech/whl/cpu/"
-          echo "GPU:    pip install pelorus --extra-index-url https://ppa.steado.tech/whl/gpu/"
 
   aur:
     runs-on: ubuntu-dev-resolute
@@ -1257,7 +1011,7 @@ jobs:
       - sdist
     runs-on: ubuntu-dev-resolute
     steps:
-      - name: Download CPU wheels and sdists
+      - name: Download wheels and sdists
         uses: actions/download-artifact@v3
         with:
           name: wheels

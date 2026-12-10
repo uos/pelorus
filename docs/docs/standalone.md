@@ -88,7 +88,7 @@ Acceleration backends are CMake options on this build:
 | Option | Effect |
 | --- | --- |
 | `PELORUS_FEATURE_CUDA` | CUDA acceleration |
-| `PELORUS_FEATURE_VULKAN` | Vulkan acceleration, see the [prerequisites](install.md#vulkan-from-source) |
+| `PELORUS_FEATURE_VULKAN` | Vulkan acceleration, see [building from source](install.md#building-from-source) |
 | `PELORUS_FEATURE_METAL` | Metal acceleration, macOS only |
 | `PELORUS_FEATURE_RAYON` | CPU parallelism, on by default |
 | `PELORUS_FEATURE_LARGE_PROCESSING_QUEUE` | Larger internal processing queues |

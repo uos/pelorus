@@ -1,30 +1,24 @@
 #!/usr/bin/env bash
 # Release build step, run by .forgejo/workflows/release.yml from the repository root.
 set -eo pipefail
+. scripts/release/transitional.bash
 
-# Install libpelorus
+# Install libpelorus. apt resolves the runtime libraries the build links.
 VERSION=$(toml get --raw Cargo.toml workspace.package.version)
 VERSION=$VERSION-1
-dpkg -i "./deb-artifacts/$ARCH/libpelorus_${VERSION}_${ARCH}.deb"
-dpkg -i "./deb-artifacts/$ARCH/libpelorus-dev_${VERSION}_${ARCH}.deb"
+apt-get update
+apt-get install -y \
+  "./deb-artifacts/$ARCH/libpelorus_${VERSION}_${ARCH}.deb" \
+  "./deb-artifacts/$ARCH/libpelorus-dev_${VERSION}_${ARCH}.deb"
 
 # Build
 ulimit -n 65536
-VERSION=$(toml get --raw Cargo.toml workspace.package.version)
-VERSION=$VERSION-1
 mkdir -p dist/${ARCH}
 rustup self update
 rustup toolchain uninstall stable
 rustup toolchain install stable
 rustup default stable
 rustc --version
-
-# - set name
-updatetoml=glim_integration/pelorus_glim_odometry/Cargo.toml
-DEB_NAME="libpelorus_glim_odometry"
-tmp=$(mktemp)
-toml set "$updatetoml" 'package.metadata.deb.name' "$DEB_NAME" >"$tmp"
-mv "$tmp" "$updatetoml"
 
 WD=$(pwd)
 BUILD_DIR="$WD/glim_integration/pelorus_glim_odometry/build"
@@ -35,37 +29,30 @@ make -j2
 cd $WD
 cp "$BUILD_DIR/libodometry_estimation_pelorus.so" dist/${ARCH}/
 
-# ---- CPU
+# ------- DEB
+updatetoml=glim_integration/pelorus_glim_odometry/Cargo.toml
 DEB_NAME="libpelorus_glim_odometry"
-LIB_DEB="libpelorus"
 
-tmp=$(mktemp)
-toml set "$updatetoml" 'package.metadata.deb.name' "$DEB_NAME" >"$tmp"
-mv "$tmp" "$updatetoml"
-tmp=$(mktemp)
-toml set "$updatetoml" 'package.metadata.deb.depends' "${LIB_DEB} ( = ${VERSION} )" >"$tmp"
-mv "$tmp" "$updatetoml"
-cargo deb --package pelorus_glim_odometry --no-build
-mv target/debian/*.deb dist/${ARCH}/
-
-# ---- GPU
-DEB_NAME="libpelorus-glim-odometry-gpu"
-LIB_DEB="libpelorus-gpu"
-
-tmp=$(mktemp)
-toml set "$updatetoml" 'package.metadata.deb.name' "$DEB_NAME" >"$tmp"
-mv "$tmp" "$updatetoml"
-tmp=$(mktemp)
-toml set "$updatetoml" 'package.metadata.deb.depends' "${LIB_DEB} ( = ${VERSION} )" >"$tmp"
-mv "$tmp" "$updatetoml"
-
-# GPU and CPU versions of the plugin install the same shared object.
-replaces='libpelorus-glim-odometry, libpelorus-glim-odometry-cuda12-6, libpelorus-glim-odometry-cuda12-8, libpelorus-glim-odometry-vulkan'
-for key in conflicts replaces; do
+set_deb_metadata() {
+  local key=$1 value=$2 tmp
   tmp=$(mktemp)
-  toml set "$updatetoml" "package.metadata.deb.$key" "$replaces" >"$tmp"
+  toml set "$updatetoml" "package.metadata.deb.$key" "$value" >"$tmp"
   mv "$tmp" "$updatetoml"
-done
+}
+
+set_deb_metadata name "$DEB_NAME"
+set_deb_metadata depends "libpelorus ( = ${VERSION} )"
+
+# The plugin takes over the shared object of the former accelerated plugins.
+mapfile -t former < <(former_packages "${DEB_NAME}-%s")
+takeover=$(older_than "$VERSION" "${former[@]}")
+set_deb_metadata breaks "$takeover"
+set_deb_metadata replaces "$takeover"
 
 cargo deb --package pelorus_glim_odometry --no-build
 mv target/debian/*.deb dist/${ARCH}/
+
+# ------- TRANSITIONAL
+for name in "${former[@]}"; do
+  build_transitional_deb "dist/${ARCH}" "$ARCH" "$VERSION" "$DEB_NAME" "$name"
+done

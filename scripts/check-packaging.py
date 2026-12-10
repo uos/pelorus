@@ -266,8 +266,8 @@ def check_pelorus_cli_cargo(root: Path, info: dict, fix: bool) -> list[str]:
 
 
 def check_release_workflow(root: Path, info: dict, fix: bool) -> list[str]:
-    """The release builds the GPU deb with its own depends line."""
-    path = root / "scripts" / "release" / "rawlibs-gpu.bash"
+    """The release builds the CLI deb with its own depends line."""
+    path = root / "scripts" / "release" / "rawlibs.bash"
     content = path.read_text(encoding="utf-8")
     expected = f'minot (>= {info["min_ver"]}), minot (<< {info["next_ver"]}~)'
     found = re.findall(r"minot \(>= [^)]+\), minot \(<< [^)]+\)", content)

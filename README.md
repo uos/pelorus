@@ -19,7 +19,7 @@ Try it in the [browser demo](https://pelorus.steado.tech/): Pelorus runs locally
 
 ## Ways to use
 
-Pick whichever fits your stack. All of them support both CPU-only and GPU-accelerated setups:
+Pick whichever fits your stack. The prebuilt Linux packages and wheels carry CUDA and Vulkan and fall back to the CPU when no GPU driver is installed. The macOS builds carry Metal:
 
 - **[ROS 2 package](https://pelorus.steado.tech/docs/ros/)**: drop-in integration for existing ROS 2 systems
 - **[Standalone CLI](https://pelorus.steado.tech/docs/standalone/)**: offline and online modes, no ROS required
