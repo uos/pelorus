@@ -166,4 +166,4 @@ vulkaninfo --summary
 
 Under `Devices`, check that `deviceName` names your intended GPU and that `deviceType` is a discrete or integrated GPU. Pelorus requires Vulkan 1.2 or newer.
 
-If the only device is `llvmpipe` with `PHYSICAL_DEVICE_TYPE_CPU`, Vulkan is running through Mesa's Lavapipe software implementation, which is known to cause problems with Pelorus.
+If the only device is `llvmpipe` with `PHYSICAL_DEVICE_TYPE_CPU`, Vulkan is running through Mesa's Lavapipe software implementation. Pelorus skips such devices and runs on its CPU backend instead, which is much faster than a GPU emulated on the CPU.

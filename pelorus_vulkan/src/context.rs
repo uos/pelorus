@@ -56,6 +56,11 @@ impl VulkanContext {
             if properties.api_version < vk::make_api_version(0, 1, 2, 0) {
                 continue;
             }
+            // Software rasterizers such as llvmpipe run on the CPU far slower
+            // than the CPU backend and are not exact enough for registration.
+            if properties.device_type == vk::PhysicalDeviceType::CPU {
+                continue;
+            }
 
             let mut feat12 = vk::PhysicalDeviceVulkan12Features::default();
             let mut feat = vk::PhysicalDeviceFeatures2::default().push_next(&mut feat12);
@@ -121,7 +126,7 @@ impl VulkanContext {
         let Some((physical_device, queue_family_index, _)) = selected else {
             unsafe { instance.destroy_instance(None) };
             return Err(
-                "no Vulkan device with compute + bufferDeviceAddress + scalarBlockLayout + VK_KHR_push_descriptor support available"
+                "no Vulkan GPU with compute + bufferDeviceAddress + scalarBlockLayout + VK_KHR_push_descriptor support available"
                     .to_string(),
             );
         };
