@@ -4,7 +4,7 @@ use ash::{Device, vk};
 use bytemuck::{Pod, Zeroable};
 use std::ffi::CString;
 use std::mem::size_of;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 pub(crate) const EMPTY_KEY: i32 = i32::MIN;
 pub(crate) const THREADS_PER_GROUP: u32 = 256;
@@ -173,7 +173,7 @@ pub(crate) fn compile_shader(
     artifact.as_binary().to_vec()
 }
 
-fn create_shader_module(device: &Device, code: &[u32]) -> vk::ShaderModule {
+pub(crate) fn create_shader_module(device: &Device, code: &[u32]) -> vk::ShaderModule {
     let ci = vk::ShaderModuleCreateInfo::default().code(code);
     unsafe {
         device
@@ -182,7 +182,7 @@ fn create_shader_module(device: &Device, code: &[u32]) -> vk::ShaderModule {
     }
 }
 
-fn create_compute_pipeline(
+pub(crate) fn create_compute_pipeline(
     device: &Device,
     pipeline_layout: vk::PipelineLayout,
     module: vk::ShaderModule,
@@ -202,8 +202,30 @@ fn create_compute_pipeline(
     }
 }
 
+/// The compute pipelines of `context`. Compiling every shader takes a few
+/// hundred milliseconds, so the map, the downsampling and the photometric
+/// normalization share one set while any of them holds it.
 #[cfg(feature = "vulkan_enable")]
 pub(crate) fn build_pipelines(context: Arc<VulkanContext>) -> Arc<VulkanComputePipelines> {
+    type Shared = Option<(Weak<VulkanContext>, Weak<VulkanComputePipelines>)>;
+    static SHARED: Mutex<Shared> = Mutex::new(None);
+    let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((owner, pipelines)) = shared.as_ref()
+        && owner
+            .upgrade()
+            .is_some_and(|owner| Arc::ptr_eq(&owner, &context))
+        && context.is_alive()
+        && let Some(pipelines) = pipelines.upgrade()
+    {
+        return pipelines;
+    }
+    let pipelines = compile_pipelines(Arc::clone(&context));
+    *shared = Some((Arc::downgrade(&context), Arc::downgrade(&pipelines)));
+    pipelines
+}
+
+#[cfg(feature = "vulkan_enable")]
+fn compile_pipelines(context: Arc<VulkanContext>) -> Arc<VulkanComputePipelines> {
     let bindings: Vec<_> = (0..DESCRIPTOR_BINDING_COUNT)
         .map(|i| {
             vk::DescriptorSetLayoutBinding::default()

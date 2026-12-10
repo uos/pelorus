@@ -77,6 +77,95 @@ typedef struct {
   double data[3][3];
 } Matrix3;
 
+// Intensity images of the multiresolution map, see multiresolution.cu.
+typedef struct {
+  int32_t x;
+  int32_t y;
+  int32_t z;
+} IntensityCell;
+
+// One image-level cell a scan updates. slot is -1 without an image.
+typedef struct {
+  IntensityCell cell;
+  int32_t slot;
+  uint32_t points;
+} IntensityGroup;
+
+typedef struct {
+  uint32_t group;
+  uint32_t slot;
+} IntensityAssign;
+
+// How the device brings an uploaded scan onto the 0..1 intensity scale, as
+// pelorus_localmap::normalize_scan_intensity does. mode 0 keeps the
+// intensities, 1 normalizes the brightness after the factor scale and 2 only
+// divides the intensities of a preprocessed scan by 255.
+typedef struct {
+  uint32_t mode;
+  float scale;
+} ScanNormalization;
+
+// A downsampled point of the uploaded scan and its intensity on the device.
+typedef struct {
+  uint32_t index;
+  float intensity;
+} IntensityDown;
+
+typedef struct {
+  int32_t valid;
+  double rotation[9];
+  double centroid[3];
+  double structure[3];
+} IntensityView;
+
+typedef struct {
+  double x;
+  double y;
+  double z;
+  double intensity;
+} IntensitySample;
+
+typedef struct {
+  int32_t valid;
+  double residual;
+  double gradient[3];
+} IntensityRow;
+
+void cuda_intensity_init(void *stream, uint32_t max_images, uint32_t side,
+                         double pixel_size, double tolerance);
+// Upload a scan for the next downsampling and grouping and normalize its
+// intensities on the device. The host points stay as they are.
+uint32_t cuda_intensity_upload(void *stream, const Point *points, uint32_t n,
+                               ScanNormalization normalization);
+// Copy the uploaded scan as the device holds it to out. Returns its size.
+uint32_t cuda_intensity_scan(void *stream, Point *out, uint32_t capacity);
+// Index and device intensity of the point nearest the centre of each
+// downsampling voxel of edge step of the uploaded scan. Sorted by the
+// image-level cell each falls in at pose, with cells of edge 1 / inverse, then
+// by index. Returns their count.
+uint32_t cuda_intensity_downsample(void *stream, double step, Pose pose,
+                                   double inverse, IntensityDown *out,
+                                   uint32_t capacity);
+// The image-level cells of the uploaded scan at pose that the map holds, in
+// cell order. Returns their count.
+uint32_t cuda_intensity_groups(void *stream, Pose pose, IntensityGroup *out,
+                               uint32_t capacity);
+void cuda_intensity_apply(void *stream, const uint32_t *evicted,
+                          uint32_t n_evicted, const IntensityAssign *assigned,
+                          uint32_t n_assigned);
+// The views after the last apply, one per group. Returns their count, 0 when
+// they were taken already.
+uint32_t cuda_intensity_take_views(void *stream, IntensityView *out,
+                                   uint32_t capacity);
+uint32_t cuda_intensity_take_freed(uint32_t *out, uint32_t capacity);
+// The samples of the next rows.
+void cuda_intensity_samples(void *stream, const IntensitySample *samples,
+                            uint32_t n);
+// One row per sample of the last cuda_intensity_samples.
+void cuda_intensity_rows(void *stream, uint32_t n, Pose pose, double weight,
+                         double huber, IntensityRow *out);
+void cuda_intensity_cleanup();
+
 void *cupcl_create_stream();
 float *cupcl_create_pointcloud(void *stream, Point *point_buffer_cpu,
                                unsigned int n_points);
@@ -136,5 +225,7 @@ int cupcl_event_query(void *event);
 #ifdef __cplusplus
 }
 #endif
+
+#include "photometric.h"
 
 #endif // PELORUS_CUDA_H

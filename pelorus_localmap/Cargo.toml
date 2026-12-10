@@ -24,6 +24,7 @@ rand_pcg.workspace = true
 rustc-hash.workspace = true
 hashbrown.workspace = true
 pelorus_core.workspace = true
+libm.workspace = true
 
 [features]
 default = ["std", "rayon"]

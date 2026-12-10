@@ -18,6 +18,7 @@ pelorus_core = { workspace = true, features = ["std"] }
 pelorus_localmap = { workspace = true, features = ["std"] }
 log.workspace = true
 libc.workspace = true
+rustc-hash.workspace = true
 
 [build-dependencies]
 bindgen.workspace = true

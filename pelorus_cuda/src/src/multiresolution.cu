@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cub/device/device_merge_sort.cuh>
 #include <cub/device/device_select.cuh>
 #include <cuda_runtime.h>
@@ -55,6 +56,9 @@ struct Dist {
 struct Cell {
   int3 key;
   Dist d;
+  // Slot of the cell's intensity image in the pool, -1 without one. Only
+  // cells of the image level carry images.
+  int image;
 };
 struct Sample {
   int3 key;
@@ -116,6 +120,8 @@ struct State {
   // Temporary storage of the CUB calls, kept between calls, and the count the
   // compactions select, read back through pinned memory.
   Buffer<unsigned char> temp;
+  // Image slots of image-level cells the last update evicted.
+  std::vector<int> freed;
   Buffer<uint32_t> selected;
   uint32_t *selected_host = nullptr;
   ~State() {
@@ -277,6 +283,7 @@ __global__ void scan_cells(const Sample *s, uint32_t n, uint32_t scan,
     return;
   Cell cell{};
   cell.key = s[i].key;
+  cell.image = -1;
   if (i && equal(s[i - 1].key, s[i].key)) {
     out[i] = cell;
     return;
@@ -738,6 +745,913 @@ static Level view_next(int i, uint32_t n) {
   return {l.cells_next.p, l.fits_next.p, l.table_next.p, n, l.table_n,
           s.base * (.5f * float(1 << i)), l.miss.p, l.miss_n};
 }
+// ---------------------------------------------------------------------------
+// Intensity images of the image-level cells, following the CPU reference in
+// pelorus_localmap/src/intensity.rs. One thread block updates one image.
+// Every sum whose order decides the rounding runs in the order of the
+// reference, so both produce the same images.
+
+// Pixels per image at most, the square of the largest image side.
+constexpr uint32_t kMaxPixels = 1024;
+constexpr uint32_t kMinPoints = 4;
+// Threads of the block that updates one image, also the points it stages at
+// once.
+constexpr uint32_t kImageThreads = 128;
+
+struct ImageHeader {
+  int3 cell;
+  int observed;
+  uint32_t width, height;
+  uint64_t count;
+  double sum[3];
+  // xx, xy, xz, yy, yz, zz
+  double outer[6];
+  // Rows are the plane axes. The last row is the normal.
+  double rotation[9];
+  double origin[3];
+  double previous_rotation[9];
+  double previous_origin[3];
+  double centroid[3];
+  // xx, xy, yy of the structure tensor.
+  double structure[3];
+};
+struct ImagePixels {
+  float *weights, *intensity_weights, *intensity, *smoothed;
+};
+struct IntensityRecord {
+  int3 key;
+  double p[3];
+  float weight, intensity;
+};
+// Records with a weight first, by cell.
+struct RecordLess {
+  __host__ __device__ bool operator()(const IntensityRecord &a,
+                                      const IntensityRecord &b) const {
+    bool va = a.weight > 0, vb = b.weight > 0;
+    if (va != vb)
+      return va;
+    return less(a.key, b.key);
+  }
+};
+struct DeviceGroup {
+  int3 key;
+  int cell, image;
+  uint32_t begin, end;
+};
+// What refit_images decided for the image of one group.
+struct ImageFrame {
+  int mode;
+  uint32_t old_width, old_height;
+};
+
+// A scan point in its downsampling voxel of the selection.
+struct DownEntry {
+  int3 key;
+  uint32_t index;
+  double distance;
+  int valid;
+};
+// Valid entries first, by voxel, then nearest to the centre, then by index.
+struct DownLess {
+  __host__ __device__ bool operator()(const DownEntry &a,
+                                      const DownEntry &b) const {
+    if (a.valid != b.valid)
+      return a.valid > b.valid;
+    if (!equal(a.key, b.key))
+      return less(a.key, b.key);
+    if (a.distance != b.distance)
+      return a.distance < b.distance;
+    return a.index < b.index;
+  }
+};
+// Page-locked host memory, so copies run asynchronously.
+template <class T> struct Pinned {
+  T *p = nullptr;
+  size_t capacity = 0;
+  Pinned() = default;
+  Pinned(const Pinned &) = delete;
+  Pinned &operator=(const Pinned &) = delete;
+  ~Pinned() {
+    if (p)
+      cudaFreeHost(p);
+  }
+  void reserve(size_t n) {
+    if (n <= capacity)
+      return;
+    if (p) {
+      // A copy may still read or write the old memory.
+      MR_CHECK(cudaDeviceSynchronize());
+      MR_CHECK(cudaFreeHost(p));
+    }
+    capacity = n + n / 2 + 1;
+    MR_CHECK(cudaMallocHost(&p, capacity * sizeof(T)));
+  }
+};
+// Device counters of the intensity pipeline.
+enum IntensityCount : uint32_t {
+  kValidRecords = 0,
+  kHeads = 1,
+  kKeptGroups = 2,
+  kDownsampled = 3,
+  kCounts = 4,
+};
+struct IntensityState {
+  uint32_t max_images = 0, side = 0;
+  double pixel_size = 0.05, tolerance = 0;
+  Buffer<ImageHeader> headers;
+  Buffer<float> weights, intensity_weights, intensity, smoothed;
+  // The scan of the last upload, on the device and as uploaded.
+  Buffer<Point> points;
+  Pinned<Point> staged;
+  uint32_t n_points = 0;
+  Buffer<IntensityRecord> records;
+  Buffer<unsigned char> flags, keep;
+  Buffer<uint32_t> indices, heads, counts;
+  Buffer<DeviceGroup> groups, kept_groups;
+  Buffer<IntensityGroup> group_summaries;
+  Pinned<IntensityGroup> group_summaries_host;
+  Pinned<uint32_t> count_host;
+  uint32_t n_groups = 0;
+  // Read-back sizes guessed from the last scan.
+  uint32_t groups_hint = 1024, down_hint = 4096;
+  Buffer<ImageFrame> frames;
+  Buffer<DownEntry> down;
+  Buffer<uint32_t> down_indices;
+  Buffer<IntensityDown> down_out;
+  Pinned<IntensityDown> down_out_host;
+  Buffer<uint32_t> evicted;
+  Pinned<uint32_t> evicted_host;
+  Buffer<unsigned char> evicted_flags;
+  Buffer<IntensityAssign> assigned;
+  Pinned<IntensityAssign> assigned_host;
+  // Views of the images the last integration updated, one per kept group,
+  // copied to the host without waiting.
+  Buffer<IntensityView> views;
+  Pinned<IntensityView> views_host;
+  uint32_t n_views = 0;
+  Buffer<IntensitySample> samples;
+  Pinned<IntensitySample> samples_host;
+  uint32_t n_samples = 0;
+  Buffer<IntensityRow> rows;
+  Pinned<IntensityRow> rows_host;
+};
+static IntensityState *intensity = nullptr;
+
+// nalgebra's isometry times point, in its order of operations:
+// t = 2 (q x v), then (t w + q x t) + v, then plus the translation.
+__device__ void rotate(const Pose &pose, double x, double y, double z,
+                       double *out) {
+  auto q = pose.orientation;
+  double tx = (q.y * z - q.z * y) * 2, ty = (q.z * x - q.x * z) * 2,
+         tz = (q.x * y - q.y * x) * 2;
+  out[0] = ((tx * q.w + (q.y * tz - q.z * ty)) + x) + pose.position.x;
+  out[1] = ((ty * q.w + (q.z * tx - q.x * tz)) + y) + pose.position.y;
+  out[2] = ((tz * q.w + (q.x * ty - q.y * tx)) + z) + pose.position.z;
+}
+
+__global__ void intensity_records(const Point *points, uint32_t n, Pose pose,
+                                  float resolution, IntensityRecord *out) {
+  uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n)
+    return;
+  IntensityRecord r{};
+  double x = points[i].x, y = points[i].y, z = points[i].z;
+  double range = sqrt((x * x + y * y) + z * z);
+  out[i] = r;
+  if (!isfinite(range) || range == 0)
+    return;
+  rotate(pose, x, y, z, r.p);
+  float w[3] = {float(r.p[0]), float(r.p[1]), float(r.p[2])};
+  if (!isfinite(w[0]) || !isfinite(w[1]) || !isfinite(w[2]))
+    return;
+  r.key = grid(w, resolution);
+  r.weight = float(fmin(0.5, 1.0 / range));
+  float raw = points[i].i;
+  r.intensity = isfinite(raw) && raw >= 0 ? raw * 255.0f : -1.0f;
+  out[i] = r;
+}
+// Heads of the runs of equal cells among the sorted records, and the number
+// of records with a weight.
+__global__ void record_heads(const IntensityRecord *r, uint32_t n,
+                             unsigned char *flags, uint32_t *indices,
+                             uint32_t *counts) {
+  uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n)
+    return;
+  bool valid = r[i].weight > 0;
+  flags[i] = valid && (i == 0 || !equal(r[i - 1].key, r[i].key));
+  indices[i] = i;
+  if (valid && (i + 1 == n || !(r[i + 1].weight > 0)))
+    counts[kValidRecords] = i + 1;
+}
+// One group per head. Groups of cells the map lacks are not kept.
+__global__ void record_groups(const IntensityRecord *r, const uint32_t *heads,
+                              const uint32_t *counts, uint32_t n, Level l,
+                              DeviceGroup *out, unsigned char *keep) {
+  uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n)
+    return;
+  uint32_t n_heads = counts[kHeads];
+  if (i >= n_heads) {
+    keep[i] = 0;
+    return;
+  }
+  DeviceGroup g;
+  g.begin = heads[i];
+  g.end = i + 1 < n_heads ? heads[i + 1] : counts[kValidRecords];
+  g.key = r[g.begin].key;
+  g.cell = lookup(l, g.key);
+  g.image = g.cell >= 0 ? l.cells[g.cell].image : -1;
+  out[i] = g;
+  keep[i] = g.cell >= 0;
+}
+// What the host pool needs of each kept group.
+__global__ void summarize_groups(const DeviceGroup *groups,
+                                 const uint32_t *counts, uint32_t n,
+                                 IntensityGroup *out) {
+  uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n || i >= counts[kKeptGroups])
+    return;
+  const DeviceGroup &g = groups[i];
+  out[i].cell = IntensityCell{g.key.x, g.key.y, g.key.z};
+  out[i].slot = g.image;
+  out[i].points = g.end - g.begin;
+}
+
+// Voxel and squared distance to the voxel centre of each point in the sensor
+// frame, as IntensityCandidates::new.
+__global__ void down_entries(const Point *points, uint32_t n, double step,
+                             DownEntry *out) {
+  uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n)
+    return;
+  DownEntry e{};
+  e.index = i;
+  double local[3] = {points[i].x, points[i].y, points[i].z};
+  if (isfinite(local[0]) && isfinite(local[1]) && isfinite(local[2])) {
+    double cell[3], d[3];
+    for (int k = 0; k < 3; ++k) {
+      cell[k] = floor(local[k] / step);
+      d[k] = local[k] - (cell[k] + 0.5) * step;
+    }
+    e.valid = 1;
+    e.distance = (d[0] * d[0] + d[1] * d[1]) + d[2] * d[2];
+    e.key = make_int3(int(cell[0]), int(cell[1]), int(cell[2]));
+  }
+  out[i] = e;
+}
+// Flag the point that heads each voxel run, by point index.
+__global__ void down_heads(const DownEntry *e, uint32_t n,
+                           unsigned char *keep) {
+  uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n)
+    return;
+  keep[e[i].index] =
+      e[i].valid && (i == 0 || !equal(e[i - 1].key, e[i].key));
+}
+// The image-level cell of each downsampled point at the pose, as
+// IntensityCandidates::from_downsampled, so the host finds them in cell order.
+__global__ void down_cells(const Point *points, const uint32_t *down,
+                           const uint32_t *counts, uint32_t n, Pose pose,
+                           double inverse, DownEntry *out) {
+  uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n)
+    return;
+  DownEntry e{};
+  if (i < counts[kDownsampled]) {
+    uint32_t index = down[i];
+    double world[3];
+    rotate(pose, points[index].x, points[index].y, points[index].z, world);
+    e.key = make_int3(int(floor(world[0] * inverse)),
+                      int(floor(world[1] * inverse)),
+                      int(floor(world[2] * inverse)));
+    e.index = index;
+    e.valid = 1;
+  }
+  out[i] = e;
+}
+// The downsampled points in order with the intensity the device holds.
+__global__ void down_emit(const DownEntry *e, const Point *points, uint32_t n,
+                          IntensityDown *out) {
+  uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n && e[i].valid)
+    out[i] = {e[i].index, points[e[i].index].i};
+}
+__global__ void iota(uint32_t *out, uint32_t n) {
+  uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n)
+    out[i] = i;
+}
+
+__global__ void flag_slots(const uint32_t *slots, uint32_t n,
+                           unsigned char *flags) {
+  uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n)
+    flags[slots[i]] = 1;
+}
+__global__ void clear_evicted_images(Cell *cells, uint32_t n,
+                                     const unsigned char *evicted) {
+  uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n && cells[i].image >= 0 && evicted[cells[i].image])
+    cells[i].image = -1;
+}
+// One block per new image.
+__global__ void assign_images(Cell *cells, const DeviceGroup *groups,
+                              const IntensityAssign *assigned,
+                              ImageHeader *headers, ImagePixels px,
+                              uint32_t pixels) {
+  const IntensityAssign a = assigned[blockIdx.x];
+  uint32_t slot = a.slot;
+  if (threadIdx.x == 0) {
+    const DeviceGroup &g = groups[a.group];
+    cells[g.cell].image = int(slot);
+    ImageHeader h{};
+    h.cell = g.key;
+    for (int k = 0; k < 9; k += 4) {
+      h.rotation[k] = 1;
+      h.previous_rotation[k] = 1;
+    }
+    headers[slot] = h;
+  }
+  for (uint32_t k = threadIdx.x; k < pixels; k += blockDim.x) {
+    size_t at = size_t(slot) * pixels + k;
+    px.weights[at] = 0;
+    px.intensity_weights[at] = 0;
+    px.intensity[at] = 0;
+    px.smoothed[at] = 0;
+  }
+}
+
+// Eigen-style unit vector orthogonal to v.
+__device__ void unit_orthogonal(const double *v, double *out) {
+  if (!(fabs(v[0]) <= fabs(v[2]) * 1e-12 && fabs(v[1]) <= fabs(v[2]) * 1e-12)) {
+    double inv = 1.0 / sqrt(v[0] * v[0] + v[1] * v[1]);
+    out[0] = -v[1] * inv;
+    out[1] = v[0] * inv;
+    out[2] = 0;
+  } else {
+    double inv = 1.0 / sqrt(v[1] * v[1] + v[2] * v[2]);
+    out[0] = 0;
+    out[1] = -v[2] * inv;
+    out[2] = v[1] * inv;
+  }
+}
+// Smallest eigenvector of a symmetric 3x3 matrix by cyclic Jacobi rotations.
+__device__ bool smallest_eigenvector(double a[3][3], double *out) {
+  double v[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+  for (int r = 0; r < 3; ++r)
+    for (int c = 0; c < 3; ++c)
+      if (!isfinite(a[r][c]))
+        return false;
+  for (int it = 0; it < 32; ++it) {
+    int p = 0, q = 1;
+    if (fabs(a[0][2]) > fabs(a[p][q])) {
+      p = 0;
+      q = 2;
+    }
+    if (fabs(a[1][2]) > fabs(a[p][q])) {
+      p = 1;
+      q = 2;
+    }
+    if (fabs(a[p][q]) <
+        1e-15 * (fabs(a[0][0]) + fabs(a[1][1]) + fabs(a[2][2]) + 1e-300))
+      break;
+    double tau = (a[q][q] - a[p][p]) / (2 * a[p][q]);
+    double t = (tau < 0 ? -1.0 : 1.0) / (fabs(tau) + sqrt(1 + tau * tau)),
+           c = 1 / sqrt(1 + t * t), s = t * c;
+    double app = a[p][p], aqq = a[q][q], apq = a[p][q];
+    a[p][p] = app - t * apq;
+    a[q][q] = aqq + t * apq;
+    a[p][q] = a[q][p] = 0;
+    for (int k = 0; k < 3; ++k) {
+      if (k != p && k != q) {
+        double kp = a[k][p], kq = a[k][q];
+        a[k][p] = a[p][k] = c * kp - s * kq;
+        a[k][q] = a[q][k] = s * kp + c * kq;
+      }
+      double vp = v[k][p], vq = v[k][q];
+      v[k][p] = c * vp - s * vq;
+      v[k][q] = s * vp + c * vq;
+    }
+  }
+  int smallest = 0;
+  for (int k = 1; k < 3; ++k)
+    if (a[k][k] < a[smallest][smallest])
+      smallest = k;
+  for (int k = 0; k < 3; ++k)
+    out[k] = v[k][smallest];
+  return isfinite(out[0]) && isfinite(out[1]) && isfinite(out[2]);
+}
+
+__constant__ float kGauss[3][3] = {{0.2096114f, 0.4578336f, 0.2096114f},
+                                   {0.4578336f, 1.0f, 0.4578336f},
+                                   {0.2096114f, 0.4578336f, 0.2096114f}};
+
+// Camera coordinates of a world point in a plane frame.
+__device__ void to_camera(const double *p, const double *origin,
+                          const double *rot, double *c) {
+  double d[3] = {p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]};
+  for (int r = 0; r < 3; ++r)
+    c[r] = (rot[3 * r] * d[0] + rot[3 * r + 1] * d[1]) + rot[3 * r + 2] * d[2];
+}
+
+// What the first thread decides about an image after the point sums.
+enum ImageMode : int { kImageDone = 0, kSameFrame = 1, kNewFrame = 2 };
+
+// Refit the plane frame from the sums and lay out a new image when the frame
+// moved, as IntensityImage::refit and the bounds of update_image.
+__device__ int refit_image(ImageHeader &h, const DeviceGroup &g,
+                           double pixel_size, double resolution,
+                           double tolerance, uint32_t side,
+                           uint32_t *new_size, double *new_origin) {
+  if (h.count < kMinPoints)
+    return kImageDone;
+  double n_ = double(h.count), mean[3];
+  for (int a = 0; a < 3; ++a)
+    mean[a] = h.sum[a] / n_;
+  for (int a = 0; a < 3; ++a)
+    h.centroid[a] = mean[a];
+  const int o[3][3] = {{0, 1, 2}, {1, 3, 4}, {2, 4, 5}};
+  double cov[3][3];
+  for (int r = 0; r < 3; ++r)
+    for (int c = 0; c < 3; ++c)
+      cov[r][c] = (h.outer[o[r][c]] - h.sum[r] * mean[c]) / (n_ - 1.0);
+  double normal[3];
+  bool changed_frame = false;
+  if (smallest_eigenvector(cov, normal)) {
+    int largest = 0;
+    for (int k = 1; k < 3; ++k)
+      if (fabs(normal[k]) > fabs(normal[largest]))
+        largest = k;
+    if (normal[largest] < 0)
+      for (int k = 0; k < 3; ++k)
+        normal[k] = -normal[k];
+    double old_normal[3] = {h.rotation[6], h.rotation[7], h.rotation[8]};
+    double alignment =
+        fmin(fabs((old_normal[0] * normal[0] + old_normal[1] * normal[1]) +
+                  old_normal[2] * normal[2]),
+             1.0);
+    // tolerance holds the cosine of the angle.
+    changed_frame = !h.observed || alignment < tolerance;
+    h.observed = 1;
+  } else if (!h.observed) {
+    // As the reference: no frame yet, so nothing to draw.
+    return kImageDone;
+  }
+  if (!changed_frame)
+    return kSameFrame;
+  double x[3], y[3];
+  unit_orthogonal(normal, x);
+  y[0] = normal[1] * x[2] - normal[2] * x[1];
+  y[1] = normal[2] * x[0] - normal[0] * x[2];
+  y[2] = normal[0] * x[1] - normal[1] * x[0];
+  double norm = sqrt((y[0] * y[0] + y[1] * y[1]) + y[2] * y[2]);
+  for (int k = 0; k < 3; ++k)
+    y[k] /= norm;
+  for (int k = 0; k < 9; ++k)
+    h.previous_rotation[k] = h.rotation[k];
+  for (int k = 0; k < 3; ++k) {
+    h.previous_origin[k] = h.origin[k];
+    h.rotation[k] = x[k];
+    h.rotation[3 + k] = y[k];
+    h.rotation[6 + k] = normal[k];
+    h.origin[k] = mean[k];
+  }
+  // Image bounds from the voxel corners projected into the plane.
+  double inv = 1.0 / pixel_size;
+  double corner[3] = {g.key.x * resolution, g.key.y * resolution,
+                      g.key.z * resolution};
+  double u_min = INFINITY, u_max = -INFINITY, v_min = INFINITY,
+         v_max = -INFINITY;
+  for (int dx = 0; dx < 2; ++dx)
+    for (int dy = 0; dy < 2; ++dy)
+      for (int dz = 0; dz < 2; ++dz) {
+        double c[3] = {corner[0] + dx * resolution, corner[1] + dy * resolution,
+                       corner[2] + dz * resolution},
+               uv[3];
+        to_camera(c, h.origin, h.rotation, uv);
+        u_min = fmin(u_min, uv[0]);
+        u_max = fmax(u_max, uv[0]);
+        v_min = fmin(v_min, uv[1]);
+        v_max = fmax(v_max, uv[1]);
+      }
+  new_size[0] = min(uint32_t(ceil((u_max - u_min) * inv)) + 1, side);
+  new_size[1] = min(uint32_t(ceil((v_max - v_min) * inv)) + 1, side);
+  for (int k = 0; k < 3; ++k)
+    new_origin[k] =
+        h.origin[k] + ((h.rotation[k] * u_min + h.rotation[3 + k] * v_min) +
+                       h.rotation[6 + k] * 0.0);
+  return kNewFrame;
+}
+
+// First step of IntensityImage::integrate, one thread per group: the point
+// sums in point order, then the plane frame. A new frame takes its origin and
+// size here, the pixels follow in update_pixels.
+__global__ void refit_images(const Cell *cells, const DeviceGroup *groups,
+                             uint32_t n, const IntensityRecord *records,
+                             ImageHeader *headers, ImageFrame *frames,
+                             uint32_t side, double pixel_size,
+                             double resolution, double tolerance) {
+  uint32_t gi = blockIdx.x * blockDim.x + threadIdx.x;
+  if (gi >= n)
+    return;
+  const DeviceGroup g = groups[gi];
+  ImageFrame f{kImageDone, 0, 0};
+  int slot = cells[g.cell].image;
+  if (slot < 0) {
+    frames[gi] = f;
+    return;
+  }
+  ImageHeader &h = headers[slot];
+  double sum[3] = {h.sum[0], h.sum[1], h.sum[2]};
+  double outer[6];
+  for (int k = 0; k < 6; ++k)
+    outer[k] = h.outer[k];
+  for (uint32_t k = g.begin; k < g.end; ++k) {
+    const double *p = records[k].p;
+    for (int a = 0; a < 3; ++a)
+      sum[a] += p[a];
+    outer[0] += p[0] * p[0];
+    outer[1] += p[0] * p[1];
+    outer[2] += p[0] * p[2];
+    outer[3] += p[1] * p[1];
+    outer[4] += p[1] * p[2];
+    outer[5] += p[2] * p[2];
+  }
+  for (int a = 0; a < 3; ++a)
+    h.sum[a] = sum[a];
+  for (int k = 0; k < 6; ++k)
+    h.outer[k] = outer[k];
+  h.count += g.end - g.begin;
+  f.old_width = h.width;
+  f.old_height = h.height;
+  uint32_t new_size[2];
+  double new_origin[3];
+  f.mode = refit_image(h, g, pixel_size, resolution, tolerance, side,
+                       new_size, new_origin);
+  if (f.mode == kNewFrame) {
+    for (int k = 0; k < 3; ++k)
+      h.origin[k] = new_origin[k];
+    h.width = new_size[0];
+    h.height = new_size[1];
+  }
+  frames[gi] = f;
+}
+
+// The pixels of IntensityImage::integrate, one block of kImageThreads
+// threads per group and one thread per pixel. The points of a pixel add up in
+// scan order. Shared memory holds 30 bytes per pixel of the image side.
+__global__ void __launch_bounds__(kImageThreads)
+    update_pixels(const Cell *cells, const DeviceGroup *groups,
+                  const IntensityRecord *records, const ImageHeader *headers,
+                  const ImageFrame *frames, ImagePixels px, uint32_t side,
+                  double pixel_size) {
+  const ImageFrame f = frames[blockIdx.x];
+  if (f.mode == kImageDone)
+    return;
+  const DeviceGroup g = groups[blockIdx.x];
+  const int slot = cells[g.cell].image;
+  const ImageHeader &h = headers[slot];
+  const uint32_t tid = threadIdx.x;
+  const uint32_t pixels = side * side;
+  extern __shared__ float shared[];
+  // The old pixels while the frame changes.
+  float *old_w = shared, *old_iw = old_w + pixels, *old_i = old_iw + pixels;
+  int *winner = reinterpret_cast<int *>(old_i + pixels);
+  float *support = reinterpret_cast<float *>(winner + pixels);
+  float *isupport = support + pixels, *weighted = isupport + pixels;
+  int *chunk_pixel = reinterpret_cast<int *>(weighted + pixels);
+  float *chunk_weight = reinterpret_cast<float *>(chunk_pixel + kImageThreads);
+  float *chunk_intensity = chunk_weight + kImageThreads;
+  unsigned char *changed =
+      reinterpret_cast<unsigned char *>(chunk_intensity + kImageThreads);
+  unsigned char *dilated = changed + pixels;
+
+  float *weights = px.weights + size_t(slot) * pixels;
+  float *iweights = px.intensity_weights + size_t(slot) * pixels;
+  float *intensity = px.intensity + size_t(slot) * pixels;
+  float *smoothed = px.smoothed + size_t(slot) * pixels;
+  const double inv = 1.0 / pixel_size;
+  const uint32_t width = h.width, height = h.height, n_px = width * height;
+  for (uint32_t k = tid; k < pixels; k += kImageThreads)
+    changed[k] = 0;
+  if (f.mode == kNewFrame) {
+    const uint32_t old_pixels = f.old_width * f.old_height;
+    for (uint32_t k = tid; k < old_pixels; k += kImageThreads) {
+      old_w[k] = weights[k];
+      old_iw[k] = iweights[k];
+      old_i[k] = intensity[k];
+    }
+    for (uint32_t k = tid; k < pixels; k += kImageThreads)
+      winner[k] = -1;
+    __syncthreads();
+    for (uint32_t k = tid; k < pixels; k += kImageThreads) {
+      weights[k] = 0;
+      iweights[k] = 0;
+      intensity[k] = 0;
+      smoothed[k] = 0;
+    }
+    // Reproject the old pixels, lifted onto the old plane, into the new
+    // frame. Where several land on one pixel, the last in raster order wins.
+    for (uint32_t index = tid; index < old_pixels; index += kImageThreads) {
+      if (old_w[index] == 0)
+        continue;
+      uint32_t i = index / f.old_width, j = index % f.old_width;
+      double oc[3] = {j * pixel_size, i * pixel_size, 0}, world[3];
+      for (int r = 0; r < 3; ++r)
+        world[r] = ((h.previous_rotation[r] * oc[0] +
+                     h.previous_rotation[3 + r] * oc[1]) +
+                    h.previous_rotation[6 + r] * oc[2]) +
+                   h.previous_origin[r];
+      double c[3];
+      to_camera(world, h.origin, h.rotation, c);
+      double x = round(c[0] * inv), y = round(c[1] * inv);
+      if (x < 0 || y < 0 || x >= width || y >= height)
+        continue;
+      atomicMax(&winner[uint32_t(y) * width + uint32_t(x)], int(index));
+    }
+    __syncthreads();
+    for (uint32_t k = tid; k < n_px; k += kImageThreads) {
+      int from = winner[k];
+      if (from < 0)
+        continue;
+      weights[k] = old_w[from];
+      iweights[k] = old_iw[from];
+      intensity[k] = old_i[from];
+      changed[k] = 1;
+    }
+  }
+  // This scan's sums per pixel, then one update of each pixel mean. The
+  // thread of a pixel adds its points in scan order.
+  for (uint32_t k = tid; k < n_px; k += kImageThreads)
+    support[k] = isupport[k] = weighted[k] = 0;
+  __syncthreads();
+  for (uint32_t begin = g.begin; begin < g.end; begin += kImageThreads) {
+    uint32_t k = begin + tid;
+    if (k < g.end) {
+      double c[3];
+      to_camera(records[k].p, h.origin, h.rotation, c);
+      double x = round(c[0] * inv), y = round(c[1] * inv);
+      int pixel = -1;
+      if (!(x < 0 || y < 0 || x >= width || y >= height)) {
+        pixel = int(uint32_t(y) * width + uint32_t(x));
+        changed[pixel] = 1;
+      }
+      chunk_pixel[tid] = pixel;
+      chunk_weight[tid] = records[k].weight;
+      chunk_intensity[tid] = records[k].intensity;
+    }
+    __syncthreads();
+    uint32_t staged = min(kImageThreads, g.end - begin);
+    for (uint32_t q = 0; q < staged; ++q) {
+      int pixel = chunk_pixel[q];
+      if (pixel < 0 || uint32_t(pixel) % kImageThreads != tid)
+        continue;
+      float w = chunk_weight[q];
+      support[pixel] += w;
+      if (chunk_intensity[q] >= 0) {
+        isupport[pixel] += w;
+        weighted[pixel] += w * chunk_intensity[q];
+      }
+    }
+    __syncthreads();
+  }
+  for (uint32_t k = tid; k < n_px; k += kImageThreads) {
+    if (!changed[k] || support[k] == 0)
+      continue;
+    weights[k] += support[k];
+    float old = iweights[k], total = old + isupport[k];
+    if (total > 0) {
+      intensity[k] = (intensity[k] * old + weighted[k]) / total;
+      iweights[k] = total;
+    }
+  }
+  __syncthreads();
+  // Smooth the changed pixels and their observed neighbours.
+  for (uint32_t k = tid; k < n_px; k += kImageThreads) {
+    if (f.mode == kNewFrame) {
+      dilated[k] = changed[k];
+      continue;
+    }
+    uint32_t i = k / width, j = k % width;
+    unsigned char near_change = 0;
+    if (weights[k] > 0)
+      for (uint32_t ii = i > 0 ? i - 1 : 0; ii <= min(i + 1, height - 1); ++ii)
+        for (uint32_t jj = j > 0 ? j - 1 : 0; jj <= min(j + 1, width - 1); ++jj)
+          near_change |= changed[ii * width + jj];
+    dilated[k] = near_change;
+  }
+  __syncthreads();
+  for (uint32_t k = tid; k < n_px; k += kImageThreads) {
+    if (!dilated[k])
+      continue;
+    int i = int(k / width), j = int(k % width);
+    float sum = 0, total = 0;
+    for (int ki = 0; ki < 3; ++ki)
+      for (int kj = 0; kj < 3; ++kj) {
+        int ii = i - 1 + ki, jj = j - 1 + kj;
+        if (ii < 0 || jj < 0 || ii >= int(height) || jj >= int(width))
+          continue;
+        int index = ii * int(width) + jj;
+        if (weights[index] > 0) {
+          sum += intensity[index] * kGauss[ki][kj];
+          total += kGauss[ki][kj];
+        }
+      }
+    if (total > 0)
+      smoothed[k] = sum / total;
+  }
+}
+// Shared memory of update_pixels for images of `side` pixels a side.
+static size_t pixel_shared_bytes(uint32_t side) {
+  return size_t(side) * side * (7 * sizeof(float) + 2) +
+         kImageThreads * 3 * sizeof(float);
+}
+
+// Structure tensor of the smoothed image from central differences, one
+// thread per group, summed in raster order.
+__global__ void structure_tensors(const Cell *cells, const DeviceGroup *groups,
+                                  uint32_t n, const ImageFrame *frames,
+                                  ImageHeader *headers, ImagePixels px,
+                                  uint32_t side) {
+  uint32_t gi = blockIdx.x * blockDim.x + threadIdx.x;
+  if (gi >= n || frames[gi].mode == kImageDone)
+    return;
+  int slot = cells[groups[gi].cell].image;
+  ImageHeader &h = headers[slot];
+  const uint32_t pixels = side * side, width = h.width, height = h.height;
+  const float *weights = px.weights + size_t(slot) * pixels;
+  const float *smoothed = px.smoothed + size_t(slot) * pixels;
+  double sxx = 0, sxy = 0, syy = 0;
+  for (uint32_t i = 1; i + 1 < height; ++i)
+    for (uint32_t j = 1; j + 1 < width; ++j) {
+      uint32_t k = i * width + j;
+      if (!(weights[k] > 0 && weights[k - 1] > 0 && weights[k + 1] > 0 &&
+            weights[k - width] > 0 && weights[k + width] > 0))
+        continue;
+      double gx = double(smoothed[k + 1]) - double(smoothed[k - 1]);
+      double gy = double(smoothed[k + width]) - double(smoothed[k - width]);
+      sxx += gx * gx;
+      sxy += gx * gy;
+      syy += gy * gy;
+    }
+  h.structure[0] = sxx;
+  h.structure[1] = sxy;
+  h.structure[2] = syy;
+}
+
+__device__ int image_slot(Level l, int3 key) {
+  int index = lookup(l, key);
+  return index < 0 ? -1 : l.cells[index].image;
+}
+// The view of the image of each kept group after the integration.
+__global__ void group_views(const Cell *cells, const DeviceGroup *groups,
+                            uint32_t n, const ImageHeader *headers,
+                            IntensityView *out) {
+  uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n)
+    return;
+  IntensityView v{};
+  int slot = cells[groups[i].cell].image;
+  if (slot >= 0 && headers[slot].observed) {
+    const ImageHeader &h = headers[slot];
+    v.valid = 1;
+    for (int k = 0; k < 9; ++k)
+      v.rotation[k] = h.rotation[k];
+    for (int k = 0; k < 3; ++k) {
+      v.centroid[k] = h.centroid[k];
+      v.structure[k] = h.structure[k];
+    }
+  }
+  out[i] = v;
+}
+
+// Masked bilinear sample with central-difference gradients in pixels.
+__device__ bool sample_value_and_gradient(const float *values,
+                                          const float *weights, int width,
+                                          int height, double x, double y,
+                                          double *value, double *gx,
+                                          double *gy) {
+  int x0 = int(floor(x)), y0 = int(floor(y)), x1 = x0 + 1, y1 = y0 + 1;
+  int max_x = width - 1, max_y = height - 1;
+  if (x0 < 0 || y0 < 0 || x1 > max_x || y1 > max_y)
+    return false;
+  auto at = [&](int xx, int yy) { return yy * width + xx; };
+  auto valid = [&](int xx, int yy) { return weights[at(xx, yy)] > 0 ? 1.0 : 0.0; };
+  auto val = [&](int xx, int yy) { return double(values[at(xx, yy)]); };
+  double dx = x - x0, dy = y - y0, dx1 = 1.0 - dx, dy1 = 1.0 - dy;
+  double v00 = valid(x0, y0), v01 = valid(x1, y0), v10 = valid(x0, y1),
+         v11 = valid(x1, y1);
+  double w0 = dx1 * dy1 * v00, w1 = dx * dy1 * v01, w2 = dx1 * dy * v10,
+         w3 = dx * dy * v11;
+  double ws = ((w0 + w1) + w2) + w3;
+  if (ws == 0.0)
+    return false;
+  *value = (((w0 * val(x0, y0) + w1 * val(x1, y0)) + w2 * val(x0, y1)) +
+            w3 * val(x1, y1)) /
+           ws;
+  *gx = 0;
+  *gy = 0;
+  if (x0 >= 1 && x1 < max_x) {
+    int xm = x0 - 1, xp = x1 + 1;
+    double wm0 = dx1 * dy1 * valid(xm, y0), wm1 = dx * dy1 * v00,
+           wm2 = dx1 * dy * valid(xm, y1), wm3 = dx * dy * v10;
+    double wp0 = dx1 * dy1 * v01, wp1 = dx * dy1 * valid(xp, y0),
+           wp2 = dx1 * dy * v11, wp3 = dx * dy * valid(xp, y1);
+    double wms = ((wm0 + wm1) + wm2) + wm3, wps = ((wp0 + wp1) + wp2) + wp3;
+    if (wms > 0.0 && wps > 0.0) {
+      double vm = (((wm0 * val(xm, y0) + wm1 * val(x0, y0)) + wm2 * val(xm, y1)) +
+                   wm3 * val(x0, y1)) /
+                  wms;
+      double vp = (((wp0 * val(x1, y0) + wp1 * val(xp, y0)) + wp2 * val(x1, y1)) +
+                   wp3 * val(xp, y1)) /
+                  wps;
+      *gx = 0.5 * (vp - vm);
+    }
+  }
+  if (y0 >= 1 && y1 < max_y) {
+    int ym = y0 - 1, yp = y1 + 1;
+    double wm0 = dx1 * dy1 * valid(x0, ym), wm1 = dx * dy1 * valid(x1, ym),
+           wm2 = dx1 * dy * v00, wm3 = dx * dy * v01;
+    double wp0 = dx1 * dy1 * v10, wp1 = dx * dy1 * v11,
+           wp2 = dx1 * dy * valid(x0, yp), wp3 = dx * dy * valid(x1, yp);
+    double wms = ((wm0 + wm1) + wm2) + wm3, wps = ((wp0 + wp1) + wp2) + wp3;
+    if (wms > 0.0 && wps > 0.0) {
+      double vm = (((wm0 * val(x0, ym) + wm1 * val(x1, ym)) + wm2 * val(x0, y0)) +
+                   wm3 * val(x1, y0)) /
+                  wms;
+      double vp = (((wp0 * val(x0, y1) + wp1 * val(x1, y1)) + wp2 * val(x0, yp)) +
+                   wp3 * val(x1, yp)) /
+                  wps;
+      *gy = 0.5 * (vp - vm);
+    }
+  }
+  return true;
+}
+
+// The weighted photometric row of each sample, as IntensityImage::weighted_row.
+__global__ void photometric_rows(Level l, const IntensitySample *samples,
+                                 uint32_t n, Pose pose, double resolution,
+                                 const ImageHeader *headers, ImagePixels px,
+                                 uint32_t side, double pixel_size,
+                                 double weight, double huber,
+                                 IntensityRow *out) {
+  uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n)
+    return;
+  IntensityRow row{};
+  out[i] = row;
+  double p[3];
+  rotate(pose, samples[i].x, samples[i].y, samples[i].z, p);
+  double inverse = 1.0 / resolution;
+  int3 key = make_int3(int(floor(p[0] * inverse)), int(floor(p[1] * inverse)),
+                       int(floor(p[2] * inverse)));
+  int slot = image_slot(l, key);
+  if (slot < 0 || !headers[slot].observed) {
+    // The neighbour whose centroid lies closest, as IVoxHashMap::image_near.
+    const int offsets[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0},
+                               {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+    double best = INFINITY;
+    slot = -1;
+    for (int k = 0; k < 6; ++k) {
+      int s = image_slot(l, make_int3(key.x + offsets[k][0], key.y + offsets[k][1],
+                                      key.z + offsets[k][2]));
+      if (s < 0 || !headers[s].observed)
+        continue;
+      const double *c = headers[s].centroid;
+      double d0 = p[0] - c[0], d1 = p[1] - c[1], d2 = p[2] - c[2];
+      double distance = (d0 * d0 + d1 * d1) + d2 * d2;
+      if (slot < 0 || distance <= best) {
+        best = distance;
+        slot = s;
+      }
+    }
+    if (slot < 0)
+      return;
+  }
+  const ImageHeader &h = headers[slot];
+  double inv = 1.0 / pixel_size, c[3];
+  double d[3] = {p[0] - h.origin[0], p[1] - h.origin[1], p[2] - h.origin[2]};
+  for (int r = 0; r < 3; ++r)
+    c[r] = (h.rotation[3 * r] * d[0] + h.rotation[3 * r + 1] * d[1]) +
+           h.rotation[3 * r + 2] * d[2];
+  uint32_t pixels = side * side;
+  double value, gx, gy;
+  if (!sample_value_and_gradient(px.smoothed + size_t(slot) * pixels,
+                                 px.weights + size_t(slot) * pixels,
+                                 int(h.width), int(h.height), c[0] * inv,
+                                 c[1] * inv, &value, &gx, &gy))
+    return;
+  double residual = (double(samples[i].intensity) - value) * weight;
+  double w = sqrt(huber / fmax(fabs(residual), huber));
+  row.valid = 1;
+  row.residual = residual * w;
+  for (int k = 0; k < 3; ++k)
+    row.gradient[k] =
+        -((h.rotation[k] * gx + h.rotation[3 + k] * gy) * inv) * (weight * w);
+  out[i] = row;
+}
+
 } // namespace mr
 
 bool multiresolution_active_impl() { return mr::state != nullptr; }
@@ -833,6 +1747,17 @@ void add_multiresolution_impl(cudaStream_t stream, Point *points, uint32_t n,
       MR_CHECK(cudaMemsetAsync(s.evicted.p, 0, count, stream));
       flag_evicted<<<blocks(excess), 256, 0, stream>>>(
           s.evict.p, excess, s.scratch.p, s.evicted.p, s.evicted_cells.p);
+      if (i == 1 && mr::intensity != nullptr) {
+        // Evicted cells free their images.
+        std::vector<Cell> gone(excess);
+        MR_CHECK(cudaMemcpyAsync(gone.data(), s.evicted_cells.p,
+                                 excess * sizeof(Cell), cudaMemcpyDeviceToHost,
+                                 stream));
+        MR_CHECK(cudaStreamSynchronize(stream));
+        for (auto &c : gone)
+          if (c.image >= 0)
+            s.freed.push_back(c.image);
+      }
       uint32_t kept = select_flagged_if(stream, s.scratch.p, s.evicted.p,
                                         l.cells_next.p, count, NotFlagged{});
       assert(kept == n_next);
@@ -930,6 +1855,287 @@ void get_multiresolution_impl(Point *points, uint32_t *size) {
   *size = total;
 }
 void cleanup_multiresolution_impl() {
+  delete mr::intensity;
+  mr::intensity = nullptr;
   delete mr::state;
   mr::state = nullptr;
+}
+
+bool intensity_active_impl() { return mr::intensity != nullptr; }
+void intensity_init_impl(uint32_t max_images, uint32_t side, double pixel_size,
+                         double tolerance) {
+  using namespace mr;
+  assert(state && side * side <= kMaxPixels);
+  // A new pool starts empty, also when the map is reused.
+  delete intensity;
+  intensity = new IntensityState();
+  auto &t = *intensity;
+  t.max_images = max_images;
+  t.side = side;
+  t.pixel_size = pixel_size;
+  t.tolerance = tolerance;
+  size_t pixels = size_t(max_images) * side * side;
+  t.headers.reserve(max_images);
+  t.weights.reserve(pixels);
+  t.intensity_weights.reserve(pixels);
+  t.intensity.reserve(pixels);
+  t.smoothed.reserve(pixels);
+  t.evicted_flags.reserve(max_images);
+  t.counts.reserve(kCounts);
+  t.count_host.reserve(1);
+}
+
+namespace mr {
+// Order-preserving compaction of the items whose flag `op` keeps. The count
+// stays on the device, so nothing waits.
+template <class In, class Flags, class Out, class Op>
+static void select_flagged_async(cudaStream_t stream, In in, Flags flags,
+                                 Out out, uint32_t *count, uint32_t n, Op op) {
+  cub_call([&](void *temp, size_t &bytes) {
+    return cub::DeviceSelect::FlaggedIf(temp, bytes, in, flags, out, count, n,
+                                        op, stream);
+  });
+}
+// Read a device count and the items it counts. One wait in the common case:
+// the first copy takes as many items as `hint` guesses from the last call.
+template <class T>
+static uint32_t read_counted(cudaStream_t stream, const uint32_t *count,
+                             const T *items, uint32_t limit, uint32_t &hint,
+                             Pinned<T> &host, T *out, uint32_t capacity) {
+  auto &t = *intensity;
+  host.reserve(limit);
+  uint32_t guess = hint < limit ? hint : limit;
+  MR_CHECK(cudaMemcpyAsync(t.count_host.p, count, sizeof(uint32_t),
+                           cudaMemcpyDeviceToHost, stream));
+  if (guess)
+    MR_CHECK(cudaMemcpyAsync(host.p, items, guess * sizeof(T),
+                             cudaMemcpyDeviceToHost, stream));
+  MR_CHECK(cudaStreamSynchronize(stream));
+  uint32_t n = *t.count_host.p;
+  if (n > guess) {
+    MR_CHECK(cudaMemcpyAsync(host.p + guess, items + guess,
+                             (n - guess) * sizeof(T), cudaMemcpyDeviceToHost,
+                             stream));
+    MR_CHECK(cudaStreamSynchronize(stream));
+  }
+  hint = n + n / 4 + 64;
+  uint32_t written = n < capacity ? n : capacity;
+  if (written)
+    memcpy(out, host.p, written * sizeof(T));
+  return n;
+}
+} // namespace mr
+
+uint32_t intensity_upload_impl(cudaStream_t stream, const Point *points,
+                               uint32_t n, ScanNormalization normalization) {
+  using namespace mr;
+  auto &t = *intensity;
+  t.n_points = n;
+  if (!n)
+    return 1;
+  t.staged.reserve(n);
+  memcpy(t.staged.p, points, size_t(n) * sizeof(Point));
+  t.points.reserve(n);
+  MR_CHECK(cudaMemcpyAsync(t.points.p, t.staged.p, size_t(n) * sizeof(Point),
+                           cudaMemcpyHostToDevice, stream));
+  if (normalization.mode != 0)
+    scan_normalize_impl(stream, t.points.p, n, normalization);
+  return 1;
+}
+uint32_t intensity_scan_impl(cudaStream_t stream, Point *out,
+                             uint32_t capacity) {
+  using namespace mr;
+  auto &t = *intensity;
+  uint32_t n = t.n_points < capacity ? t.n_points : capacity;
+  if (n) {
+    MR_CHECK(cudaMemcpyAsync(out, t.points.p, size_t(n) * sizeof(Point),
+                             cudaMemcpyDeviceToHost, stream));
+    MR_CHECK(cudaStreamSynchronize(stream));
+  }
+  return t.n_points;
+}
+uint32_t intensity_downsample_impl(cudaStream_t stream, double step,
+                                   Pose pose, double inverse,
+                                   IntensityDown *out, uint32_t capacity) {
+  using namespace mr;
+  auto &t = *intensity;
+  uint32_t n = t.n_points;
+  if (!n)
+    return 0;
+  t.down.reserve(n);
+  t.keep.reserve(n);
+  t.indices.reserve(n);
+  t.down_indices.reserve(n);
+  t.down_out.reserve(n);
+  down_entries<<<blocks(n), 256, 0, stream>>>(t.points.p, n, step, t.down.p);
+  stable_sort(stream, t.down.p, n, DownLess{});
+  down_heads<<<blocks(n), 256, 0, stream>>>(t.down.p, n, t.keep.p);
+  iota<<<blocks(n), 256, 0, stream>>>(t.indices.p, n);
+  select_flagged_async(stream, t.indices.p, t.keep.p, t.down_indices.p,
+                       t.counts.p + kDownsampled, n, Flag{});
+  // In image-level cell order, by index inside a cell.
+  down_cells<<<blocks(n), 256, 0, stream>>>(t.points.p, t.down_indices.p,
+                                            t.counts.p, n, pose, inverse,
+                                            t.down.p);
+  stable_sort(stream, t.down.p, n, DownLess{});
+  down_emit<<<blocks(n), 256, 0, stream>>>(t.down.p, t.points.p, n,
+                                           t.down_out.p);
+  MR_CHECK(cudaGetLastError());
+  return read_counted(stream, t.counts.p + kDownsampled, t.down_out.p, n,
+                      t.down_hint, t.down_out_host, out, capacity);
+}
+uint32_t intensity_groups_impl(cudaStream_t stream, Pose pose,
+                               IntensityGroup *out, uint32_t capacity) {
+  using namespace mr;
+  auto &t = *intensity;
+  t.n_groups = 0;
+  uint32_t n = t.n_points;
+  if (!n)
+    return 0;
+  t.records.reserve(n);
+  t.flags.reserve(n);
+  t.keep.reserve(n);
+  t.indices.reserve(n);
+  t.heads.reserve(n);
+  t.groups.reserve(n);
+  t.kept_groups.reserve(n);
+  t.group_summaries.reserve(n);
+  MR_CHECK(cudaMemsetAsync(t.counts.p, 0, kCounts * sizeof(uint32_t), stream));
+  Level l = view(1);
+  intensity_records<<<blocks(n), 256, 0, stream>>>(t.points.p, n, pose,
+                                                   l.resolution, t.records.p);
+  // Stable, so the points of a cell keep their scan order.
+  stable_sort(stream, t.records.p, n, RecordLess{});
+  record_heads<<<blocks(n), 256, 0, stream>>>(t.records.p, n, t.flags.p,
+                                              t.indices.p, t.counts.p);
+  select_flagged_async(stream, t.indices.p, t.flags.p, t.heads.p,
+                       t.counts.p + kHeads, n, Flag{});
+  record_groups<<<blocks(n), 256, 0, stream>>>(
+      t.records.p, t.heads.p, t.counts.p, n, l, t.groups.p, t.keep.p);
+  select_flagged_async(stream, t.groups.p, t.keep.p, t.kept_groups.p,
+                       t.counts.p + kKeptGroups, n, Flag{});
+  summarize_groups<<<blocks(n), 256, 0, stream>>>(t.kept_groups.p, t.counts.p,
+                                                  n, t.group_summaries.p);
+  MR_CHECK(cudaGetLastError());
+  t.n_groups = read_counted(stream, t.counts.p + kKeptGroups,
+                            t.group_summaries.p, n, t.groups_hint,
+                            t.group_summaries_host, out, capacity);
+  return t.n_groups;
+}
+void intensity_apply_impl(cudaStream_t stream, const uint32_t *evicted,
+                          uint32_t n_evicted, const IntensityAssign *assigned,
+                          uint32_t n_assigned) {
+  using namespace mr;
+  auto &t = *intensity;
+  Level l = view(1);
+  ImagePixels px{t.weights.p, t.intensity_weights.p, t.intensity.p,
+                 t.smoothed.p};
+  uint32_t pixels = t.side * t.side;
+  if (n_evicted) {
+    t.evicted.reserve(n_evicted);
+    t.evicted_host.reserve(n_evicted);
+    memcpy(t.evicted_host.p, evicted, n_evicted * sizeof(uint32_t));
+    MR_CHECK(cudaMemcpyAsync(t.evicted.p, t.evicted_host.p,
+                             n_evicted * sizeof(uint32_t),
+                             cudaMemcpyHostToDevice, stream));
+    MR_CHECK(cudaMemsetAsync(t.evicted_flags.p, 0, t.max_images, stream));
+    flag_slots<<<blocks(n_evicted), 256, 0, stream>>>(t.evicted.p, n_evicted,
+                                                      t.evicted_flags.p);
+    if (l.n)
+      clear_evicted_images<<<blocks(l.n), 256, 0, stream>>>(
+          l.cells, l.n, t.evicted_flags.p);
+  }
+  if (n_assigned) {
+    t.assigned.reserve(n_assigned);
+    t.assigned_host.reserve(n_assigned);
+    memcpy(t.assigned_host.p, assigned, n_assigned * sizeof(IntensityAssign));
+    MR_CHECK(cudaMemcpyAsync(t.assigned.p, t.assigned_host.p,
+                             n_assigned * sizeof(IntensityAssign),
+                             cudaMemcpyHostToDevice, stream));
+    assign_images<<<n_assigned, 256, 0, stream>>>(
+        l.cells, t.kept_groups.p, t.assigned.p, t.headers.p, px, pixels);
+  }
+  t.n_views = t.n_groups;
+  if (t.n_groups) {
+    t.frames.reserve(t.n_groups);
+    refit_images<<<blocks(t.n_groups), 256, 0, stream>>>(
+        l.cells, t.kept_groups.p, t.n_groups, t.records.p, t.headers.p,
+        t.frames.p, t.side, t.pixel_size, double(l.resolution), t.tolerance);
+    update_pixels<<<t.n_groups, kImageThreads, pixel_shared_bytes(t.side),
+                    stream>>>(l.cells, t.kept_groups.p, t.records.p,
+                              t.headers.p, t.frames.p, px, t.side,
+                              t.pixel_size);
+    structure_tensors<<<blocks(t.n_groups), 256, 0, stream>>>(
+        l.cells, t.kept_groups.p, t.n_groups, t.frames.p, t.headers.p, px,
+        t.side);
+    // The host caches the views of the updated images. The copy completes
+    // while the host goes on, intensity_take_views waits for it.
+    t.views.reserve(t.n_groups);
+    t.views_host.reserve(t.n_groups);
+    group_views<<<blocks(t.n_groups), 256, 0, stream>>>(
+        l.cells, t.kept_groups.p, t.n_groups, t.headers.p, t.views.p);
+    MR_CHECK(cudaMemcpyAsync(t.views_host.p, t.views.p,
+                             t.n_groups * sizeof(IntensityView),
+                             cudaMemcpyDeviceToHost, stream));
+  }
+  MR_CHECK(cudaGetLastError());
+}
+uint32_t intensity_take_views_impl(cudaStream_t stream, IntensityView *out,
+                                   uint32_t capacity) {
+  auto &t = *mr::intensity;
+  uint32_t n = t.n_views;
+  t.n_views = 0;
+  if (!n)
+    return 0;
+  MR_CHECK(cudaStreamSynchronize(stream));
+  uint32_t written = n < capacity ? n : capacity;
+  memcpy(out, t.views_host.p, written * sizeof(IntensityView));
+  return n;
+}
+uint32_t intensity_take_freed_impl(uint32_t *out, uint32_t capacity) {
+  auto &freed = mr::state->freed;
+  uint32_t n = uint32_t(freed.size()) < capacity ? uint32_t(freed.size())
+                                                 : capacity;
+  for (uint32_t i = 0; i < n; ++i)
+    out[i] = uint32_t(freed[i]);
+  freed.erase(freed.begin(), freed.begin() + n);
+  return n;
+}
+void intensity_samples_impl(cudaStream_t stream,
+                            const IntensitySample *samples, uint32_t n) {
+  using namespace mr;
+  auto &t = *intensity;
+  t.n_samples = n;
+  if (!n)
+    return;
+  t.samples.reserve(n);
+  t.samples_host.reserve(n);
+  memcpy(t.samples_host.p, samples, n * sizeof(IntensitySample));
+  MR_CHECK(cudaMemcpyAsync(t.samples.p, t.samples_host.p,
+                           n * sizeof(IntensitySample), cudaMemcpyHostToDevice,
+                           stream));
+}
+void intensity_rows_impl(cudaStream_t stream, uint32_t n, Pose pose,
+                         double weight, double huber, IntensityRow *out) {
+  using namespace mr;
+  auto &t = *intensity;
+  assert(n == t.n_samples);
+  if (!n)
+    return;
+  t.rows.reserve(n);
+  t.rows_host.reserve(n);
+  Level l = view(1);
+  ImagePixels px{t.weights.p, t.intensity_weights.p, t.intensity.p,
+                 t.smoothed.p};
+  photometric_rows<<<blocks(n), 256, 0, stream>>>(
+      l, t.samples.p, n, pose, double(l.resolution), t.headers.p, px, t.side,
+      t.pixel_size, weight, huber, t.rows.p);
+  MR_CHECK(cudaMemcpyAsync(t.rows_host.p, t.rows.p, n * sizeof(IntensityRow),
+                           cudaMemcpyDeviceToHost, stream));
+  MR_CHECK(cudaStreamSynchronize(stream));
+  memcpy(out, t.rows_host.p, n * sizeof(IntensityRow));
+}
+void intensity_cleanup_impl() {
+  delete mr::intensity;
+  mr::intensity = nullptr;
 }

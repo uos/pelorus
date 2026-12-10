@@ -38,7 +38,7 @@ impl MetalBuffer {
     }
 
     pub fn capacity(&self) -> usize {
-        self.buf.length() as usize / self.element_size
+        self.buf.length() / self.element_size
     }
 
     pub fn as_slice<T: Pod>(&self) -> &[T] {
@@ -87,6 +87,6 @@ impl MetalBuffer {
     }
 
     pub(crate) fn metal_buffer(&self) -> &ProtocolObject<dyn MTLBuffer> {
-        &*self.buf
+        &self.buf
     }
 }

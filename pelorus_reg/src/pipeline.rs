@@ -15,7 +15,17 @@ use pelorus_core::{
     ImuMsg, ImuPosePrediction, ImuPredictor, ImuPredictorUndistort, KinematicModel, LidarVendor,
     LioConfig, OdomMsg,
 };
-use pelorus_localmap::{IVoxHashMap, IVoxNearbyType};
+use pelorus_localmap::{IVoxHashMap, IVoxNearbyType, IntensitySettings};
+
+/// The settings of the intensity images, for every map that holds them.
+pub(crate) fn intensity_settings(config: &LioConfig) -> IntensitySettings {
+    IntensitySettings {
+        voxels: config.intensity.voxels,
+        min_incidence_deg: config.intensity.min_incidence_deg,
+        max_images: config.intensity.max_images,
+        ..IntensitySettings::default()
+    }
+}
 use pelorus_sync::{ImuInitCallback, ImuSyncMode, SteppedSynchronizer, SteppedSynchronizerHooks};
 #[cfg(feature = "threads")]
 use pelorus_sync::{Synchronizer, SynchronizerHooks};
@@ -57,6 +67,10 @@ impl Pipeline {
             let up = config.base_to_lidar.rotation * Vector3::z();
             ivox.set_planar(up.cast());
         }
+        let intensity = config.intensity.enabled() && !config.lidar_planar;
+        if intensity {
+            ivox.enable_intensity(intensity_settings(config));
+        }
 
         let mut map = RegistrationState::new(
             ivox,
@@ -75,9 +89,16 @@ impl Pipeline {
                     .sync_params
                     .parallelism_decision_samples_per_mode,
                 parallelism_execution_policy: config.sync_params.parallelism_execution_policy,
+                preprocessing_backend: config.sync_params.preprocessing_backend,
             },
             None,
         );
+        if intensity {
+            map.enable_intensity(
+                config.intensity.scale,
+                config.sync_params.photometric.is_some(),
+            );
+        }
         if config.lidar_planar {
             map.ekf.planar = Some(crate::eqf::Planar::new(
                 config.base_to_lidar.rotation * Vector3::z(),
@@ -119,7 +140,12 @@ impl Pipeline {
     /// has to be released explicitly. Safe to call more than once. The registration
     /// reallocates it on the next scan.
     pub fn release_gpu_buffers(&mut self) {
-        self.map.lock_ignoring_poison().planes_gpu_buffer = None;
+        let mut map = self.map.lock_ignoring_poison();
+        map.planes_gpu_buffer = None;
+        #[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+        {
+            map.device_intensity = None;
+        }
     }
 
     pub fn lidar_vendor(&self) -> LidarVendor {

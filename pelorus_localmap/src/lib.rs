@@ -12,11 +12,12 @@ extern crate alloc;
 use alloc::{vec, vec::Vec};
 use localmap::Livodish;
 
-mod height_grid;
+mod intensity;
 pub mod localmap;
-pub use height_grid::{
-    DeviceHeightObservation, DeviceHeightPixel, DeviceHeightQuery, DeviceHeightTile, HeightGridMap,
-    HeightMatch,
+pub use intensity::{
+    ImagePool, ImageView, IntensityCandidates, IntensitySample, IntensitySettings,
+    NORMALIZATION_COLUMNS, NORMALIZATION_ROWS, NormalizedScan, PhotometricResidual, PoolGroup,
+    PoolPlan, ScanNormalization, normalize_scan_intensity,
 };
 mod multiresolution;
 pub use multiresolution::{DistributionLevel, MultiResolutionSnapshot};
@@ -68,7 +69,9 @@ pub struct IVoxHashMap {
     resolution: f32,
     scan_number: usize,
     livodish: localmap::Livodish,
-    multiresolution: Option<multiresolution::MultiResolutionMap>,
+    /// Intensity images beside the voxel slots of the single-resolution map.
+    intensity: Option<intensity::IntensityImages>,
+    multiresolution: Option<alloc::boxed::Box<multiresolution::MultiResolutionMap>>,
     /// Normal of the scan plane of a planar lidar. Set, the map fits lines in
     /// that plane instead of planes.
     planar_up: Option<Vector3<f32>>,
@@ -472,6 +475,7 @@ impl IVoxHashMap {
             resolution,
             scan_number: 0,
             livodish: Livodish::new(capacity, sensitivity, resolution / 4.0),
+            intensity: None,
             multiresolution: None,
             planar_up: None,
             #[cfg(not(feature = "os-rng-seed"))]
@@ -490,9 +494,213 @@ impl IVoxHashMap {
         let mut map =
             multiresolution::MultiResolutionMap::new(self.resolution, capacity, sensitivity);
         map.set_planar(self.planar_up);
-        self.multiresolution = Some(map);
+        self.multiresolution = Some(alloc::boxed::Box::new(map));
         // Release the unused fixed-map storage: capacity is a total cell budget.
         self.livodish = Livodish::new(0, sensitivity, self.resolution / 4.0);
+    }
+
+    /// Keep COIN-BIEVR height and intensity images in the voxels. Call before
+    /// inserting map points. Not available with the multiresolution map.
+    /// Keep intensity images in the voxels for photometric registration. Call
+    /// before inserting map points. With the multiresolution map the images
+    /// live at the level of the map resolution.
+    pub fn enable_intensity(&mut self, settings: IntensitySettings) {
+        assert!(self.is_empty(), "enable intensity before inserting points");
+        match &mut self.multiresolution {
+            Some(map) => map.enable_intensity(settings),
+            None => {
+                self.intensity = Some(intensity::IntensityImages::new(
+                    settings,
+                    f64::from(self.resolution),
+                    self.livodish.capacity(),
+                ))
+            }
+        }
+    }
+
+    /// Voxels that hold intensity images.
+    pub fn intensity_image_count(&self) -> usize {
+        match &self.multiresolution {
+            Some(map) => map.intensity_image_count(),
+            None => self
+                .intensity
+                .as_ref()
+                .map_or(0, intensity::IntensityImages::len),
+        }
+    }
+
+    /// Drop every intensity image and keep the settings. The images rebuild
+    /// from the scans integrated afterwards.
+    pub fn clear_intensity_images(&mut self) {
+        match &mut self.multiresolution {
+            Some(map) => map.clear_intensity_images(),
+            None => {
+                if let Some(images) = &mut self.intensity {
+                    images.clear();
+                }
+            }
+        }
+    }
+
+    /// The settings of the intensity images, when the map keeps them.
+    pub fn intensity_settings(&self) -> Option<&IntensitySettings> {
+        match &self.multiresolution {
+            Some(map) => map.intensity_settings(),
+            None => self.intensity.as_ref().map(|images| &images.settings),
+        }
+    }
+
+    /// Edge of the voxels intensity images live in.
+    pub fn image_resolution(&self) -> f64 {
+        match &self.multiresolution {
+            Some(map) => map.image_resolution(),
+            None => f64::from(self.resolution),
+        }
+    }
+
+    fn image_cell(&self, point: &Vector3<f64>) -> intensity::Cell {
+        let inverse = self.image_resolution().recip();
+        core::array::from_fn(|i| (point[i] * inverse).floor() as i32)
+    }
+
+    fn observed_image(&self, cell: &intensity::Cell) -> Option<&intensity::IntensityImage> {
+        if let Some(map) = &self.multiresolution {
+            return map.intensity_image(cell);
+        }
+        let index = self
+            .livodish
+            .index_of(&Self::hash_grid(&(cell[0], cell[1], cell[2])))?;
+        self.intensity
+            .as_ref()?
+            .get(index)
+            .filter(|image| image.is_observed() && image.cell() == *cell)
+    }
+
+    /// Whether the map holds a voxel at the level intensity images live at.
+    pub fn holds_image_voxel(&self, cell: [i32; 3]) -> bool {
+        match &self.multiresolution {
+            Some(map) => map.holds_image_cell(&cell),
+            None => self
+                .livodish
+                .index_of(&Self::hash_grid(&(cell[0], cell[1], cell[2])))
+                .is_some(),
+        }
+    }
+
+    /// What the selection sees of the image of a voxel at the image level.
+    pub fn intensity_view(&self, cell: [i32; 3]) -> Option<ImageView> {
+        self.observed_image(&cell)
+            .map(intensity::IntensityImage::view)
+    }
+
+    /// The image of the voxel holding `point`, or of the neighbour whose
+    /// centroid lies closest when that voxel has none.
+    fn image_near(&self, point: &Vector3<f64>) -> Option<&intensity::IntensityImage> {
+        let cell = self.image_cell(point);
+        if let Some(image) = self.observed_image(&cell) {
+            return Some(image);
+        }
+        let mut best: Option<(f64, &intensity::IntensityImage)> = None;
+        for offset in [
+            [1, 0, 0],
+            [-1, 0, 0],
+            [0, 1, 0],
+            [0, -1, 0],
+            [0, 0, 1],
+            [0, 0, -1],
+        ] {
+            let neighbour: intensity::Cell = core::array::from_fn(|i| cell[i] + offset[i]);
+            let Some(image) = self.observed_image(&neighbour) else {
+                continue;
+            };
+            let distance = (point - image.centroid()).norm_squared();
+            if best.is_none_or(|(d, _)| distance <= d) {
+                best = Some((distance, image));
+            }
+        }
+        best.map(|(_, image)| image)
+    }
+
+    /// The robustly weighted photometric row of a sample at world `point`.
+    pub fn photometric_row(
+        &self,
+        point: &Vector3<f64>,
+        sample: &IntensitySample,
+    ) -> Option<PhotometricResidual> {
+        let settings = self.intensity_settings()?;
+        self.image_near(point)?
+            .weighted_row(point, sample.intensity, settings)
+    }
+
+    /// The unweighted photometric residual of a raw intensity at world `point`.
+    pub fn photometric_residual(
+        &self,
+        point: &Vector3<f64>,
+        intensity: f64,
+    ) -> Option<PhotometricResidual> {
+        let settings = self.intensity_settings()?;
+        self.image_near(point)?.residual(point, intensity, settings)
+    }
+
+    /// Points for photometric rows along the directions the plane geometry
+    /// constrains least. Points are in the lidar frame and `pose` maps them
+    /// into the map.
+    pub fn sample_intensity(
+        &self,
+        points: &[pelorus_core::PointXYZIT],
+        pose: &nalgebra::Isometry3<f64>,
+    ) -> Vec<IntensitySample> {
+        let Some(settings) = self.intensity_settings() else {
+            return Vec::new();
+        };
+        intensity::sample(settings, self.image_resolution(), points, pose, |cell| {
+            self.observed_image(cell)
+        })
+    }
+
+    /// Feed the intensity images of existing voxels with a scan. Call after the
+    /// scan updated the distributions. Points in voxels the map does not hold
+    /// are skipped.
+    pub fn integrate_intensity(
+        &mut self,
+        points: &[pelorus_core::PointXYZIT],
+        transform: &nalgebra::Isometry3<pelorus_core::Real>,
+    ) {
+        let scan = self.scan_number;
+        if let Some(map) = &mut self.multiresolution {
+            map.integrate_intensity(points, transform, scan);
+            return;
+        }
+        if self.intensity.is_none() {
+            return;
+        }
+        let transform_f64: nalgebra::Isometry3<f64> = transform.cast();
+        let mut keyed: Vec<(intensity::Cell, intensity::MapPoint)> = points
+            .iter()
+            .filter_map(|p| {
+                let point = intensity::MapPoint::new(p, &transform_f64)?;
+                Some((self.image_cell(&point.position.coords), point))
+            })
+            .collect();
+        // Stable, so the points of a cell keep their scan order.
+        keyed.sort_by_key(|(cell, _)| *cell);
+        let points: Vec<intensity::MapPoint> = keyed.iter().map(|(_, point)| *point).collect();
+        let mut groups = Vec::new();
+        let mut begin = 0;
+        for group in keyed.chunk_by(|a, b| a.0 == b.0) {
+            let cell = group[0].0;
+            let end = begin + group.len();
+            if let Some(index) = self
+                .livodish
+                .index_of(&Self::hash_grid(&(cell[0], cell[1], cell[2])))
+            {
+                groups.push((index, cell, &points[begin..end]));
+            }
+            begin = end;
+        }
+        if let Some(images) = &mut self.intensity {
+            images.integrate_scan(&groups, scan);
+        }
     }
 
     /// Fit lines within the scan plane with normal `up`, for a planar lidar.
@@ -520,9 +728,15 @@ impl IVoxHashMap {
         let offset = nalgebra::Vector3::from(cells.map(|c| c as f32 * cell));
         match &mut self.multiresolution {
             Some(map) => map.shift(cells, offset),
-            None => self
-                .livodish
-                .shift(Self::hash_grid(&(cells[0], cells[1], cells[2])), offset),
+            None => {
+                self.livodish
+                    .shift(Self::hash_grid(&(cells[0], cells[1], cells[2])), offset);
+                if let Some(images) = &mut self.intensity {
+                    let metres =
+                        nalgebra::Vector3::from(cells.map(f64::from)) * f64::from(self.resolution);
+                    images.shift(cells, metres);
+                }
+            }
         }
     }
 
@@ -616,8 +830,14 @@ impl IVoxHashMap {
                     z: dist.mean.z,
                 });
                 let voxel_key = Self::hash_grid(&grid);
-                self.livodish
+                let added = self
+                    .livodish
                     .add(dist, voxel_key, self.scan_number, execution_mode);
+                if let Some((index, true)) = added
+                    && let Some(images) = &mut self.intensity
+                {
+                    images.evicted(index);
+                }
             });
         // }
 
@@ -1038,6 +1258,9 @@ impl IVoxHashMap {
             return;
         }
         self.livodish.clear();
+        if let Some(images) = &mut self.intensity {
+            images.clear();
+        }
     }
 
     /// Mostly for testing purposes, is not efficient
@@ -1212,5 +1435,146 @@ mod origin_tests {
     #[test]
     fn single_resolution_map_fits_the_same_plane_after_moving() {
         fit_before_and_after_shift(IVoxHashMap::new(0.5, 4096, IVoxNearbyType::Nearby26, 0.01));
+    }
+}
+
+#[cfg(test)]
+mod intensity_tests {
+    use super::*;
+    use nalgebra::Isometry3;
+    use pelorus_core::PointXYZIT;
+
+    /// A floor patch with intensity stripes along x.
+    fn floor(offset: f32) -> Vec<PointXYZIT> {
+        let mut points = Vec::new();
+        for i in 0..80 {
+            for j in 0..80 {
+                let x = -1.0 + i as f32 * 0.025 + offset;
+                let y = -1.0 + j as f32 * 0.025;
+                let intensity = 0.5 + 0.4 * (x * 12.0).sin();
+                points.push(PointXYZIT {
+                    x,
+                    y,
+                    z: -0.75,
+                    intensity,
+                    timestamp: 0.0,
+                });
+            }
+        }
+        points
+    }
+
+    fn maps() -> [IVoxHashMap; 2] {
+        let mut single = IVoxHashMap::new(0.5, 4096, IVoxNearbyType::Nearby26, 10.0);
+        single.enable_intensity(IntensitySettings::default());
+        let mut multi = IVoxHashMap::new(0.5, 4096 * 4, IVoxNearbyType::Nearby26, 10.0);
+        multi.enable_multiresolution(4096 * 4, 10.0);
+        multi.enable_intensity(IntensitySettings::default());
+        let mut maps = [single, multi];
+        for map in &mut maps {
+            for k in 0..3 {
+                let scan = floor(0.004 * k as f32);
+                map.add(&scan, &Isometry3::identity(), k);
+                map.integrate_intensity(&scan, &Isometry3::identity());
+            }
+        }
+        maps
+    }
+
+    #[test]
+    fn photometric_gradient_matches_finite_differences() {
+        for map in maps() {
+            let point = Vector3::new(0.33, 0.21, -0.75);
+            let row = map.photometric_residual(&point, 140.0).unwrap();
+            let step = 1e-4;
+            for axis in 0..3 {
+                let mut shifted = point;
+                shifted[axis] += step;
+                let moved = map.photometric_residual(&shifted, 140.0).unwrap();
+                let numeric = (moved.residual - row.residual) / step;
+                // The image gradient is a central difference over neighbouring
+                // pixels, as upstream, not the exact slope of the bilinear patch.
+                assert!(
+                    (numeric - row.gradient[axis]).abs() < 0.15 * row.gradient.norm().max(1.0),
+                    "axis {axis}: {numeric} vs {}",
+                    row.gradient[axis]
+                );
+            }
+            // The stripes run along x, so intensity constrains x only.
+            assert!(row.gradient.x.abs() > 10.0 * row.gradient.y.abs());
+        }
+    }
+
+    #[test]
+    fn recentring_keeps_residuals() {
+        for mut map in maps() {
+            let point = Vector3::new(0.41, -0.37, -0.75);
+            let before = map.photometric_residual(&point, 100.0).unwrap();
+            let cells = [1, -2, 0];
+            let metres = Vector3::from(cells.map(f64::from)) * f64::from(map.origin_cell());
+            map.shift_origin(cells);
+            let after = map.photometric_residual(&(point - metres), 100.0).unwrap();
+            assert!((before.residual - after.residual).abs() < 1e-4);
+            assert!((before.gradient - after.gradient).norm() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn images_grow_only_from_integrated_scans() {
+        let mut map = IVoxHashMap::new(0.5, 4096, IVoxNearbyType::Nearby26, 10.0);
+        map.enable_intensity(IntensitySettings::default());
+        for scan in 0..3 {
+            map.add(&floor(0.0), &Isometry3::identity(), scan);
+        }
+        assert_eq!(map.intensity_image_count(), 0);
+        map.integrate_intensity(&floor(0.0), &Isometry3::identity());
+        assert!(map.intensity_image_count() > 0);
+    }
+
+    #[test]
+    fn sampling_follows_texture_along_the_weak_directions() {
+        for map in maps() {
+            // A floor leaves x and y unconstrained, and the stripes texture x.
+            let samples = map.sample_intensity(&floor(0.002), &Isometry3::identity());
+            assert!(samples.len() > 100);
+            assert!(samples.iter().all(|s| s.intensity >= 0.0));
+        }
+    }
+
+    /// A 10 x 10 patch of a wall inside the voxel at `origin`.
+    fn patch(origin: [f32; 3]) -> Vec<PointXYZIT> {
+        (0..100)
+            .map(|k| PointXYZIT {
+                x: origin[0] + 0.25,
+                y: origin[1] + 0.05 + (k % 10) as f32 * 0.04,
+                z: origin[2] + 0.05 + (k / 10) as f32 * 0.04,
+                intensity: 0.2 + 0.6 * ((k % 10) as f32 / 9.0),
+                timestamp: 0.0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_image_limit_drops_the_least_relevant_image() {
+        let settings = IntensitySettings {
+            max_images: 1,
+            ..Default::default()
+        };
+        let mut map = IVoxHashMap::new(0.5, 16384, IVoxNearbyType::Nearby26, 10.0);
+        map.enable_intensity(settings);
+        let (old, fresh) = (patch([2.0, 0.0, 0.0]), patch([2.0, 1.0, 0.0]));
+        map.add(&old, &Isometry3::identity(), 0);
+        map.integrate_intensity(&old, &Isometry3::identity());
+        map.add(&fresh, &Isometry3::identity(), 5);
+        map.integrate_intensity(&fresh, &Isometry3::identity());
+        assert_eq!(map.intensity_image_count(), 1);
+        assert!(
+            map.photometric_residual(&Vector3::new(2.25, 1.2, 0.2), 100.0)
+                .is_some()
+        );
+        assert!(
+            map.photometric_residual(&Vector3::new(2.25, 0.2, 0.2), 100.0)
+                .is_none()
+        );
     }
 }

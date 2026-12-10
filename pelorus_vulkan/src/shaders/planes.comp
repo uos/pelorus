@@ -11,7 +11,8 @@ layout(std430, set = 0, binding = 15) buffer OutPoints { PointNormal out_buff[];
 layout(std430, set = 0, binding = 16) buffer ValidFlags { uint valid_flags[]; };
 
 float plane_point_dist(vec4 plane, vec3 p) {
-    return plane.x * p.x + plane.y * p.y + plane.z * p.z + plane.w;
+    precise float d = plane.x * p.x + plane.y * p.y + plane.z * p.z + plane.w;
+    return d;
 }
 
 uint hashmap_lookup(uint table_capacity, int key) {
@@ -51,11 +52,11 @@ bool plane_fit(uint point_count, in float mean[3], in float cov[9], float spheri
     if (lambda_2 < 1e-9) {
         return false;
     }
-    if ((lambda_0 / lambda_2) > sphericity_threshold) {
+    if (div_exact(lambda_0, lambda_2) > sphericity_threshold) {
         return false;
     }
 
-    float M[9];
+    precise float M[9];
     for (int i = 0; i < 9; i++) {
         M[i] = cov[i];
     }
@@ -67,23 +68,23 @@ bool plane_fit(uint point_count, in float mean[3], in float cov[9], float spheri
     vec3 row1 = vec3(M[3], M[4], M[5]);
     vec3 row2 = vec3(M[6], M[7], M[8]);
 
-    vec3 v01 = cross(row0, row1);
-    vec3 v12 = cross(row1, row2);
-    vec3 v20 = cross(row2, row0);
+    precise vec3 v01 = cross(row0, row1);
+    precise vec3 v12 = cross(row1, row2);
+    precise vec3 v20 = cross(row2, row0);
 
-    float m01 = dot(v01, v01);
-    float m12 = dot(v12, v12);
-    float m20 = dot(v20, v20);
+    precise float m01 = v01.x * v01.x + v01.y * v01.y + v01.z * v01.z;
+    precise float m12 = v12.x * v12.x + v12.y * v12.y + v12.z * v12.z;
+    precise float m20 = v20.x * v20.x + v20.y * v20.y + v20.z * v20.z;
 
     vec3 normal = (m01 > m12 && m01 > m20) ? v01 : ((m12 > m20) ? v12 : v20);
-    float mag = length(normal);
+    precise float mag = sqrt_exact(normal.x * normal.x + normal.y * normal.y + normal.z * normal.z);
     if (mag < 1e-9) {
         return false;
     }
-    normal /= mag;
+    normal = vec3(div_exact(normal.x, mag), div_exact(normal.y, mag), div_exact(normal.z, mag));
 
     vec3 mean_p = vec3(mean[0], mean[1], mean[2]);
-    float d = -dot(normal, mean_p);
+    precise float d = -(normal.x * mean_p.x + normal.y * mean_p.y + normal.z * mean_p.z);
     plane_eq = vec4(normal, d);
     return true;
 }
@@ -140,8 +141,8 @@ void main() {
     }
 
     float pd2 = plane_point_dist(plane, p_global);
-    float l2_sq = dot(p_local, p_local);
-    float s = 1.0 - 0.9 * abs(pd2) / sqrt(sqrt(max(l2_sq, 1e-9)));
+    precise float l2_sq = p_local.x * p_local.x + p_local.y * p_local.y + p_local.z * p_local.z;
+    precise float s = 1.0 - div_exact(0.9 * abs(pd2), sqrt_exact(sqrt_exact(max(l2_sq, 1e-9))));
     if (s <= 0.9) {
         return;
     }

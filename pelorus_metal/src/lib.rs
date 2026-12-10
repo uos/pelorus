@@ -2,8 +2,10 @@
 
 mod buffer;
 mod downsample;
+mod intensity;
 mod map;
 mod multiresolution;
+mod photometric;
 mod pipeline;
 mod radix_sort;
 mod stream;
@@ -12,8 +14,10 @@ mod types;
 mod shaders;
 
 pub use buffer::MetalBuffer;
+pub use intensity::MetalIntensity;
+pub use photometric::photometric_normalize_metal;
 pub use stream::Stream;
-pub use types::{Matrix3, NeighborType, Point, PointNormal, Pose, Quaternion, Vector3};
+pub use types::{Matrix3, NeighborType, PlanePoses, Point, PointNormal, Pose, Quaternion, Vector3};
 
 use pelorus_core::PointXYZIT;
 use ros_pointcloud2::points::PointXYZINormal;
@@ -178,35 +182,14 @@ pub fn cleanup_map() {
 pub fn planes_metal(
     stream: &Stream,
     cloud: &MetalBuffer,
-    ekf_pose_t: &Vector3,
-    ekf_pose_r: &Quaternion,
-    ekf_imu_offset_t: &Vector3,
-    ekf_imu_offset_r: &Quaternion,
+    poses: &PlanePoses,
     out_buff: &mut Vec<PointXYZINormal>,
     out_buff_gpu: &mut MetalBuffer,
 ) {
     let gpu_time_ms = if multiresolution::is_active() {
-        multiresolution::planes(
-            stream,
-            cloud,
-            ekf_pose_t,
-            ekf_pose_r,
-            ekf_imu_offset_t,
-            ekf_imu_offset_r,
-            out_buff,
-            out_buff_gpu,
-        )
+        multiresolution::planes(stream, cloud, poses, out_buff, out_buff_gpu)
     } else {
-        map::planes_metal_impl(
-            stream,
-            cloud,
-            ekf_pose_t,
-            ekf_pose_r,
-            ekf_imu_offset_t,
-            ekf_imu_offset_r,
-            out_buff,
-            out_buff_gpu,
-        )
+        map::planes_metal_impl(stream, cloud, poses, out_buff, out_buff_gpu)
     };
     record_planes_gpu_time(gpu_time_ms);
 }

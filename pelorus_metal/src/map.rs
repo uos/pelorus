@@ -298,7 +298,7 @@ pub fn init_map_impl(
     scratch.counter.upload(stream, &counter_init);
 
     {
-        let pipes = get_pipelines(&*stream.device);
+        let pipes = get_pipelines(&stream.device);
         let cb = stream.queue.commandBuffer().expect("cb");
         let enc = cb.computeCommandEncoder().expect("enc");
         enc.setComputePipelineState(&pipes.hashmap_init);
@@ -411,7 +411,7 @@ pub fn add_to_map_impl(
     state.scratch.counter.upload(stream, &counters_host);
     let map_was_full = state.add_cursor >= state.dist_cap;
 
-    let pipes = get_pipelines(&*stream.device);
+    let pipes = get_pipelines(&stream.device);
     let cb = stream.queue.commandBuffer().expect("cb");
     let enc = cb.computeCommandEncoder().expect("enc");
 
@@ -626,7 +626,8 @@ pub fn add_to_map_impl(
         state.add_cursor = counters_result[1].min(state.dist_cap);
         state.lru_cursor = counters_result[2].min(state.dist_cap);
         if state.parity_trace_enabled
-            && (scan_number <= 600 && scan_number % 50 == 0 || scan_number % 200 == 0)
+            && (scan_number <= 600 && scan_number.is_multiple_of(50)
+                || scan_number.is_multiple_of(200))
         {
             let active = state.add_cursor.min(state.dist_cap) as usize;
             let dist_keys = state.dist_keys_buf.as_slice::<i32>();
@@ -793,7 +794,7 @@ pub fn add_to_map_impl(
     state.add_cursor = counters_result[1].min(state.dist_cap);
     state.lru_cursor = counters_result[2].min(state.dist_cap);
     if state.parity_trace_enabled
-        && (scan_number <= 600 && scan_number % 50 == 0 || scan_number % 200 == 0)
+        && (scan_number <= 600 && scan_number.is_multiple_of(50) || scan_number.is_multiple_of(200))
     {
         let active = state.add_cursor.min(state.dist_cap) as usize;
         let dist_keys = state.dist_keys_buf.as_slice::<i32>();
@@ -872,13 +873,12 @@ pub fn cleanup_map_impl() {
 pub fn planes_metal_impl(
     stream: &Stream,
     cloud: &crate::buffer::MetalBuffer,
-    ekf_pose_t: &crate::types::Vector3,
-    ekf_pose_r: &crate::types::Quaternion,
-    ekf_imu_offset_t: &crate::types::Vector3,
-    ekf_imu_offset_r: &crate::types::Quaternion,
+    poses: &crate::types::PlanePoses,
     out_buff: &mut Vec<ros_pointcloud2::points::PointXYZINormal>,
     out_buff_gpu: &mut crate::buffer::MetalBuffer,
 ) -> f64 {
+    let (ekf_pose_t, ekf_pose_r) = (&poses.pose_t, &poses.pose_r);
+    let (ekf_imu_offset_t, ekf_imu_offset_r) = (&poses.offset_t, &poses.offset_r);
     use nalgebra::UnitQuaternion;
     use std::time::Instant;
 
@@ -936,7 +936,7 @@ pub fn planes_metal_impl(
 
     let t_gpu = Instant::now();
     let gpu_time_ms = {
-        let pipes = get_pipelines(&*stream.device);
+        let pipes = get_pipelines(&stream.device);
         let cb = stream.queue.commandBuffer().expect("cb");
         let enc = cb.computeCommandEncoder().expect("enc");
         enc.setComputePipelineState(&pipes.plane_krnl);

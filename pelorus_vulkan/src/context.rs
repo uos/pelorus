@@ -1,4 +1,4 @@
-use ash::{Device, Entry, Instance, khr::push_descriptor, vk};
+use ash::{Device, Entry, Instance, ext::shader_atomic_float, khr::push_descriptor, vk};
 use std::ffi::{CStr, CString};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -13,6 +13,8 @@ pub(crate) struct VulkanContext {
     pub(crate) memory_properties: vk::PhysicalDeviceMemoryProperties,
     pub(crate) submit_lock: Mutex<()>,
     pub(crate) precise_multiresolution: bool,
+    /// Shaders may add floats in storage buffers atomically.
+    pub(crate) float_atomic_add: bool,
     /// Set by `shutdown`. Teardown cannot wait for the `Arc` refcount to reach zero.
     destroyed: std::sync::atomic::AtomicBool,
 }
@@ -143,12 +145,35 @@ impl VulkanContext {
             .robust_buffer_access(true)
             .shader_float64(precise_multiresolution)
             .shader_int64(precise_multiresolution);
-        let enabled_device_extensions = [push_descriptor::NAME.as_ptr()];
-        let device_ci = vk::DeviceCreateInfo::default()
+        let has_atomic_float = unsafe {
+            instance
+                .enumerate_device_extension_properties(physical_device)
+                .unwrap_or_default()
+        }
+        .iter()
+        .any(|ext| unsafe {
+            CStr::from_ptr(ext.extension_name.as_ptr()) == shader_atomic_float::NAME
+        });
+        let float_atomic_add = has_atomic_float && {
+            let mut atomic = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT::default();
+            let mut feat = vk::PhysicalDeviceFeatures2::default().push_next(&mut atomic);
+            unsafe { instance.get_physical_device_features2(physical_device, &mut feat) };
+            atomic.shader_buffer_float32_atomic_add == vk::TRUE
+        };
+        let mut atomic_features = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT::default()
+            .shader_buffer_float32_atomic_add(true);
+        let mut enabled_device_extensions = vec![push_descriptor::NAME.as_ptr()];
+        if float_atomic_add {
+            enabled_device_extensions.push(shader_atomic_float::NAME.as_ptr());
+        }
+        let mut device_ci = vk::DeviceCreateInfo::default()
             .queue_create_infos(std::slice::from_ref(&queue_ci))
             .enabled_extension_names(&enabled_device_extensions)
             .enabled_features(&enabled_features)
             .push_next(&mut features12);
+        if float_atomic_add {
+            device_ci = device_ci.push_next(&mut atomic_features);
+        }
 
         let device = match unsafe { instance.create_device(physical_device, &device_ci, None) } {
             Ok(d) => d,
@@ -187,6 +212,7 @@ impl VulkanContext {
             memory_properties,
             submit_lock: Mutex::new(()),
             precise_multiresolution,
+            float_atomic_add,
             destroyed: std::sync::atomic::AtomicBool::new(false),
         })
     }

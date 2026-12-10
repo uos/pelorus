@@ -109,6 +109,15 @@ impl From<Quaternion> for nalgebra::UnitQuaternion<f64> {
     }
 }
 
+/// Lidar pose in the world and lidar-to-imu offset of a plane query.
+#[derive(Debug, Clone, Copy)]
+pub struct PlanePoses {
+    pub pose_t: Vector3,
+    pub pose_r: Quaternion,
+    pub offset_t: Vector3,
+    pub offset_r: Quaternion,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Matrix3 {
     pub data: [[f64; 3]; 3],

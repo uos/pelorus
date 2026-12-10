@@ -51,7 +51,7 @@ fn main() {
                 "src/src/localmap.cu",
                 "src/src/multiresolution.cu",
                 "src/src/downsample.cu",
-                "src/src/height_grid.cu",
+                "src/src/photometric.cu",
             ];
             let include_paths = vec!["src/include"];
 
@@ -141,7 +141,7 @@ fn main() {
                         .arg("-rdc=true"); // needed for device‑link later
 
                     if source_file.ends_with("multiresolution.cu")
-                        || source_file.ends_with("height_grid.cu")
+                        || source_file.ends_with("photometric.cu")
                     {
                         // Preserve f32 expression rounding used by the CPU reference.
                         cmd.arg("--fmad=false");

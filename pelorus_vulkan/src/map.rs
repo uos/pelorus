@@ -86,9 +86,9 @@ pub(crate) struct HostMapState {
 }
 
 pub(crate) enum MapBackendState {
-    Vulkan(VulkanGpuMapState),
-    Host(HostMapState),
-    Multiresolution(crate::multiresolution::MultiResolutionMap),
+    Vulkan(Box<VulkanGpuMapState>),
+    Host(Box<HostMapState>),
+    Multiresolution(Box<crate::multiresolution::MultiResolutionMap>),
 }
 
 pub(crate) struct VulkanMapState {
@@ -281,7 +281,7 @@ pub fn init_map(
             };
             let timestamp_period = props.limits.timestamp_period;
 
-            MapBackendState::Vulkan(VulkanGpuMapState {
+            MapBackendState::Vulkan(Box::new(VulkanGpuMapState {
                 context: Arc::clone(context),
                 compute,
                 command_resources,
@@ -304,7 +304,7 @@ pub fn init_map(
                 timestamp_period,
                 pending_planes_timing: std::sync::atomic::AtomicBool::new(false),
                 pending_add_to_map_timing: std::sync::atomic::AtomicBool::new(false),
-            })
+            }))
         }
         StreamBackend::Host(_) => {
             log::warn!(
@@ -316,7 +316,7 @@ pub fn init_map(
                 nearby_search_strategy.into(),
                 sensitivity,
             );
-            MapBackendState::Host(HostMapState { map })
+            MapBackendState::Host(Box::new(HostMapState { map }))
         }
     };
 
@@ -342,18 +342,18 @@ pub fn init_map_with_mode(
         return;
     }
     let backend = match &stream.backend {
-        StreamBackend::Vulkan(_) => {
-            MapBackendState::Multiresolution(crate::multiresolution::MultiResolutionMap::new(
+        StreamBackend::Vulkan(_) => MapBackendState::Multiresolution(Box::new(
+            crate::multiresolution::MultiResolutionMap::new(
                 stream,
                 capacity,
                 resolution,
                 sensitivity,
-            ))
-        }
+            ),
+        )),
         StreamBackend::Host(_) => {
             let mut map = IVoxHashMap::new(resolution, capacity, nearby.into(), sensitivity);
             map.enable_multiresolution(capacity, sensitivity);
-            MapBackendState::Host(HostMapState { map })
+            MapBackendState::Host(Box::new(HostMapState { map }))
         }
     };
     *guard = Some(VulkanMapState { backend });

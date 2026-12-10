@@ -6,8 +6,16 @@ mod buffer;
 mod compute_session;
 mod context;
 mod downsample;
+#[cfg(feature = "vulkan_enable")]
+mod intensity;
 mod map;
 mod multiresolution;
+#[cfg(feature = "vulkan_enable")]
+mod photometric;
+#[cfg(feature = "vulkan_enable")]
+pub use intensity::VulkanIntensity;
+#[cfg(feature = "vulkan_enable")]
+pub use photometric::photometric_normalize_vulkan;
 mod pipelines;
 mod planes;
 mod shaders;

@@ -26,6 +26,8 @@ use ros_pointcloud2::prelude::*;
 pub mod backend;
 pub mod lidar_only;
 pub use backend::ActiveBackend;
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+pub mod device_intensity;
 pub mod eqf;
 pub mod imu;
 pub mod lio;

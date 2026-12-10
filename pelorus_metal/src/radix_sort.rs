@@ -43,7 +43,7 @@ pub fn dispatch_radix_sort_u32_pairs(
         return;
     }
 
-    let pipelines = get_pipelines(&*stream.device);
+    let pipelines = get_pipelines(&stream.device);
     let num_blocks = n.div_ceil(THREADS_PER_GROUP as usize);
     let threadgroups = MTLSize {
         width: num_blocks,

@@ -7,6 +7,9 @@ use pelorus_core::PointXYZIT;
 use ros_pointcloud2::points::PointXYZINormal;
 
 mod ffi;
+mod photometric;
+
+pub use photometric::photometric_normalize_cuda;
 
 pub use ffi::{Matrix3, NeighborType, Pose, Quaternion, Vector3};
 
@@ -654,6 +657,459 @@ pub fn planes_cuda(
     CudaPlaneTimings {
         kernel_compact_ms,
         download_ms,
+    }
+}
+
+/// Intensity images in the cells of the multiresolution map at its base
+/// resolution, updated on the device. The pool bookkeeping is the shared
+/// [`pelorus_localmap::ImagePool`], so the device keeps and evicts the same
+/// images as the CPU map. The host caches the view of every image, so the
+/// selection reads them without a device round trip.
+pub struct CudaIntensity {
+    settings: pelorus_localmap::IntensitySettings,
+    resolution: f64,
+    host: std::sync::Mutex<IntensityHost>,
+}
+
+/// Host state of [`CudaIntensity`]. Selection and rows take `&self`, so it
+/// sits behind a lock.
+struct IntensityHost {
+    pool: pelorus_localmap::ImagePool,
+    groups: Vec<ffi::IntensityGroup>,
+    last_group_count: usize,
+    /// Slot of the image of each cell.
+    slots: std::collections::HashMap<[i32; 3], u32, rustc_hash::FxBuildHasher>,
+    /// Cell and view of the image in each slot. The view is empty until the
+    /// image is observed.
+    images: Vec<Option<([i32; 3], Option<pelorus_localmap::ImageView>)>>,
+    /// Slot of each group of the last integration whose views are still on
+    /// their way from the device.
+    pending: Vec<Option<u32>>,
+    views: Vec<ffi::IntensityView>,
+    /// The samples the device holds for the rows.
+    samples: Vec<ffi::IntensitySample>,
+    down: Vec<ffi::IntensityDown>,
+    /// Point count of the scan on the device, see `CudaIntensity::load_scan`.
+    loaded: Option<usize>,
+}
+
+fn device_pose(pose: &nalgebra::Isometry3<f64>) -> Pose {
+    Pose {
+        position: pose.translation.vector.into(),
+        orientation: pose.rotation.into(),
+    }
+}
+
+fn device_sample(sample: &pelorus_localmap::IntensitySample) -> ffi::IntensitySample {
+    ffi::IntensitySample {
+        x: sample.point.x,
+        y: sample.point.y,
+        z: sample.point.z,
+        intensity: sample.intensity,
+    }
+}
+
+fn same_samples(
+    device: &[ffi::IntensitySample],
+    samples: &[pelorus_localmap::IntensitySample],
+) -> bool {
+    device.len() == samples.len()
+        && device.iter().zip(samples).all(|(d, s)| {
+            let s = device_sample(s);
+            d.x.to_bits() == s.x.to_bits()
+                && d.y.to_bits() == s.y.to_bits()
+                && d.z.to_bits() == s.z.to_bits()
+                && d.intensity.to_bits() == s.intensity.to_bits()
+        })
+}
+
+fn image_view(view: &ffi::IntensityView) -> Option<pelorus_localmap::ImageView> {
+    (view.valid != 0).then(|| pelorus_localmap::ImageView {
+        rotation: nalgebra::Matrix3::from_row_slice(&view.rotation),
+        centroid: nalgebra::Vector3::from(view.centroid),
+        structure: nalgebra::Matrix2::new(
+            view.structure[0],
+            view.structure[1],
+            view.structure[1],
+            view.structure[2],
+        ),
+    })
+}
+
+impl IntensityHost {
+    /// Take the views of the last integration into the cache.
+    fn settle(&mut self, stream: &Stream) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let empty = ffi::IntensityView {
+            valid: 0,
+            rotation: [0.0; 9],
+            centroid: [0.0; 3],
+            structure: [0.0; 3],
+        };
+        self.views.resize(self.pending.len(), empty);
+        let n = unsafe {
+            ffi::cuda_intensity_take_views(
+                stream.stream.raw,
+                self.views.as_mut_ptr(),
+                self.views.len() as u32,
+            )
+        } as usize;
+        assert_eq!(n, self.pending.len(), "intensity views went missing");
+        for (slot, view) in self.pending.iter().zip(&self.views) {
+            if let Some(slot) = slot
+                && let Some((_, cached)) = &mut self.images[*slot as usize]
+            {
+                *cached = image_view(view);
+            }
+        }
+        self.pending.clear();
+    }
+
+    /// The device holds `points` for the selection and the integration.
+    fn expect_scan(&self, points: &[PointXYZIT]) {
+        assert_eq!(
+            self.loaded,
+            Some(points.len()),
+            "load_scan must put the scan on the device first"
+        );
+    }
+
+    /// The image in `slot` is gone.
+    fn forget(&mut self, slot: u32) {
+        if let Some((cell, _)) = self.images[slot as usize].take()
+            && self.slots.get(&cell) == Some(&slot)
+        {
+            self.slots.remove(&cell);
+        }
+    }
+
+    /// Release the images of the cells the map evicted.
+    fn release_freed(&mut self) {
+        let mut freed = [0u32; 1024];
+        loop {
+            let n =
+                unsafe { ffi::cuda_intensity_take_freed(freed.as_mut_ptr(), freed.len() as u32) };
+            for &slot in &freed[..n as usize] {
+                self.pool.release(slot);
+                self.forget(slot);
+            }
+            if (n as usize) < freed.len() {
+                break;
+            }
+        }
+    }
+
+    /// Bring the cache up to date with the device.
+    fn sync(&mut self, stream: &Stream) {
+        self.settle(stream);
+        self.release_freed();
+    }
+
+    fn view(&self, cell: &[i32; 3]) -> Option<pelorus_localmap::ImageView> {
+        let slot = *self.slots.get(cell)?;
+        self.images[slot as usize].as_ref()?.1
+    }
+
+    /// Hand `samples` to the device for the rows unless it holds them.
+    fn stage_samples(&mut self, stream: &Stream, samples: &[pelorus_localmap::IntensitySample]) {
+        if same_samples(&self.samples, samples) {
+            return;
+        }
+        self.samples.clear();
+        self.samples.extend(samples.iter().map(device_sample));
+        unsafe {
+            ffi::cuda_intensity_samples(
+                stream.stream.raw,
+                self.samples.as_ptr(),
+                self.samples.len() as u32,
+            )
+        };
+    }
+}
+
+impl CudaIntensity {
+    /// Call after [`init_multiresolution_map`]. `resolution` is the base
+    /// resolution of the map.
+    pub fn new(
+        stream: &Stream,
+        settings: pelorus_localmap::IntensitySettings,
+        resolution: f64,
+    ) -> Self {
+        // An image covers the voxel seen along its normal, at most its diagonal.
+        let side = (3f64.sqrt() * resolution / settings.pixel_size).ceil() as u32 + 2;
+        assert!(
+            side * side <= 1024,
+            "intensity images of {side} x {side} pixels exceed the CUDA limit"
+        );
+        unsafe {
+            ffi::cuda_intensity_init(
+                stream.stream.raw,
+                settings.max_images as u32,
+                side,
+                settings.pixel_size,
+                settings.normal_tolerance_deg.to_radians().cos(),
+            )
+        };
+        Self {
+            settings,
+            resolution,
+            host: std::sync::Mutex::new(IntensityHost {
+                pool: pelorus_localmap::ImagePool::new(settings.max_images),
+                groups: Vec::new(),
+                last_group_count: 0,
+                slots: std::collections::HashMap::default(),
+                images: vec![None; settings.max_images],
+                pending: Vec::new(),
+                views: Vec::new(),
+                samples: Vec::new(),
+                down: Vec::new(),
+                loaded: None,
+            }),
+        }
+    }
+
+    fn host(&self) -> std::sync::MutexGuard<'_, IntensityHost> {
+        self.host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn image_count(&self) -> usize {
+        self.host().pool.len()
+    }
+
+    /// The image-level cells of the last scan as (cell, slot before it, points).
+    pub fn last_groups(&self) -> Vec<([i32; 3], i32, u32)> {
+        let host = self.host();
+        host.groups
+            .iter()
+            .take(host.last_group_count)
+            .map(|g| ([g.cell.x, g.cell.y, g.cell.z], g.slot, g.points))
+            .collect()
+    }
+
+    /// Put the full scan of this registration on the device. The selection
+    /// and the integration of the scan both read it from there. With
+    /// `normalization`, the device brings the intensities of its copy onto
+    /// the 0..1 scale as `pelorus_localmap::normalize_scan_intensity` does,
+    /// up to the order of the additions in each cell sum, and `points` keeps
+    /// the raw ones.
+    pub fn load_scan(
+        &self,
+        stream: &Stream,
+        points: &[PointXYZIT],
+        normalization: Option<pelorus_localmap::ScanNormalization>,
+    ) {
+        let mut host = self.host();
+        host.sync(stream);
+        let normalization = match normalization {
+            None => ffi::ScanNormalization {
+                mode: 0,
+                scale: 0.0,
+            },
+            Some(n) => ffi::ScanNormalization {
+                mode: if n.preprocessed { 2 } else { 1 },
+                scale: n.scale,
+            },
+        };
+        unsafe {
+            ffi::cuda_intensity_upload(
+                stream.stream.raw,
+                points.as_ptr() as *const ffi::Point,
+                points.len() as u32,
+                normalization,
+            )
+        };
+        host.loaded = Some(points.len());
+    }
+
+    /// The scan `load_scan` put on the device, as the device holds it.
+    pub fn loaded_scan(&self, stream: &Stream) -> Vec<PointXYZIT> {
+        let mut host = self.host();
+        host.sync(stream);
+        let mut out = vec![PointXYZIT::default(); host.loaded.unwrap_or(0)];
+        unsafe {
+            ffi::cuda_intensity_scan(
+                stream.stream.raw,
+                out.as_mut_ptr() as *mut ffi::Point,
+                out.len() as u32,
+            )
+        };
+        out
+    }
+
+    /// Update the images with the scan `load_scan` holds, after the map took it.
+    pub fn integrate(
+        &mut self,
+        stream: &Stream,
+        points: &[PointXYZIT],
+        pose: &nalgebra::Isometry3<f64>,
+        scan: usize,
+    ) {
+        let host = self
+            .host
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        host.sync(stream);
+        host.expect_scan(points);
+        host.groups.resize(
+            points.len(),
+            ffi::IntensityGroup {
+                cell: ffi::IntensityCell { x: 0, y: 0, z: 0 },
+                slot: -1,
+                points: 0,
+            },
+        );
+        let n = unsafe {
+            ffi::cuda_intensity_groups(
+                stream.stream.raw,
+                device_pose(pose),
+                host.groups.as_mut_ptr(),
+                host.groups.len() as u32,
+            )
+        } as usize;
+        host.last_group_count = n;
+        let groups: Vec<pelorus_localmap::PoolGroup> = host.groups[..n]
+            .iter()
+            .map(|g| pelorus_localmap::PoolGroup {
+                cell: [g.cell.x, g.cell.y, g.cell.z],
+                slot: (g.slot >= 0).then_some(g.slot as u32),
+                points: g.points as usize,
+            })
+            .collect();
+        let plan = host.pool.plan(&groups, scan);
+        for &slot in &plan.evicted {
+            host.forget(slot);
+        }
+        host.pending.clear();
+        host.pending.extend(groups.iter().map(|g| g.slot));
+        for &(group, slot) in &plan.assigned {
+            let cell = groups[group].cell;
+            host.images[slot as usize] = Some((cell, None));
+            host.slots.insert(cell, slot);
+            host.pending[group] = Some(slot);
+        }
+        let assigned: Vec<ffi::IntensityAssign> = plan
+            .assigned
+            .iter()
+            .map(|&(group, slot)| ffi::IntensityAssign {
+                group: group as u32,
+                slot,
+            })
+            .collect();
+        unsafe {
+            ffi::cuda_intensity_apply(
+                stream.stream.raw,
+                plan.evicted.as_ptr(),
+                plan.evicted.len() as u32,
+                assigned.as_ptr(),
+                assigned.len() as u32,
+            )
+        };
+    }
+
+    /// The image views of `cells`, as `IVoxHashMap::intensity_view`.
+    pub fn views(
+        &self,
+        stream: &Stream,
+        cells: &[[i32; 3]],
+    ) -> Vec<Option<pelorus_localmap::ImageView>> {
+        let mut host = self.host();
+        host.sync(stream);
+        cells.iter().map(|cell| host.view(cell)).collect()
+    }
+
+    /// Points for photometric rows, as `IVoxHashMap::sample_intensity`. The
+    /// device keeps the scan for the integration and the samples for the rows.
+    pub fn sample(
+        &self,
+        stream: &Stream,
+        points: &[PointXYZIT],
+        pose: &nalgebra::Isometry3<f64>,
+    ) -> Vec<pelorus_localmap::IntensitySample> {
+        if self.settings.voxels == 0 {
+            return Vec::new();
+        }
+        let mut host = self.host();
+        host.sync(stream);
+        host.expect_scan(points);
+        host.down.resize(
+            points.len(),
+            ffi::IntensityDown {
+                index: 0,
+                intensity: 0.0,
+            },
+        );
+        let n = unsafe {
+            ffi::cuda_intensity_downsample(
+                stream.stream.raw,
+                self.settings.downsample_resolution,
+                device_pose(pose),
+                self.resolution.recip(),
+                host.down.as_mut_ptr(),
+                host.down.len() as u32,
+            )
+        } as usize;
+        // The device hands the points over in the cell order the candidates
+        // sort them into, ascending inside a cell. The stable sort keeps that
+        // order, so the candidates equal those of an ascending input, and the
+        // sort finds the input already sorted.
+        // The intensities are the ones the device holds, normalized there
+        // or on the host.
+        let down: Vec<usize> = host.down[..n].iter().map(|d| d.index as usize).collect();
+        let intensities: Vec<f32> = host.down[..n].iter().map(|d| d.intensity).collect();
+        let candidates = pelorus_localmap::IntensityCandidates::from_device(
+            self.resolution,
+            points,
+            pose,
+            &down,
+            &intensities,
+        );
+        let views: Vec<Option<pelorus_localmap::ImageView>> =
+            candidates.cells().map(|cell| host.view(&cell)).collect();
+        let samples = candidates.select(&self.settings, &views);
+        host.stage_samples(stream, &samples);
+        samples
+    }
+
+    /// The weighted photometric row of each sample, as `IVoxHashMap::photometric_row`.
+    /// One dispatch and one read-back when `samples` came from [`sample`](Self::sample).
+    pub fn rows(
+        &self,
+        stream: &Stream,
+        samples: &[pelorus_localmap::IntensitySample],
+        pose: &nalgebra::Isometry3<f64>,
+    ) -> Vec<Option<pelorus_localmap::PhotometricResidual>> {
+        let mut host = self.host();
+        host.stage_samples(stream, samples);
+        let mut rows = vec![
+            ffi::IntensityRow {
+                valid: 0,
+                residual: 0.0,
+                gradient: [0.0; 3],
+            };
+            samples.len()
+        ];
+        unsafe {
+            ffi::cuda_intensity_rows(
+                stream.stream.raw,
+                rows.len() as u32,
+                device_pose(pose),
+                self.settings.weight,
+                self.settings.huber,
+                rows.as_mut_ptr(),
+            )
+        };
+        rows.iter()
+            .map(|r| {
+                (r.valid != 0).then(|| pelorus_localmap::PhotometricResidual {
+                    residual: r.residual,
+                    gradient: nalgebra::Vector3::from(r.gradient),
+                })
+            })
+            .collect()
     }
 }
 
