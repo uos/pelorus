@@ -9,14 +9,14 @@ use serde::{Deserialize, Deserializer};
 
 use crate::real;
 use crate::{
-    CoordinateSystem, DownsampleParameters, ExecutionPolicy, ImuCalibrationParameters,
-    ImuConfigParameter, ImuDriverConfig, ImuDriverType, ImuParameters, IntensityParameters,
-    KinematicModel, LidarDriverConfig, LidarDriverType, LidarVendor, LioConfig, MadgwickSetting,
-    McapConfig, OdometryRate, OusterConfig, OusterTimestampMode, PassthroughFilterParameters,
-    Pipelining, PlanarLeveling, PointCloudMode, PreprocessingBackend, Qos, Reliability,
-    RerunConfig, RerunMapConfig, RobosenseConfig, RobosenseModel, RobosenseTimestampMode,
-    SensorDriverConfig, SyncNodeParameters, SyncParameters, VelodyneConfig, VelodyneModel,
-    VelodyneTimestampMode, XsensConfig, XsensTimestampMode,
+    ComputeBackend, CoordinateSystem, DownsampleParameters, ExecutionPolicy,
+    ImuCalibrationParameters, ImuConfigParameter, ImuDriverConfig, ImuDriverType, ImuParameters,
+    IntensityParameters, KinematicModel, LidarDriverConfig, LidarDriverType, LidarVendor,
+    LioConfig, MadgwickSetting, McapConfig, OdometryRate, OusterConfig, OusterTimestampMode,
+    PassthroughFilterParameters, Pipelining, PlanarLeveling, PointCloudMode, PreprocessingBackend,
+    Qos, Reliability, RerunConfig, RerunMapConfig, RobosenseConfig, RobosenseModel,
+    RobosenseTimestampMode, SensorDriverConfig, SyncNodeParameters, SyncParameters, VelodyneConfig,
+    VelodyneModel, VelodyneTimestampMode, XsensConfig, XsensTimestampMode,
 };
 
 /// A struct that holds the user and default configuration variable maps.
@@ -269,6 +269,38 @@ mod override_tests {
         assert_eq!(
             config.sync_params.preprocessing_backend,
             crate::PreprocessingBackend::Cpu
+        );
+    }
+
+    #[test]
+    fn the_backend_is_chosen_by_name_and_cpu_only_is_renamed() {
+        let config = config_with("");
+        assert_eq!(config.backend, crate::ComputeBackend::Auto);
+        assert!(!config.cpu_only);
+        let config = config_with("parallelism.backend = Vulkan");
+        assert_eq!(config.backend, crate::ComputeBackend::Vulkan);
+        let config = config_with("parallelism.backend = CPU");
+        assert!(config.cpu_only);
+        assert_eq!(
+            config.sync_params.preprocessing_backend,
+            crate::PreprocessingBackend::Cpu
+        );
+        let defaults = ratslang::compile_code(DEFAULTS).unwrap();
+        let user = ratslang::compile_code("parallelism.cpu_only = true").unwrap();
+        let message = format!("{:#}", ast_to_config(defaults, user).err().unwrap());
+        assert!(
+            message.contains("'parallelism.cpu_only' is now 'parallelism.backend'"),
+            "{message}"
+        );
+        let defaults = ratslang::compile_code(DEFAULTS).unwrap();
+        let user = ratslang::compile_code(
+            "parallelism.backend = CUDA\nregistration.intensity.scale = 1.0\nregistration.map.resolution.type = Single",
+        )
+        .unwrap();
+        let message = format!("{:#}", ast_to_config(defaults, user).err().unwrap());
+        assert!(
+            message.contains("needs the multiresolution map"),
+            "{message}"
         );
     }
 
@@ -582,7 +614,17 @@ fn ast_to_config_inner(
         !intensity.enabled() || !planar,
         "registration.intensity requires a 3D lidar"
     );
-    let cpu_only = parallelism.cpu_only || planar;
+    let backend = parallelism.backend;
+    let gpu_requested = !matches!(backend, ComputeBackend::Auto | ComputeBackend::Cpu);
+    anyhow::ensure!(
+        !(planar && gpu_requested),
+        "parallelism.backend = {backend} cannot run 2D scans, which register on the CPU"
+    );
+    anyhow::ensure!(
+        !(gpu_requested && intensity.enabled() && !map.resolution.r#type),
+        "parallelism.backend = {backend} with registration.intensity needs the multiresolution map"
+    );
+    let cpu_only = backend == ComputeBackend::Cpu || planar;
     let lidar_vendor = if planar {
         LidarVendor::Ouster
     } else {
@@ -822,6 +864,7 @@ fn ast_to_config_inner(
         )
         .cast(),
         base_to_lidar_tf_override: output.base_link.from_lidar_transform.use_tf_tree,
+        backend,
         cpu_only,
         sync_node_params: SyncNodeParameters {
             wheel_qos: wheel.qos.reliability,
@@ -898,6 +941,7 @@ const RENAMED_KEYS: &[(&str, &str)] = &[
     ("output.export.latency", "output.latency"),
     ("output.export.processing_time", "output.processing_time"),
     ("preprocessing.downsample.backend", "preprocessing.backend"),
+    ("parallelism.cpu_only", "parallelism.backend"),
 ];
 
 fn reject_renamed_keys(assigned: &[String]) -> anyhow::Result<()> {

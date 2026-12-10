@@ -319,9 +319,9 @@ run_backend_test() {
         pelorus_args+=(-o output.terminal.ui=false -o output.terminal.debug=false)
         pelorus_args+=(-o output.terminal.log_level=Info)
         if [[ "$backend_name" == CUDA || "$backend_name" == Vulkan || "$backend_name" == Metal ]]; then
-            pelorus_args+=(-o parallelism.cpu_only=false)
+            pelorus_args+=(-o "parallelism.backend=$backend_name")
         else
-            pelorus_args+=(-o parallelism.cpu_only=true)
+            pelorus_args+=(-o parallelism.backend=CPU)
         fi
     else
         pelorus_args+=(-o registration.map.resolution.type=Single)

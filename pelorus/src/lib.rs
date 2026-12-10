@@ -427,13 +427,16 @@ fn raw_cloud_msg(cloud: RawPointCloud<'_>) -> PointCloud2Msg {
 fn prepare_config(
     mut config: LioConfig,
     device_specific_pointcloud2: bool,
-) -> (LioConfig, Pipeline) {
+) -> Result<(LioConfig, Pipeline), Error> {
+    // A named backend that is not available fails here, before the processing
+    // thread starts.
+    pelorus_reg::ActiveBackend::check(&config).map_err(|reason| anyhow::anyhow!(reason))?;
     configure_thread_pool(config.num_threads);
     if !device_specific_pointcloud2 {
         config.sync_params.lidar_vendor = LidarVendor::Ouster;
     }
     let pipeline = Pipeline::new(&config);
-    (config, pipeline)
+    Ok((config, pipeline))
 }
 
 #[cfg(feature = "std")]
@@ -653,7 +656,7 @@ impl Handle {
         device_specific_pointcloud2: bool,
     ) -> Result<Self, Error> {
         let (config, pipeline) =
-            prepare_config(load_config(config_path)?, device_specific_pointcloud2);
+            prepare_config(load_config(config_path)?, device_specific_pointcloud2)?;
         let planar = config.lidar_planar;
         let admission = ScanAdmission::new(
             (!config.imu_params.lidar_only).then(|| pipeline.build_init_callback()),
@@ -1109,7 +1112,7 @@ impl Odometer {
         config: LioConfig,
         device_specific_pointcloud2: bool,
     ) -> Result<Self, Error> {
-        let (config, pipeline) = prepare_config(config, device_specific_pointcloud2);
+        let (config, pipeline) = prepare_config(config, device_specific_pointcloud2)?;
         let ingress = SteppedIngress::new(
             pipeline.create_stepped_sync()?,
             (!config.imu_params.lidar_only).then(|| pipeline.build_init_callback()),

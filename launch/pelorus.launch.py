@@ -28,9 +28,9 @@ def _launch_pelorus(context):
         if path:
             arguments.extend(["-o", f'output.{key}="{path}"'])
 
-    cpu_only = LaunchConfiguration("cpu_only").perform(context).lower()
-    if cpu_only in ("1", "true", "yes", "on"):
-        arguments.extend(["-o", "parallelism.cpu_only=true"])
+    backend = LaunchConfiguration("backend").perform(context)
+    if backend:
+        arguments.extend(["-o", f"parallelism.backend={backend}"])
 
     nodes.append(
         Node(
@@ -83,9 +83,10 @@ def generate_launch_description():
                 description="ROS log level.",
             ),
             DeclareLaunchArgument(
-                "cpu_only",
-                default_value="false",
-                description="Force CPU-only processing.",
+                "backend",
+                default_value="",
+                description="Where registration runs: Auto, CUDA, Vulkan, Metal or CPU. "
+                "Empty keeps parallelism.backend from the config.",
             ),
             DeclareLaunchArgument(
                 "export_trajectory",

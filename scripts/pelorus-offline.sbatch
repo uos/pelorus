@@ -52,10 +52,10 @@ OUTDIR="${OUTDIR:-slurm_runs/${SLURM_JOB_ID:-manual}}"
 
 case "$BACKEND" in
     cpu)
-        CPU_ONLY_ARGS=(-o parallelism.cpu_only=true)
+        BACKEND_ARGS=(-o parallelism.backend=CPU)
         ;;
     cuda)
-        CPU_ONLY_ARGS=()
+        BACKEND_ARGS=(-o parallelism.backend=CUDA)
         ;;
     *)
         echo "Unsupported BACKEND '$BACKEND'. Use cpu or cuda." >&2
@@ -141,7 +141,7 @@ RUN_CMD=(
     --minot-path "$MINOT_PATH"
     "$BAGFILE"
     -o "output.trajectory=\"$TRAJECTORY\""
-    "${CPU_ONLY_ARGS[@]}"
+    "${BACKEND_ARGS[@]}"
 )
 
 echo "Running: ${RUN_CMD[*]}"

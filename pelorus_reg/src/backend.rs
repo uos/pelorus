@@ -1,4 +1,4 @@
-use pelorus_core::LioConfig;
+use pelorus_core::{ComputeBackend, LioConfig};
 
 /// Runtime-selected GPU backend.
 ///
@@ -16,50 +16,101 @@ pub enum ActiveBackend {
 }
 
 impl ActiveBackend {
-    #[allow(unreachable_code)]
-    pub fn detect(config: &LioConfig) -> Self {
+    /// The backend `parallelism.backend` selects on this machine, or why the
+    /// named one is not available. Creates no device resources.
+    pub fn check(config: &LioConfig) -> Result<ComputeBackend, String> {
         if config.cpu_only {
-            return Self::Cpu;
+            return Ok(ComputeBackend::Cpu);
         }
+        match config.backend {
+            ComputeBackend::Auto => Ok(Self::first_available(config)),
+            ComputeBackend::Cpu => Ok(ComputeBackend::Cpu),
+            named => {
+                if Self::available(named, config) {
+                    Ok(named)
+                } else if !Self::compiled(named) {
+                    Err(format!(
+                        "parallelism.backend = {named}, but this build of Pelorus has no {named} support"
+                    ))
+                } else {
+                    Err(format!(
+                        "parallelism.backend = {named}, but no usable {named} device or driver was found"
+                    ))
+                }
+            }
+        }
+    }
+
+    /// The backend [`check`](Self::check) selects, with its stream. A named
+    /// backend that is not available logs the reason and runs on the CPU, so
+    /// callers that can report errors call `check` first.
+    pub fn detect(config: &LioConfig) -> Self {
+        match Self::check(config) {
+            Ok(backend) => Self::create(backend),
+            Err(reason) => {
+                log::error!("{reason}. Registration runs on the CPU");
+                Self::Cpu
+            }
+        }
+    }
+
+    fn first_available(config: &LioConfig) -> ComputeBackend {
         // Intensity images live in the cells of the multiresolution map, which
         // CUDA, Vulkan and Metal hold on the device.
-        let intensity = config.intensity.enabled();
-        if intensity && !config.map_multiresolution {
-            return Self::Cpu;
+        if config.intensity.enabled() && !config.map_multiresolution {
+            return ComputeBackend::Cpu;
         }
+        [
+            ComputeBackend::Cuda,
+            ComputeBackend::Vulkan,
+            ComputeBackend::Metal,
+        ]
+        .into_iter()
+        .find(|&backend| Self::available(backend, config))
+        .unwrap_or(ComputeBackend::Cpu)
+    }
 
-        if config.map_multiresolution {
+    fn compiled(backend: ComputeBackend) -> bool {
+        match backend {
+            ComputeBackend::Cuda => cfg!(feature = "cuda"),
+            ComputeBackend::Vulkan => cfg!(feature = "vulkan"),
+            ComputeBackend::Metal => cfg!(all(feature = "metal", target_os = "macos")),
+            ComputeBackend::Auto | ComputeBackend::Cpu => true,
+        }
+    }
+
+    #[allow(unused_variables)]
+    fn available(backend: ComputeBackend, config: &LioConfig) -> bool {
+        match backend {
             #[cfg(feature = "cuda")]
-            if pelorus_cuda::is_available() {
-                return Self::Cuda(pelorus_cuda::Stream::new());
-            }
+            ComputeBackend::Cuda => pelorus_cuda::is_available(),
             #[cfg(feature = "vulkan")]
-            if pelorus_vulkan::is_multiresolution_available() {
-                return Self::Vulkan(pelorus_vulkan::Stream::new());
+            ComputeBackend::Vulkan => {
+                if config.map_multiresolution {
+                    pelorus_vulkan::is_multiresolution_available()
+                } else {
+                    pelorus_vulkan::is_available()
+                }
             }
             #[cfg(all(feature = "metal", target_os = "macos"))]
-            if pelorus_metal::is_multiresolution_available() {
-                return Self::Metal(pelorus_metal::Stream::new());
+            ComputeBackend::Metal => {
+                !config.map_multiresolution || pelorus_metal::is_multiresolution_available()
             }
-            return Self::Cpu;
+            ComputeBackend::Cpu => true,
+            _ => false,
         }
+    }
 
-        #[cfg(all(feature = "metal", target_os = "macos"))]
-        {
-            return Self::Metal(pelorus_metal::Stream::new());
+    fn create(backend: ComputeBackend) -> Self {
+        match backend {
+            #[cfg(feature = "cuda")]
+            ComputeBackend::Cuda => Self::Cuda(pelorus_cuda::Stream::new()),
+            #[cfg(feature = "vulkan")]
+            ComputeBackend::Vulkan => Self::Vulkan(pelorus_vulkan::Stream::new()),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            ComputeBackend::Metal => Self::Metal(pelorus_metal::Stream::new()),
+            _ => Self::Cpu,
         }
-
-        #[cfg(feature = "cuda")]
-        if pelorus_cuda::is_available() {
-            return Self::Cuda(pelorus_cuda::Stream::new());
-        }
-
-        #[cfg(feature = "vulkan")]
-        if pelorus_vulkan::is_available() {
-            return Self::Vulkan(pelorus_vulkan::Stream::new());
-        }
-
-        Self::Cpu
     }
 
     pub fn stream_sync(&self) {

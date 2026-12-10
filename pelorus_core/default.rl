@@ -81,9 +81,8 @@ registration {
 # the registration never has to do.
 preprocessing {
   # Where all preprocessing runs, from the brightness normalization to the
-  # downsampling. Backend uses the active acceleration backend when one is
-  # available, CPU always uses the CPU. Registration keeps the backend either
-  # way.
+  # downsampling. Backend uses the backend of `parallelism.backend`, CPU always
+  # uses the CPU. Registration keeps its backend either way.
   # CPU | Backend
   # @enum cpu, backend
   # @enum_case insensitive
@@ -1059,9 +1058,13 @@ parallelism {
   # machine, so raising this trades headroom for latency.
   num_threads = 3
 
-  # Force CPU-only processing regardless of available GPU backends.
-  # @type boolean
-  cpu_only = false
+  # Where registration runs. Auto takes the first available of CUDA, Vulkan and
+  # Metal and the CPU otherwise. A named backend that is not available on the
+  # machine stops Pelorus with an error instead of falling back.
+  # Auto | CUDA | Vulkan | Metal | CPU
+  # @enum auto, cuda, vulkan, metal, cpu
+  # @enum_case insensitive
+  backend = Auto
 
   # @recommended
   # Auto | SingleCore | Rayon

@@ -199,6 +199,29 @@ impl IntensityParameters {
     }
 }
 
+/// Where registration runs, see `parallelism.backend`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ComputeBackend {
+    /// The first available of CUDA, Vulkan and Metal, the CPU otherwise.
+    Auto,
+    Cuda,
+    Vulkan,
+    Metal,
+    Cpu,
+}
+
+impl core::fmt::Display for ComputeBackend {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Auto => "Auto",
+            Self::Cuda => "CUDA",
+            Self::Vulkan => "Vulkan",
+            Self::Metal => "Metal",
+            Self::Cpu => "CPU",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PreprocessingBackend {
     Cpu,
@@ -389,6 +412,9 @@ pub struct LioConfig {
     pub base_link_frame: Option<String>,
     pub base_to_lidar: Isometry3<Real>,
     pub base_to_lidar_tf_override: bool,
+    /// The backend `parallelism.backend` asks for.
+    pub backend: ComputeBackend,
+    /// Registration runs on the CPU, by request or because the scans are 2D.
     pub cpu_only: bool,
     pub num_threads: usize,
     pub pipelining: Pipelining,

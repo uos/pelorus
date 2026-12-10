@@ -2046,6 +2046,8 @@ fn lio_with_ready_signal(
         #[allow(unused_variables)]
         stream_ends,
     } = options;
+    // A named backend that is not available stops the run before anything starts.
+    ActiveBackend::check(&config)?;
     let replay_tick_debt = Arc::new(AtomicUsize::new(0));
     // Set from the register handshake before the bag is released, read by the
     // cloud publisher on every frame. Under managed replay no frame can be
@@ -4843,7 +4845,10 @@ fn effective_cpu_cores(_config: &LioConfig) -> usize {
 }
 
 fn set_backend_from_config(shared_stats: &SharedStats, config: &LioConfig) {
-    set_backend_from_runtime(shared_stats, config, &ActiveBackend::detect(config));
+    // An unavailable named backend is reported when the run starts.
+    if ActiveBackend::check(config).is_ok() {
+        set_backend_from_runtime(shared_stats, config, &ActiveBackend::detect(config));
+    }
 }
 
 fn set_backend_from_runtime(

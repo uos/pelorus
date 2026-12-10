@@ -314,7 +314,10 @@ impl LioCore {
 
     #[cfg(feature = "webgpu")]
     pub async fn enable_webgpu(&mut self) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.config.cpu_only, "CPU-only mode is configured");
+        anyhow::ensure!(
+            !self.config.cpu_only,
+            "registration is set to run on the CPU"
+        );
         anyhow::ensure!(
             matches!(self.active_backend, ActiveBackend::Cpu),
             "a native GPU backend is already active"

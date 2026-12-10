@@ -364,7 +364,8 @@ pub(super) struct RawOutput {
 pub(super) struct RawParallelism {
     #[serde(deserialize_with = "name_pipelining")]
     pub(super) pipelining: Pipelining,
-    pub(super) cpu_only: bool,
+    #[serde(deserialize_with = "name_computebackend")]
+    pub(super) backend: ComputeBackend,
     pub(super) decision_samples_per_mode: usize,
     pub(super) decision_threshold_stddevs: f64,
     #[serde(deserialize_with = "name_executionpolicy")]
@@ -701,6 +702,19 @@ named!(name_madgwicksetting, MadgwickSetting, {
     V2 => MadgwickSetting::FilterAccelerationOnly,
     #[serde(rename = "disable")]
     V3 => MadgwickSetting::Disable,
+});
+
+named!(name_computebackend, ComputeBackend, {
+    #[serde(rename = "auto")]
+    V0 => ComputeBackend::Auto,
+    #[serde(rename = "cuda")]
+    V1 => ComputeBackend::Cuda,
+    #[serde(rename = "vulkan")]
+    V2 => ComputeBackend::Vulkan,
+    #[serde(rename = "metal")]
+    V3 => ComputeBackend::Metal,
+    #[serde(rename = "cpu")]
+    V4 => ComputeBackend::Cpu,
 });
 
 named!(name_preprocessingbackend, PreprocessingBackend, {
