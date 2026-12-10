@@ -18,7 +18,7 @@ const _: () = assert!(
 pub mod ahrs;
 pub mod imu;
 mod naive_preint;
-mod photometric;
+pub mod photometric;
 #[cfg(not(feature = "rayon"))]
 use pelorus_core::adaptive_execution::ExecutionMode;
 #[cfg(feature = "rayon")]
@@ -394,18 +394,15 @@ impl<T> LocatedBufferView<T> {
 
     #[cfg(feature = "metal")]
     pub fn realloc_if_needed_metal(&mut self, stream: &pelorus_metal::Stream, len: usize) {
-        match self {
-            LocatedBufferView::Metal { buffer } => {
-                if buffer.capacity() < len {
-                    *buffer = pelorus_metal::MetalBuffer::new(
-                        stream,
-                        size_of::<T>(),
-                        (len as f32 * 1.2) as usize,
-                    );
-                }
-                buffer.n = len;
+        if let LocatedBufferView::Metal { buffer } = self {
+            if buffer.capacity() < len {
+                *buffer = pelorus_metal::MetalBuffer::new(
+                    stream,
+                    size_of::<T>(),
+                    (len as f32 * 1.2) as usize,
+                );
             }
-            _ => {}
+            buffer.n = len;
         }
     }
     #[cfg(feature = "vulkan")]
@@ -484,7 +481,7 @@ mod tests {
         };
         params.downsample.voxel_size = 0.01;
         params.downsample.point_skip = 1;
-        params.downsample.backend = pelorus_core::PreprocessingBackend::Cpu;
+        params.preprocessing_backend = pelorus_core::PreprocessingBackend::Cpu;
         params.passthrough_filter.min_dist = 0.0;
         params.passthrough_filter.max_dist = 100.0;
         params.passthrough_filter.min_intensity = 0.0;
@@ -656,6 +653,32 @@ mod tests {
         ]
     }
 
+    /// Filter and downsample a decoded cloud without timestamps on the CPU.
+    fn finish_without_timestamps(
+        decoded: Result<Decoded>,
+        cloud: &PointCloud2Msg,
+        params: &SyncParameters,
+        eval: &mut RuntimeEvaluator,
+        buffers: &mut DownsampleBuffers,
+        mode: ExecutionMode,
+    ) -> Result<Option<DownsampleResult>> {
+        if let Decoded::Projected(points) = decoded? {
+            filter_projected(points, None, params, eval, buffers)?;
+        }
+        downsample_filtered(
+            DownsampleInput {
+                sync_params: params,
+                eval,
+                buffers,
+                input_points: cloud.source().point_count(),
+                header: cloud.header(),
+                sort_by_timestamp: false,
+                mode,
+            },
+            None,
+        )
+    }
+
     #[test]
     fn timestamp_less_xyzi_cloud_uses_zero_scan_bounds() {
         let params = no_timestamp_params();
@@ -663,7 +686,15 @@ mod tests {
         let mut buffers = DownsampleBuffers::default();
         let cloud = cloud(&[(1.0, 0.0, 0.0, Some(42.0)), (2.0, 0.0, 0.0, Some(84.0))]);
 
-        let (_, _, begin, end, _) = filter_downsample_without_timestamps::<4, PointXYZI>(
+        let decoded = decode_without_timestamps::<4, PointXYZI>(
+            &cloud,
+            &params,
+            &mut eval,
+            &mut buffers,
+            ExecutionMode::Sequential,
+        );
+        let (_, _, begin, end, _) = finish_without_timestamps(
+            decoded,
             &cloud,
             &params,
             &mut eval,
@@ -1142,6 +1173,71 @@ mod tests {
         assert!(sync.next_synced().is_none());
     }
 
+    /// The steps of preprocessing that a caller runs give what
+    /// `Preprocessor::process` gives, with the CPU or a device downsampling.
+    #[test]
+    fn deferred_preprocessing_steps_match_process() {
+        let mut params = no_timestamp_params();
+        params.initial_scan_accumulate = 0;
+        let points = [
+            (1.0, 0.0, 0.0, Some(42.0)),
+            (2.0, 0.0, 0.0, Some(84.0)),
+            (1.001, 0.0, 0.0, Some(21.0)),
+            (3.0, 1.0, 0.0, Some(7.0)),
+        ];
+        let create = || {
+            SteppedSynchronizer::create(
+                &params,
+                params.lidar_vendor,
+                ImuSyncMode::Continuous { lossless: false },
+                SteppedSynchronizerHooks::default(),
+            )
+            .unwrap()
+        };
+        let mut expected = Preprocessor::new(&params, params.lidar_vendor);
+        let reference = expected
+            .process(LabeledPointCloud2Msg {
+                scan_id: 1,
+                received_at: Instant::now(),
+                cloud: Box::new(cloud(&points)),
+            })
+            .unwrap()
+            .0
+            .0;
+        for device in [false, true] {
+            let mut sync = create();
+            sync.defer_preprocessing(true);
+            assert_eq!(sync.add_pointcloud(cloud(&points)), 1);
+            assert_eq!(sync.pending_scans(), 1);
+            let labeled = sync.next_unprocessed().unwrap();
+            assert!(sync.next_unprocessed().is_none());
+            let preprocessor = sync.preprocessor();
+            let mut decoded = preprocessor.decode(labeled).unwrap();
+            assert!(decoded.photometric_points().is_none());
+            let filtered = preprocessor.filter(decoded, None).unwrap();
+            let downsampled = device.then(|| DeviceDownsampled {
+                points: downsample_points(
+                    filtered.points(),
+                    params.downsample.point_skip,
+                    params.downsample.voxel_size,
+                    false,
+                ),
+                milliseconds: 0.0,
+            });
+            let finished = preprocessor.finish(filtered, downsampled);
+            assert_eq!(finished.as_ref().unwrap().0.0, reference);
+            sync.queue_preprocessed(finished);
+            assert_eq!(sync.pending_scans(), 1);
+        }
+        // Clouds the caller leaves are preprocessed by next_synced.
+        let mut sync = create();
+        sync.defer_preprocessing(true);
+        sync.add_pointcloud(cloud(&points));
+        assert!(sync.next_synced().is_none());
+        assert!(sync.unprocessed.is_empty());
+        assert_eq!(sync.pending_scans(), 1);
+    }
+
     #[test]
     fn timestamp_less_xyz_cloud_falls_back_without_intensity() {
         let params = no_timestamp_params();
@@ -1149,17 +1245,24 @@ mod tests {
         let mut buffers = DownsampleBuffers::default();
         let cloud = cloud(&[(1.0, 0.0, 0.0, None), (2.0, 0.0, 0.0, None)]);
 
-        let (points, _, begin, end, _) =
-            filter_downsample_without_timestamps_with_fallback::<4, 3, PointXYZI, PointXYZ>(
-                &cloud,
-                &params,
-                &mut eval,
-                &mut buffers,
-                ExecutionMode::Sequential,
-            )
-            .unwrap()
-            .unwrap()
-            .0;
+        let decoded = decode_without_timestamps_with_fallback::<4, 3, PointXYZI, PointXYZ>(
+            &cloud,
+            &params,
+            &mut eval,
+            &mut buffers,
+            ExecutionMode::Sequential,
+        );
+        let (points, _, begin, end, _) = finish_without_timestamps(
+            decoded,
+            &cloud,
+            &params,
+            &mut eval,
+            &mut buffers,
+            ExecutionMode::Sequential,
+        )
+        .unwrap()
+        .unwrap()
+        .0;
 
         assert_eq!(begin, 0.0);
         assert_eq!(end, 0.0);
@@ -1179,17 +1282,18 @@ mod tests {
         let run = |mode| {
             let mut eval = RuntimeEvaluator::new();
             let mut buffers = DownsampleBuffers::default();
-            filter_downsample_without_timestamps::<4, PointXYZI>(
+            let decoded = decode_without_timestamps::<4, PointXYZI>(
                 &cloud,
                 &params,
                 &mut eval,
                 &mut buffers,
                 mode,
-            )
-            .unwrap()
-            .unwrap()
-            .0
-            .0
+            );
+            finish_without_timestamps(decoded, &cloud, &params, &mut eval, &mut buffers, mode)
+                .unwrap()
+                .unwrap()
+                .0
+                .0
         };
 
         assert_eq!(run(ExecutionMode::Sequential), run(ExecutionMode::Rayon));
@@ -1759,6 +1863,40 @@ fn cpu_downsample(
     )
 }
 
+/// The voxel downsampling of preprocessing on the CPU: the medoid of each
+/// voxel of edge `voxel_size` among every `point_skip`-th point. With
+/// `sort_by_timestamp` the medoids come out by time, otherwise in the order of
+/// their signed voxel hash. The device backends reproduce it.
+pub fn downsample_points(
+    points: &[PointXYZIT],
+    point_skip: usize,
+    voxel_size: f32,
+    sort_by_timestamp: bool,
+) -> Vec<PointXYZIT> {
+    let mut eval = RuntimeEvaluator::new();
+    let mut keyed_points = Vec::with_capacity(points.len());
+    let mut downsampled = Vec::new();
+    cpu_key_downsample(
+        points,
+        point_skip.max(1),
+        voxel_size,
+        &mut keyed_points,
+        &mut eval,
+        ExecutionMode::Sequential,
+    )
+    .and_then(|()| {
+        cpu_reduce_downsample(
+            &mut keyed_points,
+            &mut downsampled,
+            sort_by_timestamp,
+            &mut eval,
+            ExecutionMode::Sequential,
+        )
+    })
+    .expect("a fresh evaluator times every phase");
+    downsampled
+}
+
 #[inline]
 fn sort_bypass_cloud(
     filtered_cloud: &mut [PointXYZIT],
@@ -1956,7 +2094,29 @@ fn try_vulkan_downsample_from_filtered(
     }))
 }
 
-fn filter_downsample_with_fallback<
+/// A scan after decoding, the first step of preprocessing.
+enum Decoded {
+    /// Every point in scan order, with placeholders for the invalid ones,
+    /// ahead of the photometric normalization.
+    Projected(Vec<PointXYZIT>),
+    /// The filtered points wait in `DownsampleBuffers::filtered_cloud`.
+    Filtered,
+}
+
+/// The downsampled scan of a device.
+enum DeviceDownsample {
+    /// The native backends, which sort by time on the device.
+    #[cfg_attr(
+        not(any(feature = "cuda", feature = "metal", feature = "vulkan")),
+        expect(dead_code)
+    )]
+    Native(Vec<PointXYZIT>, DownsamplePhaseTimings),
+    /// Medoids in the order of [`downsample_points`] without the sort by
+    /// time, and the milliseconds the device took.
+    Unsorted(Vec<PointXYZIT>, Real),
+}
+
+fn decode_with_fallback<
     const N: usize,
     const N_FALLBACK: usize,
     P: PointXYZITimestamp<N>,
@@ -1967,15 +2127,15 @@ fn filter_downsample_with_fallback<
     eval: &mut RuntimeEvaluator,
     buffers: &mut DownsampleBuffers,
     mode: ExecutionMode,
-) -> Result<Option<DownsampleResult>> {
-    let result = filter_downsample::<N, P>(cloud, sync_params, eval, buffers, mode);
+) -> Result<Decoded> {
+    let result = decode::<N, P>(cloud, sync_params, eval, buffers, mode);
 
     match result {
         Ok(data) => Ok(data),
         Err(e) => {
             let error_str = format!("{:?}", e);
             if error_str.contains("Some fields") && (error_str.contains("intensity")) {
-                filter_downsample::<N_FALLBACK, PFallback>(cloud, sync_params, eval, buffers, mode)
+                decode::<N_FALLBACK, PFallback>(cloud, sync_params, eval, buffers, mode)
             } else {
                 Err(e)
             }
@@ -1983,30 +2143,25 @@ fn filter_downsample_with_fallback<
     }
 }
 
-fn filter_downsample_livox(
+fn decode_livox(
     cloud: &dyn PreprocessingPointCloud,
     sync_params: &SyncParameters,
     eval: &mut RuntimeEvaluator,
     buffers: &mut DownsampleBuffers,
     mode: ExecutionMode,
-) -> Result<Option<DownsampleResult>> {
-    let result = filter_downsample::<5, LivoxPoint>(cloud, sync_params, eval, buffers, mode);
+) -> Result<Decoded> {
+    let result = decode::<5, LivoxPoint>(cloud, sync_params, eval, buffers, mode);
     match result {
         Ok(data) => Ok(data),
         Err(t_error) => {
-            let offset_time_result = filter_downsample::<5, LivoxPointOffsetTime>(
-                cloud,
-                sync_params,
-                eval,
-                buffers,
-                mode,
-            );
+            let offset_time_result =
+                decode::<5, LivoxPointOffsetTime>(cloud, sync_params, eval, buffers, mode);
             match offset_time_result {
                 Ok(data) => Ok(data),
                 Err(offset_time_error) => {
                     let error_str = format!("{offset_time_error:?}");
                     if error_str.contains("Some fields") && error_str.contains("intensity") {
-                        filter_downsample::<4, LivoxPointOffsetTimeNoIntensity>(
+                        decode::<4, LivoxPointOffsetTimeNoIntensity>(
                             cloud,
                             sync_params,
                             eval,
@@ -2017,7 +2172,7 @@ fn filter_downsample_livox(
                         let t_error_str = format!("{t_error:?}");
                         if t_error_str.contains("Some fields") && t_error_str.contains("intensity")
                         {
-                            filter_downsample::<4, LivoxPointNoIntensity>(
+                            decode::<4, LivoxPointNoIntensity>(
                                 cloud,
                                 sync_params,
                                 eval,
@@ -2034,20 +2189,19 @@ fn filter_downsample_livox(
     }
 }
 
-fn filter_downsample<const N: usize, P: PointXYZITimestamp<N>>(
+fn decode<const N: usize, P: PointXYZITimestamp<N>>(
     cloud: &dyn PreprocessingPointCloud,
     sync_params: &SyncParameters,
     eval: &mut RuntimeEvaluator,
     buffers: &mut DownsampleBuffers,
     mode: ExecutionMode,
-) -> Result<Option<DownsampleResult>> {
+) -> Result<Decoded> {
     let reference = ScanReference::new(&cloud.header().stamp);
-    filter_downsample_inner::<N, P>(
+    decode_inner::<N, P>(
         cloud,
         sync_params,
         eval,
         buffers,
-        true,
         |p| {
             reference
                 .offset(p.timestamp())
@@ -2057,25 +2211,24 @@ fn filter_downsample<const N: usize, P: PointXYZITimestamp<N>>(
     )
 }
 
-fn filter_downsample_without_timestamps<const N: usize, P: PointXYZIntensity<N>>(
+fn decode_without_timestamps<const N: usize, P: PointXYZIntensity<N>>(
     cloud: &dyn PreprocessingPointCloud,
     sync_params: &SyncParameters,
     eval: &mut RuntimeEvaluator,
     buffers: &mut DownsampleBuffers,
     mode: ExecutionMode,
-) -> Result<Option<DownsampleResult>> {
-    filter_downsample_inner::<N, P>(
+) -> Result<Decoded> {
+    decode_inner::<N, P>(
         cloud,
         sync_params,
         eval,
         buffers,
-        false,
         |p| Some(PointXYZIT::from_p(p.xyz(), p.intensity(), 0.0)),
         mode,
     )
 }
 
-fn filter_downsample_without_timestamps_with_fallback<
+fn decode_without_timestamps_with_fallback<
     const N: usize,
     const N_FALLBACK: usize,
     P: PointXYZIntensity<N>,
@@ -2086,16 +2239,15 @@ fn filter_downsample_without_timestamps_with_fallback<
     eval: &mut RuntimeEvaluator,
     buffers: &mut DownsampleBuffers,
     mode: ExecutionMode,
-) -> Result<Option<DownsampleResult>> {
-    let result =
-        filter_downsample_without_timestamps::<N, P>(cloud, sync_params, eval, buffers, mode);
+) -> Result<Decoded> {
+    let result = decode_without_timestamps::<N, P>(cloud, sync_params, eval, buffers, mode);
 
     match result {
         Ok(data) => Ok(data),
         Err(e) => {
             let error_str = format!("{:?}", e);
             if error_str.contains("Some fields") && error_str.contains("intensity") {
-                filter_downsample_without_timestamps::<N_FALLBACK, PFallback>(
+                decode_without_timestamps::<N_FALLBACK, PFallback>(
                     cloud,
                     sync_params,
                     eval,
@@ -2109,187 +2261,248 @@ fn filter_downsample_without_timestamps_with_fallback<
     }
 }
 
-fn filter_downsample_inner<const N: usize, P: PointConvertible<N> + Send + Sync>(
+/// Decode the points of `cloud`. With photometric preprocessing they stay in
+/// scan order for the normalization, otherwise they are filtered right away.
+fn decode_inner<const N: usize, P: PointConvertible<N> + Send + Sync>(
     cloud: &dyn PreprocessingPointCloud,
     sync_params: &SyncParameters,
     eval: &mut RuntimeEvaluator,
     buffers: &mut DownsampleBuffers,
-    sort_by_timestamp: bool,
     map_to_non_trait: impl Fn(P) -> Option<PointXYZIT> + Send + Sync,
     mode: ExecutionMode,
-) -> Result<Option<DownsampleResult>> {
-    let bypass_output_downsample = sync_params.downsample.bypass_output_downsample;
-    let header = cloud.header();
+) -> Result<Decoded> {
     let source = cloud.source();
-    let voxel_size = sync_params.downsample.voxel_size;
     let filter_map_point = |point| filter_point(point, sync_params);
 
     buffers.prepare(source.point_count());
-    let mut downsampled: Vec<PointXYZIT> = Vec::with_capacity(source.point_count());
 
-    let mut raw_out = None;
-    let used_cpu_downsample;
-
-    {
-        let point_skip = sync_params.downsample.point_skip.max(1);
-
-        eval.start("filter_downsample/bypass_filter_map")?;
-        if let Some(config) = &sync_params.photometric {
-            let mut projected: Vec<_> = ros_pointcloud2::try_into_iter(source)?
-                .map(|point| {
-                    map_to_non_trait(point).unwrap_or(PointXYZIT {
-                        x: f32::NAN,
-                        y: f32::NAN,
-                        z: f32::NAN,
-                        intensity: 0.0,
-                        timestamp: f32::NAN,
-                    })
+    eval.start("filter_downsample/bypass_filter_map")?;
+    if sync_params.photometric.is_some() {
+        let projected: Vec<_> = ros_pointcloud2::try_into_iter(source)?
+            .map(|point| {
+                map_to_non_trait(point).unwrap_or(PointXYZIT {
+                    x: f32::NAN,
+                    y: f32::NAN,
+                    z: f32::NAN,
+                    intensity: 0.0,
+                    timestamp: f32::NAN,
                 })
-                .collect();
-            photometric::normalize(&mut projected, config)?;
-            buffers
-                .filtered_cloud
-                .extend(projected.into_iter().filter_map(filter_map_point));
-        } else {
-            #[cfg(feature = "rayon")]
-            match mode {
-                ExecutionMode::Sequential => buffers.filtered_cloud.extend(
-                    ros_pointcloud2::try_into_iter(source)?
-                        .filter_map(map_to_non_trait)
-                        .filter_map(filter_map_point),
-                ),
-                ExecutionMode::Rayon => buffers.filtered_cloud.par_extend(
-                    ros_pointcloud2::try_into_par_iter(source)?
-                        .filter_map(map_to_non_trait)
-                        .filter_map(filter_map_point),
-                ),
-            }
-            #[cfg(not(feature = "rayon"))]
-            buffers.filtered_cloud.extend(
-                ros_pointcloud2::try_into_iter(source)?
-                    .filter_map(map_to_non_trait)
-                    .filter_map(filter_map_point),
-            );
-        }
-        eval.stop("filter_downsample/bypass_filter_map")?;
-
-        #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
-        let use_backend_preprocessing =
-            sync_params.downsample.backend == PreprocessingBackend::Backend;
-
-        #[cfg(feature = "cuda")]
-        let gpu_downsample = use_backend_preprocessing
-            .then(|| {
-                try_cuda_downsample_from_filtered(&buffers.filtered_cloud, point_skip, voxel_size)
             })
-            .flatten();
+            .collect();
+        return Ok(Decoded::Projected(projected));
+    }
+    #[cfg(feature = "rayon")]
+    match mode {
+        ExecutionMode::Sequential => buffers.filtered_cloud.extend(
+            ros_pointcloud2::try_into_iter(source)?
+                .filter_map(map_to_non_trait)
+                .filter_map(filter_map_point),
+        ),
+        ExecutionMode::Rayon => buffers.filtered_cloud.par_extend(
+            ros_pointcloud2::try_into_par_iter(source)?
+                .filter_map(map_to_non_trait)
+                .filter_map(filter_map_point),
+        ),
+    }
+    #[cfg(not(feature = "rayon"))]
+    {
+        let _ = mode;
+        buffers.filtered_cloud.extend(
+            ros_pointcloud2::try_into_iter(source)?
+                .filter_map(map_to_non_trait)
+                .filter_map(filter_map_point),
+        );
+    }
+    eval.stop("filter_downsample/bypass_filter_map")?;
+    Ok(Decoded::Filtered)
+}
 
+/// Normalize the photometric intensities of a projected scan on the CPU,
+/// unless a device did, and filter it into `buffers.filtered_cloud`.
+/// `device_ms` is the time the device took for the normalization.
+fn filter_projected(
+    mut projected: Vec<PointXYZIT>,
+    device_ms: Option<Real>,
+    sync_params: &SyncParameters,
+    eval: &mut RuntimeEvaluator,
+    buffers: &mut DownsampleBuffers,
+) -> Result<()> {
+    if let Some(milliseconds) = device_ms {
+        eval.add_external_measurement("filter_downsample/photometric", milliseconds);
+    } else if let Some(config) = &sync_params.photometric {
+        eval.start("filter_downsample/photometric")?;
+        photometric::normalize(&mut projected, config)?;
+        eval.stop("filter_downsample/photometric")?;
+    }
+    buffers.filtered_cloud.extend(
+        projected
+            .into_iter()
+            .filter_map(|point| filter_point(point, sync_params)),
+    );
+    eval.stop("filter_downsample/bypass_filter_map")?;
+    Ok(())
+}
+
+/// The native device downsampling of `filtered`, when the backend
+/// preprocesses.
+#[cfg_attr(
+    not(any(feature = "cuda", feature = "metal", feature = "vulkan")),
+    expect(unused_variables)
+)]
+fn native_downsample(
+    filtered: &[PointXYZIT],
+    sync_params: &SyncParameters,
+) -> Option<DeviceDownsample> {
+    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+    if sync_params.preprocessing_backend == PreprocessingBackend::Backend {
+        let point_skip = sync_params.downsample.point_skip.max(1);
+        let voxel_size = sync_params.downsample.voxel_size;
+        #[cfg(feature = "cuda")]
+        let gpu_downsample = try_cuda_downsample_from_filtered(filtered, point_skip, voxel_size);
         #[cfg(not(feature = "cuda"))]
         let gpu_downsample: Option<(Vec<PointXYZIT>, DownsamplePhaseTimings)> = None;
-
         #[cfg(feature = "metal")]
-        let gpu_downsample = if use_backend_preprocessing {
-            gpu_downsample.or_else(|| {
-                try_metal_downsample_from_filtered(&buffers.filtered_cloud, point_skip, voxel_size)
-            })
-        } else {
-            gpu_downsample
-        };
-
+        let gpu_downsample = gpu_downsample
+            .or_else(|| try_metal_downsample_from_filtered(filtered, point_skip, voxel_size));
         #[cfg(feature = "vulkan")]
-        let gpu_downsample = if use_backend_preprocessing {
-            gpu_downsample.or_else(|| {
-                try_vulkan_downsample_from_filtered(&buffers.filtered_cloud, point_skip, voxel_size)
-            })
-        } else {
-            gpu_downsample
-        };
+        let gpu_downsample = gpu_downsample
+            .or_else(|| try_vulkan_downsample_from_filtered(filtered, point_skip, voxel_size));
+        return gpu_downsample.map(|(points, timings)| DeviceDownsample::Native(points, timings));
+    }
+    None
+}
 
-        used_cpu_downsample = gpu_downsample.is_none();
-        if let Some((gpu_downsampled, gpu_timings)) = gpu_downsample {
-            downsampled = gpu_downsampled;
-            add_gpu_downsample_timings(eval, gpu_timings);
-            if bypass_output_downsample {
-                if sort_by_timestamp {
-                    sort_bypass_cloud(&mut buffers.filtered_cloud, eval, mode)?;
-                }
-                raw_out = Some(::core::mem::take(&mut buffers.filtered_cloud));
+/// The scan of a preprocessing step in flight.
+struct DownsampleInput<'a> {
+    sync_params: &'a SyncParameters,
+    eval: &'a mut RuntimeEvaluator,
+    buffers: &'a mut DownsampleBuffers,
+    /// Points of the cloud before filtering.
+    input_points: usize,
+    header: HeaderMsg,
+    sort_by_timestamp: bool,
+    mode: ExecutionMode,
+}
+
+/// Downsample the filtered scan in `buffers.filtered_cloud` on the CPU,
+/// unless `device` did, and finish it. The second value tells whether the
+/// CPU downsampled.
+fn downsample_filtered(
+    input: DownsampleInput<'_>,
+    device: Option<DeviceDownsample>,
+) -> Result<Option<DownsampleResult>> {
+    let DownsampleInput {
+        sync_params,
+        eval,
+        buffers,
+        input_points,
+        header,
+        sort_by_timestamp,
+        mode,
+    } = input;
+    let bypass_output_downsample = sync_params.downsample.keep_full_scan;
+    let voxel_size = sync_params.downsample.voxel_size;
+    let point_skip = sync_params.downsample.point_skip.max(1);
+    let mut downsampled: Vec<PointXYZIT> = Vec::with_capacity(input_points);
+    let mut raw_out = None;
+
+    let used_cpu_downsample = device.is_none();
+    if let Some(device) = device {
+        match device {
+            DeviceDownsample::Native(points, timings) => {
+                downsampled = points;
+                add_gpu_downsample_timings(eval, timings);
             }
-        } else if bypass_output_downsample {
-            cpu_key_downsample(
-                &buffers.filtered_cloud,
-                point_skip,
-                voxel_size,
-                &mut buffers.keyed_points,
-                eval,
-                mode,
-            )?;
-
-            #[cfg(feature = "rayon")]
-            if mode == ExecutionMode::Rayon {
-                let mut downsample_eval = RuntimeEvaluator::new();
-                let mut bypass_eval = RuntimeEvaluator::new();
-                let (downsample_result, bypass_result) = rayon::join(
-                    || {
-                        cpu_reduce_downsample(
-                            &mut buffers.keyed_points,
-                            &mut downsampled,
-                            sort_by_timestamp,
-                            &mut downsample_eval,
-                            mode,
-                        )
-                    },
-                    || {
-                        if sort_by_timestamp {
-                            sort_bypass_cloud(&mut buffers.filtered_cloud, &mut bypass_eval, mode)
-                        } else {
-                            Ok(())
-                        }
-                    },
-                );
-                downsample_result?;
-                bypass_result?;
-                eval.merge(&downsample_eval);
-                eval.merge(&bypass_eval);
-            } else {
-                cpu_reduce_downsample(
-                    &mut buffers.keyed_points,
-                    &mut downsampled,
-                    sort_by_timestamp,
-                    eval,
-                    mode,
-                )?;
+            DeviceDownsample::Unsorted(points, milliseconds) => {
+                downsampled = points;
+                eval.add_external_measurement("filter_downsample/gpu_downsample", milliseconds);
                 if sort_by_timestamp {
-                    sort_bypass_cloud(&mut buffers.filtered_cloud, eval, mode)?;
+                    eval.start("filter_downsample/timestamp_sort")?;
+                    sort_unstable_by(&mut downsampled, compare_point_timestamp, mode);
+                    eval.stop("filter_downsample/timestamp_sort")?;
                 }
             }
-
-            #[cfg(not(feature = "rayon"))]
-            {
-                cpu_reduce_downsample(
-                    &mut buffers.keyed_points,
-                    &mut downsampled,
-                    sort_by_timestamp,
-                    eval,
-                    mode,
-                )?;
-                if sort_by_timestamp {
-                    sort_bypass_cloud(&mut buffers.filtered_cloud, eval, mode)?;
-                }
+        }
+        if bypass_output_downsample {
+            if sort_by_timestamp {
+                sort_bypass_cloud(&mut buffers.filtered_cloud, eval, mode)?;
             }
-
             raw_out = Some(::core::mem::take(&mut buffers.filtered_cloud));
+        }
+    } else if bypass_output_downsample {
+        cpu_key_downsample(
+            &buffers.filtered_cloud,
+            point_skip,
+            voxel_size,
+            &mut buffers.keyed_points,
+            eval,
+            mode,
+        )?;
+
+        #[cfg(feature = "rayon")]
+        if mode == ExecutionMode::Rayon {
+            let mut downsample_eval = RuntimeEvaluator::new();
+            let mut bypass_eval = RuntimeEvaluator::new();
+            let (downsample_result, bypass_result) = rayon::join(
+                || {
+                    cpu_reduce_downsample(
+                        &mut buffers.keyed_points,
+                        &mut downsampled,
+                        sort_by_timestamp,
+                        &mut downsample_eval,
+                        mode,
+                    )
+                },
+                || {
+                    if sort_by_timestamp {
+                        sort_bypass_cloud(&mut buffers.filtered_cloud, &mut bypass_eval, mode)
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            downsample_result?;
+            bypass_result?;
+            eval.merge(&downsample_eval);
+            eval.merge(&bypass_eval);
         } else {
-            cpu_downsample(
-                buffers,
-                point_skip,
-                voxel_size,
+            cpu_reduce_downsample(
+                &mut buffers.keyed_points,
                 &mut downsampled,
                 sort_by_timestamp,
                 eval,
                 mode,
             )?;
+            if sort_by_timestamp {
+                sort_bypass_cloud(&mut buffers.filtered_cloud, eval, mode)?;
+            }
         }
+
+        #[cfg(not(feature = "rayon"))]
+        {
+            cpu_reduce_downsample(
+                &mut buffers.keyed_points,
+                &mut downsampled,
+                sort_by_timestamp,
+                eval,
+                mode,
+            )?;
+            if sort_by_timestamp {
+                sort_bypass_cloud(&mut buffers.filtered_cloud, eval, mode)?;
+            }
+        }
+
+        raw_out = Some(::core::mem::take(&mut buffers.filtered_cloud));
+    } else {
+        cpu_downsample(
+            buffers,
+            point_skip,
+            voxel_size,
+            &mut downsampled,
+            sort_by_timestamp,
+            eval,
+            mode,
+        )?;
     }
     let Some((first, last)) = scan_time_bounds(&downsampled, raw_out.as_ref(), sort_by_timestamp)
     else {
@@ -3015,6 +3228,11 @@ pub struct SteppedSynchronizer {
     imu_filter: ImuFilter,
     core: SyncCore,
     lidar_driven: bool,
+    /// Whether the caller preprocesses the clouds, see
+    /// [`defer_preprocessing`](Self::defer_preprocessing).
+    deferred: bool,
+    /// Clouds the caller has yet to preprocess, ahead of `scans`.
+    unprocessed: VecDeque<LabeledPointCloud2Msg>,
     scans: VecDeque<FilteredCloudMsg>,
     imu: VecDeque<ImuMsg>,
     odom: Vec<OdomMsg>,
@@ -3062,6 +3280,8 @@ impl SteppedSynchronizer {
             ),
             core,
             lidar_driven: matches!(imu_sync_mode, ImuSyncMode::LidarDriven),
+            deferred: false,
+            unprocessed: VecDeque::new(),
             scans: VecDeque::new(),
             imu: VecDeque::new(),
             odom: Vec::new(),
@@ -3087,14 +3307,53 @@ impl SteppedSynchronizer {
         }
         let scan_id = self.next_scan_id;
         self.next_scan_id += 1;
-        if let Some(filtered) = self.preprocessor.process(LabeledPointCloud2Msg {
+        let labeled = LabeledPointCloud2Msg {
             scan_id,
             received_at,
             cloud,
-        }) {
+        };
+        if self.deferred {
+            self.unprocessed.push_back(labeled);
+        } else if let Some(filtered) = self.preprocessor.process(labeled) {
             self.scans.push_back(filtered);
         }
         scan_id
+    }
+
+    /// Let the caller preprocess the clouds, such as on a device it drives
+    /// asynchronously. The `add_*` calls then only queue a cloud. The caller
+    /// takes each from [`next_unprocessed`](Self::next_unprocessed), runs
+    /// the steps of [`Preprocessor::process`] and hands the result to
+    /// [`queue_preprocessed`](Self::queue_preprocessed).
+    /// [`next_synced`](Self::next_synced) preprocesses the clouds still
+    /// queued itself.
+    pub fn defer_preprocessing(&mut self, deferred: bool) {
+        self.deferred = deferred;
+    }
+
+    /// The oldest cloud the caller has yet to preprocess.
+    pub fn next_unprocessed(&mut self) -> Option<LabeledPointCloud2Msg> {
+        self.unprocessed.pop_front()
+    }
+
+    /// The preprocessing of the clouds.
+    pub fn preprocessor(&mut self) -> &mut Preprocessor {
+        &mut self.preprocessor
+    }
+
+    /// Queue the result of preprocessing the cloud of the last
+    /// [`next_unprocessed`](Self::next_unprocessed), `None` for one filtered out.
+    pub fn queue_preprocessed(&mut self, filtered: Option<FilteredCloudMsg>) {
+        self.scans.extend(filtered);
+    }
+
+    /// Preprocess the clouds the caller left.
+    fn process_unprocessed(&mut self) {
+        while let Some(labeled) = self.unprocessed.pop_front() {
+            if let Some(filtered) = self.preprocessor.process(labeled) {
+                self.scans.push_back(filtered);
+            }
+        }
     }
 
     /// Filter an IMU message and queue it. Returns the filtered message, or
@@ -3117,10 +3376,10 @@ impl SteppedSynchronizer {
         self.odom.push(odom);
     }
 
-    /// Number of preprocessed scans waiting for synchronization, including
-    /// the one collecting IMU messages.
+    /// Number of scans waiting for synchronization, including the clouds the
+    /// caller has yet to preprocess and the one collecting IMU messages.
     pub fn pending_scans(&self) -> usize {
-        self.scans.len() + usize::from(self.core.is_collecting())
+        self.unprocessed.len() + self.scans.len() + usize::from(self.core.is_collecting())
     }
 
     /// Synchronize and deskew the next scan whose IMU interval is complete.
@@ -3128,6 +3387,7 @@ impl SteppedSynchronizer {
     /// Returns `None` once no queued scan can be completed with the inputs
     /// received so far.
     pub fn next_synced(&mut self) -> Option<SyncProcessedCloud> {
+        self.process_unprocessed();
         loop {
             if !self.core.is_collecting() {
                 match self.core.begin_scan(self.scans.pop_front()?) {
@@ -3365,6 +3625,26 @@ impl SteppedIngress {
     pub fn pending_scans(&self) -> usize {
         self.sync.pending_scans()
     }
+
+    /// See [`SteppedSynchronizer::defer_preprocessing`].
+    pub fn defer_preprocessing(&mut self, deferred: bool) {
+        self.sync.defer_preprocessing(deferred);
+    }
+
+    /// See [`SteppedSynchronizer::next_unprocessed`].
+    pub fn next_unprocessed(&mut self) -> Option<LabeledPointCloud2Msg> {
+        self.sync.next_unprocessed()
+    }
+
+    /// See [`SteppedSynchronizer::preprocessor`].
+    pub fn preprocessor(&mut self) -> &mut Preprocessor {
+        self.sync.preprocessor()
+    }
+
+    /// See [`SteppedSynchronizer::queue_preprocessed`].
+    pub fn queue_preprocessed(&mut self, filtered: Option<FilteredCloudMsg>) {
+        self.sync.queue_preprocessed(filtered);
+    }
 }
 
 /// Point-cloud filtering and downsampling ahead of [`SyncCore`].
@@ -3393,113 +3673,187 @@ impl Preprocessor {
         }
     }
 
+    /// The parameters the preprocessing runs with.
+    pub fn params(&self) -> &SyncParameters {
+        &self.params
+    }
+
     /// Filter and downsample one scan. Returns `None` when the scan is filtered
     /// out or fails to parse.
+    ///
+    /// This runs [`decode`](Self::decode), [`filter`](Self::filter) and
+    /// [`finish`](Self::finish), with the photometric normalization and the
+    /// downsampling on the native backend when `preprocessing_backend` puts
+    /// them there.
     pub fn process(&mut self, labeled: LabeledPointCloud2Msg) -> Option<FilteredCloudMsg> {
+        #[cfg_attr(
+            not(any(feature = "cuda", feature = "metal", feature = "vulkan")),
+            expect(unused_mut)
+        )]
+        let mut decoded = self.decode(labeled)?;
+        #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+        let device_ms = match (&self.params.photometric, decoded.photometric_points()) {
+            (Some(config), Some(points))
+                if self.params.preprocessing_backend == PreprocessingBackend::Backend =>
+            {
+                let started = Instant::now();
+                match photometric::normalize_on_backend(points, config) {
+                    Ok(true) => Some(started.elapsed().as_secs_f64() as Real * 1000.0),
+                    Ok(false) => None,
+                    Err(error) => return self.fail(error),
+                }
+            }
+            _ => None,
+        };
+        #[cfg(not(any(feature = "cuda", feature = "metal", feature = "vulkan")))]
+        let device_ms = None;
+        let filtered = self.filter(decoded, device_ms)?;
+        let device = native_downsample(&filtered.points, &self.params);
+        self.finish_with(filtered, device)
+    }
+
+    /// Decode a scan, the first step of [`process`](Self::process). Returns
+    /// `None` when it fails to parse.
+    pub fn decode(&mut self, labeled: LabeledPointCloud2Msg) -> Option<DecodedScan> {
         self.eval.start("filter_downsample").unwrap();
         #[cfg(feature = "rayon")]
         let mode = self.execution_planner.mode_for(HeavyPhase::Preprocessing);
         #[cfg(not(feature = "rayon"))]
         let mode = ExecutionMode::Sequential;
-        #[cfg(feature = "rayon")]
-        let started = Instant::now();
-        #[cfg(feature = "rayon")]
-        let input_points = labeled.cloud.source().point_count().max(1);
-
+        let scan = ScanInFlight {
+            scan_id: labeled.scan_id,
+            received_at: labeled.received_at,
+            header: labeled.cloud.header(),
+            input_points: labeled.cloud.source().point_count(),
+            mode,
+            #[cfg(feature = "rayon")]
+            started: Instant::now(),
+        };
+        let cloud = labeled.cloud.as_ref();
+        let params = &self.params;
+        let eval = &mut self.eval;
+        let buffers = &mut self.downsample_buffers;
         let result = match self.vendor {
             LidarVendor::Ouster => {
-                filter_downsample_with_fallback::<5, 4, OusterPoint, OusterPointNoIntensity>(
-                    labeled.cloud.as_ref(),
-                    &self.params,
-                    &mut self.eval,
-                    &mut self.downsample_buffers,
-                    mode,
+                decode_with_fallback::<5, 4, OusterPoint, OusterPointNoIntensity>(
+                    cloud, params, eval, buffers, mode,
                 )
             }
             LidarVendor::Velodyne => {
-                filter_downsample_with_fallback::<5, 4, VelodynePoint, VelodynePointNoIntensity>(
-                    labeled.cloud.as_ref(),
-                    &self.params,
-                    &mut self.eval,
-                    &mut self.downsample_buffers,
-                    mode,
+                decode_with_fallback::<5, 4, VelodynePoint, VelodynePointNoIntensity>(
+                    cloud, params, eval, buffers, mode,
                 )
             }
-            LidarVendor::Livox => filter_downsample_livox(
-                labeled.cloud.as_ref(),
-                &self.params,
-                &mut self.eval,
-                &mut self.downsample_buffers,
-                mode,
-            ),
+            LidarVendor::Livox => decode_livox(cloud, params, eval, buffers, mode),
             LidarVendor::LivoxMid360 => {
-                filter_downsample_with_fallback::<5, 4, LivoxMid360Point, LivoxMid360PointNoIntensity>(
-                    labeled.cloud.as_ref(),
-                    &self.params,
-                    &mut self.eval,
-                    &mut self.downsample_buffers,
-                    mode,
+                decode_with_fallback::<5, 4, LivoxMid360Point, LivoxMid360PointNoIntensity>(
+                    cloud, params, eval, buffers, mode,
                 )
             }
-            LidarVendor::Hesai => {
-                filter_downsample_with_fallback::<5, 4, HesaiPoint, HesaiPointNoIntensity>(
-                    labeled.cloud.as_ref(),
-                    &self.params,
-                    &mut self.eval,
-                    &mut self.downsample_buffers,
-                    mode,
-                )
-            }
-            LidarVendor::Blickfeld => {
-                filter_downsample_with_fallback::<5, 4, BlickfeldPoint, BlickfeldPointNoIntensity>(
-                    labeled.cloud.as_ref(),
-                    &self.params,
-                    &mut self.eval,
-                    &mut self.downsample_buffers,
-                    mode,
-                )
-            }
-            LidarVendor::SickMultiscan => filter_downsample_with_fallback::<
-                5,
-                4,
-                SickMultiScanPoint,
-                SickMultiScanPointNoIntensity,
-            >(
-                labeled.cloud.as_ref(),
-                &self.params,
-                &mut self.eval,
-                &mut self.downsample_buffers,
-                mode,
+            LidarVendor::Hesai => decode_with_fallback::<5, 4, HesaiPoint, HesaiPointNoIntensity>(
+                cloud, params, eval, buffers, mode,
             ),
+            LidarVendor::Blickfeld => {
+                decode_with_fallback::<5, 4, BlickfeldPoint, BlickfeldPointNoIntensity>(
+                    cloud, params, eval, buffers, mode,
+                )
+            }
+            LidarVendor::SickMultiscan => {
+                decode_with_fallback::<5, 4, SickMultiScanPoint, SickMultiScanPointNoIntensity>(
+                    cloud, params, eval, buffers, mode,
+                )
+            }
             LidarVendor::Robosense => {
-                filter_downsample_with_fallback::<5, 4, RobosensePoint, RobosensePointNoIntensity>(
-                    labeled.cloud.as_ref(),
-                    &self.params,
-                    &mut self.eval,
-                    &mut self.downsample_buffers,
-                    mode,
+                decode_with_fallback::<5, 4, RobosensePoint, RobosensePointNoIntensity>(
+                    cloud, params, eval, buffers, mode,
                 )
             }
             LidarVendor::NoTimestamp => {
-                filter_downsample_without_timestamps_with_fallback::<4, 3, PointXYZI, PointXYZ>(
-                    labeled.cloud.as_ref(),
-                    &self.params,
-                    &mut self.eval,
-                    &mut self.downsample_buffers,
-                    mode,
+                decode_without_timestamps_with_fallback::<4, 3, PointXYZI, PointXYZ>(
+                    cloud, params, eval, buffers, mode,
                 )
             }
         };
+        match result {
+            Ok(Decoded::Projected(points)) => Some(DecodedScan {
+                scan,
+                projected: Some(points),
+            }),
+            Ok(Decoded::Filtered) => Some(DecodedScan {
+                scan,
+                projected: None,
+            }),
+            Err(error) => self.fail(error),
+        }
+    }
 
+    /// Normalize the photometric intensities of a decoded scan on the CPU,
+    /// unless a device did, and filter it. `device_ms` is the time the
+    /// device took for [`DecodedScan::photometric_points`]. Returns `None`
+    /// when the normalization fails.
+    pub fn filter(&mut self, scan: DecodedScan, device_ms: Option<Real>) -> Option<FilteredScan> {
+        let DecodedScan { scan, projected } = scan;
+        if let Some(projected) = projected
+            && let Err(error) = filter_projected(
+                projected,
+                device_ms,
+                &self.params,
+                &mut self.eval,
+                &mut self.downsample_buffers,
+            )
+        {
+            return self.fail(error);
+        }
+        Some(FilteredScan {
+            scan,
+            points: ::core::mem::take(&mut self.downsample_buffers.filtered_cloud),
+        })
+    }
+
+    /// Downsample a filtered scan on the CPU, unless a device did, and
+    /// finish it, the last step of [`process`](Self::process). Returns `None`
+    /// when the scan is filtered out.
+    pub fn finish(
+        &mut self,
+        scan: FilteredScan,
+        downsampled: Option<DeviceDownsampled>,
+    ) -> Option<FilteredCloudMsg> {
+        let device = downsampled.map(|downsampled| {
+            DeviceDownsample::Unsorted(downsampled.points, downsampled.milliseconds)
+        });
+        self.finish_with(scan, device)
+    }
+
+    fn finish_with(
+        &mut self,
+        filtered: FilteredScan,
+        device: Option<DeviceDownsample>,
+    ) -> Option<FilteredCloudMsg> {
+        let FilteredScan { scan, points } = filtered;
+        self.downsample_buffers.filtered_cloud = points;
+        let sort_by_timestamp = !matches!(self.vendor, LidarVendor::NoTimestamp);
+        let result = downsample_filtered(
+            DownsampleInput {
+                sync_params: &self.params,
+                eval: &mut self.eval,
+                buffers: &mut self.downsample_buffers,
+                input_points: scan.input_points,
+                header: scan.header,
+                sort_by_timestamp,
+                mode: scan.mode,
+            },
+            device,
+        );
         match result {
             Ok(Some((cloud_meta, used_cpu_downsample))) => {
                 self.eval.stop("filter_downsample").unwrap();
                 #[cfg(feature = "rayon")]
                 if used_cpu_downsample {
-                    let nanos_per_point = started.elapsed().as_nanos() as f64 / input_points as f64;
+                    let nanos_per_point =
+                        scan.started.elapsed().as_nanos() as f64 / scan.input_points.max(1) as f64;
                     if let Some(decision) = self.execution_planner.record(
                         HeavyPhase::Preprocessing,
-                        mode,
+                        scan.mode,
                         nanos_per_point,
                     ) {
                         info!(
@@ -3514,8 +3868,8 @@ impl Preprocessor {
                 let _ = used_cpu_downsample;
                 Some((
                     cloud_meta,
-                    labeled.scan_id,
-                    labeled.received_at,
+                    scan.scan_id,
+                    scan.received_at,
                     self.eval.clone(),
                 ))
             }
@@ -3524,13 +3878,65 @@ impl Preprocessor {
                 info!("Pointcloud was filtered out");
                 None
             }
-            Err(e) => {
-                self.eval.stop("filter_downsample").unwrap();
-                error!("Error processing pointcloud: {}", e);
-                None
-            }
+            Err(error) => self.fail(error),
         }
     }
+
+    /// Drop the scan in flight after `error`.
+    fn fail<T>(&mut self, error: anyhow::Error) -> Option<T> {
+        let _ = self.eval.stop("filter_downsample");
+        error!("Error processing pointcloud: {}", error);
+        None
+    }
+}
+
+/// What a scan in preprocessing carries from step to step.
+struct ScanInFlight {
+    scan_id: u64,
+    received_at: Instant,
+    header: HeaderMsg,
+    /// Points of the cloud before filtering.
+    input_points: usize,
+    mode: ExecutionMode,
+    #[cfg(feature = "rayon")]
+    started: Instant,
+}
+
+/// A scan after [`Preprocessor::decode`].
+pub struct DecodedScan {
+    scan: ScanInFlight,
+    projected: Option<Vec<PointXYZIT>>,
+}
+
+impl DecodedScan {
+    /// The points of the photometric normalization when it is configured: every
+    /// point in scan order with intensities on the raw/255 scale, see
+    /// [`photometric::normalize`]. A device that normalizes them passes its
+    /// time to [`Preprocessor::filter`].
+    pub fn photometric_points(&mut self) -> Option<&mut [PointXYZIT]> {
+        self.projected.as_deref_mut()
+    }
+}
+
+/// A scan after [`Preprocessor::filter`].
+pub struct FilteredScan {
+    scan: ScanInFlight,
+    points: Vec<PointXYZIT>,
+}
+
+impl FilteredScan {
+    /// The filtered points, which [`downsample_points`] takes.
+    pub fn points(&self) -> &[PointXYZIT] {
+        &self.points
+    }
+}
+
+/// A scan a device downsampled for [`Preprocessor::finish`].
+pub struct DeviceDownsampled {
+    /// The medoids in the order of [`downsample_points`] without its sort by time.
+    pub points: Vec<PointXYZIT>,
+    /// How long the device took.
+    pub milliseconds: Real,
 }
 
 /// Outcome of [`SyncCore::begin_scan`].

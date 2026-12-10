@@ -1245,13 +1245,17 @@ impl Odometer {
 
     /// Enable experimental GPU correspondence search and height-only pixel storage.
     /// Failure leaves the existing CPU path available.
+    ///
+    /// When `preprocessing.backend` puts the preprocessing on the backend,
+    /// [`next_scan_async`](Self::next_scan_async) also runs the photometric
+    /// normalization and the downsampling of the clouds on the device. The
+    /// `add_*` calls then only queue a cloud.
     #[cfg(feature = "webgpu")]
     pub async fn enable_webgpu(&mut self) -> Result<(), Error> {
-        self.core
-            .as_mut()
-            .expect("the core lives until drop")
-            .enable_webgpu()
-            .await?;
+        let core = self.core.as_mut().expect("the core lives until drop");
+        core.enable_webgpu().await?;
+        let on_device = core.webgpu_preprocesses(self.ingress.preprocessor().params());
+        self.ingress.defer_preprocessing(on_device);
         Ok(())
     }
 
@@ -1268,6 +1272,16 @@ impl Odometer {
         self.last_scan = None;
         let core = self.core.as_mut().expect("the core lives until drop");
         loop {
+            // Clouds wait for the device here, see `enable_webgpu`.
+            #[cfg(feature = "webgpu")]
+            if asynchronous {
+                while let Some(labeled) = self.ingress.next_unprocessed() {
+                    let filtered = core
+                        .preprocess_webgpu(self.ingress.preprocessor(), labeled)
+                        .await;
+                    self.ingress.queue_preprocessed(filtered);
+                }
+            }
             let processed = self.ingress.next_synced()?;
             #[cfg(feature = "processing-time-export")]
             let started = pelorus_core::Instant::now();

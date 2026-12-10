@@ -1,8 +1,11 @@
-//! Experimental single- and multiresolution WebGPU correspondence search.
+//! Experimental single- and multiresolution WebGPU correspondence search and
+//! photometric intensity images.
 //!
 //! CPU map maintenance and the f64 filter are shared with the CPU backend.
 //! Upload a snapshot and cloud once per scan, then query each filter iteration.
-//! The browser must await readback; it must never block its worker event loop.
+//! The intensity images of the map's image-level voxels live on the device,
+//! which integrates each scan and computes the photometric rows.
+//! The browser must await readback. It must never block its worker event loop.
 
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
@@ -11,6 +14,14 @@ use pelorus_core::PointXYZIT;
 use pelorus_localmap::{IVoxHashMap, VoxelDistribution};
 use ros_pointcloud2::points::PointXYZINormal;
 use std::sync::{Arc, Mutex};
+
+mod intensity;
+mod normalize;
+mod preprocess;
+
+pub use pelorus_localmap::{
+    ImageView, IntensitySample, IntensitySettings, PhotometricResidual, ScanNormalization,
+};
 
 const SHADER: &str = include_str!("planes.wgsl");
 
@@ -93,7 +104,7 @@ impl Buffer {
 }
 
 /// One odometer's GPU resources. No global device or map state.
-/// Errors disable acceleration; the caller can continue against its CPU map.
+/// Errors disable acceleration. The caller can continue against its CPU map.
 pub struct Correspondence {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -111,6 +122,8 @@ pub struct Correspondence {
     host_cells: Vec<Cell>,
     host_table: Vec<[u32; 4]>,
     host_points: Vec<[f32; 4]>,
+    intensity: Option<intensity::Images>,
+    preprocessing: Option<preprocess::Preprocessing>,
 }
 
 impl Correspondence {
@@ -127,9 +140,19 @@ impl Correspondence {
             .await
             .context("no WebGPU compute adapter")?;
         let adapter_name = adapter.get_info().name;
+        // Larger images and pools need more than the portable minimum, which
+        // the adapter may well offer.
+        let available = adapter.limits();
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("Pelorus WebGPU"),
+                required_limits: wgpu::Limits {
+                    max_buffer_size: available.max_buffer_size,
+                    max_storage_buffer_binding_size: available.max_storage_buffer_binding_size,
+                    max_compute_workgroup_storage_size: available
+                        .max_compute_workgroup_storage_size,
+                    ..Default::default()
+                },
                 ..Default::default()
             })
             .await
@@ -183,6 +206,8 @@ impl Correspondence {
             host_cells: Vec::new(),
             host_table: Vec::new(),
             host_points: Vec::new(),
+            intensity: None,
+            preprocessing: None,
         })
     }
 
@@ -200,6 +225,169 @@ impl Correspondence {
             anyhow::bail!("{error}");
         }
         Ok(())
+    }
+
+    /// Keep photometric intensity images on the device, in voxels of edge
+    /// `resolution`, the image level of the CPU map.
+    pub async fn enable_intensity(
+        &mut self,
+        settings: IntensitySettings,
+        resolution: f64,
+    ) -> Result<()> {
+        self.check()?;
+        self.intensity =
+            Some(intensity::Images::new(&self.device, &self.queue, settings, resolution).await?);
+        self.check()
+    }
+
+    /// Whether the device holds working intensity images.
+    pub fn has_intensity(&self) -> bool {
+        self.intensity.is_some() && self.failure().is_none()
+    }
+
+    pub fn intensity_image_count(&self) -> usize {
+        self.intensity
+            .as_ref()
+            .map_or(0, intensity::Images::image_count)
+    }
+
+    fn images(&mut self) -> Result<&mut intensity::Images> {
+        self.check()?;
+        self.intensity
+            .as_mut()
+            .context("WebGPU intensity images are not enabled")
+    }
+
+    /// Upload the full scan the images and the selection take, before the
+    /// filter iterations of a scan. The device starts to downsample it for the
+    /// selection. Nothing waits for the device.
+    pub fn prepare_intensity(&mut self, points: &[PointXYZIT]) -> Result<()> {
+        self.images()?.prepare(points)?;
+        self.check()
+    }
+
+    /// Upload the full scan with raw intensities and normalize them on the
+    /// device for photometric registration, as
+    /// `pelorus_localmap::normalize_scan_intensity`. The host keeps the raw
+    /// scan. Calls of `prepare_intensity`, `sample_intensity` and
+    /// `integrate_intensity` with the same raw scan use the normalized
+    /// intensities. Nothing waits for the device.
+    pub fn load_intensity_scan(
+        &mut self,
+        points: &[PointXYZIT],
+        normalization: ScanNormalization,
+    ) -> Result<()> {
+        self.images()?.load_normalized(points, normalization)?;
+        self.check()
+    }
+
+    /// Update the images with a full scan after `map` took it, as
+    /// `IVoxHashMap::integrate_intensity`. `shift` counts the image-level
+    /// cells the map moved by in total, see `IVoxHashMap::shift_origin`. The
+    /// device groups the scan, the host awaits the groups to plan the pool.
+    /// A scan given to `prepare_intensity` is not uploaded again.
+    pub async fn integrate_intensity(
+        &mut self,
+        map: &IVoxHashMap,
+        points: &[PointXYZIT],
+        pose: &Isometry3<f64>,
+        scan: usize,
+        shift: [i32; 3],
+    ) -> Result<()> {
+        self.images()?
+            .integrate(intensity::Update {
+                map,
+                points,
+                pose,
+                scan,
+                shift,
+            })
+            .await?;
+        self.check()
+    }
+
+    /// The image views of image-level `cells`, as `IVoxHashMap::intensity_view`.
+    pub async fn intensity_views(
+        &mut self,
+        cells: &[[i32; 3]],
+        shift: [i32; 3],
+    ) -> Result<Vec<Option<ImageView>>> {
+        let views = self.images()?.views(cells, shift).await?;
+        self.check()?;
+        Ok(views)
+    }
+
+    /// Points for photometric rows, as `IVoxHashMap::sample_intensity`. They
+    /// stay on the device for the rows of [`iterate`](Self::iterate).
+    pub async fn sample_intensity(
+        &mut self,
+        points: &[PointXYZIT],
+        pose: &Isometry3<f64>,
+        shift: [i32; 3],
+    ) -> Result<Vec<IntensitySample>> {
+        let samples = self.images()?.sample(points, pose, shift).await?;
+        self.check()?;
+        Ok(samples)
+    }
+
+    /// The weighted photometric row of each sample at `pose`, as
+    /// `IVoxHashMap::photometric_row`.
+    pub async fn photometric_rows(
+        &mut self,
+        samples: &[IntensitySample],
+        pose: &Isometry3<f64>,
+        shift: [i32; 3],
+    ) -> Result<Vec<Option<PhotometricResidual>>> {
+        let rows = self.images()?.rows(samples, pose, shift).await?;
+        self.check()?;
+        Ok(rows)
+    }
+
+    async fn preprocessing(&mut self) -> Result<&mut preprocess::Preprocessing> {
+        self.check()?;
+        if self.preprocessing.is_none() {
+            self.preprocessing =
+                Some(preprocess::Preprocessing::new(&self.device, &self.queue).await?);
+        }
+        Ok(self
+            .preprocessing
+            .as_mut()
+            .expect("preprocessing was just created"))
+    }
+
+    /// Normalize the raw intensities of a scan in scan order as
+    /// `pelorus_sync`'s photometric preprocessing, invalid point placeholders
+    /// included. `params` is the parameter block the CUDA, Vulkan and Metal
+    /// kernels take for `points.len()` points.
+    pub async fn normalize_photometric(
+        &mut self,
+        points: &mut [PointXYZIT],
+        params: &[u32],
+    ) -> Result<()> {
+        self.preprocessing()
+            .await?
+            .normalize_photometric(points, params)
+            .await?;
+        self.check()
+    }
+
+    /// The medoid of each voxel of edge `voxel_size` among every
+    /// `point_skip`-th point, as the preprocessing downsamples a filtered
+    /// scan. Voxels come in the order of their signed hash, as on the CPU
+    /// before its sort by time.
+    pub async fn downsample(
+        &mut self,
+        points: &[PointXYZIT],
+        point_skip: usize,
+        voxel_size: f32,
+    ) -> Result<Vec<PointXYZIT>> {
+        let medoids = self
+            .preprocessing()
+            .await?
+            .downsample(points, point_skip, voxel_size)
+            .await?;
+        self.check()?;
+        Ok(medoids)
     }
 
     fn append_level(
@@ -344,61 +532,82 @@ impl Correspondence {
         offset: &Isometry3<f64>,
         out: &mut Vec<PointXYZINormal>,
     ) -> Result<()> {
+        self.iterate(Iteration {
+            planes: Some(PlanesRequest { pose, offset, out }),
+            rows: None,
+        })
+        .await
+    }
+
+    /// One filter iteration on the device: the correspondences and the
+    /// photometric rows of the samples of the last
+    /// [`sample_intensity`](Self::sample_intensity), in one submission with
+    /// one readback.
+    pub async fn iterate(&mut self, request: Iteration<'_>) -> Result<()> {
         self.check()?;
-        out.clear();
-        if self.params.count == 0 {
-            return Ok(());
-        }
-        let group = self
-            .bind_group
-            .as_ref()
-            .context("prepare a scan before querying")?;
-        fn quaternion(q: &UnitQuaternion<f64>) -> [f32; 4] {
-            [q.i as f32, q.j as f32, q.k as f32, q.w as f32]
-        }
-        fn translation(v: &Vector3<f64>) -> [f32; 4] {
-            [v.x as f32, v.y as f32, v.z as f32, 0.0]
-        }
-        self.params.pose_q = quaternion(&pose.rotation);
-        self.params.pose_t = translation(&pose.translation.vector);
-        self.params.offset_q = quaternion(&offset.rotation);
-        self.params.offset_t = translation(&offset.translation.vector);
-        self.queue
-            .write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&self.params));
+        let Iteration { planes, rows } = request;
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, group, &[]);
-            pass.dispatch_workgroups(self.params.count.div_ceil(64), 1, 1);
+        let mut plane_bytes = 0;
+        let planes = match planes {
+            Some(request) => {
+                request.out.clear();
+                if self.params.count > 0 {
+                    let group = self
+                        .bind_group
+                        .as_ref()
+                        .context("prepare a scan before querying")?;
+                    fn quaternion(q: &UnitQuaternion<f64>) -> [f32; 4] {
+                        [q.i as f32, q.j as f32, q.k as f32, q.w as f32]
+                    }
+                    fn translation(v: &Vector3<f64>) -> [f32; 4] {
+                        [v.x as f32, v.y as f32, v.z as f32, 0.0]
+                    }
+                    self.params.pose_q = quaternion(&request.pose.rotation);
+                    self.params.pose_t = translation(&request.pose.translation.vector);
+                    self.params.offset_q = quaternion(&request.offset.rotation);
+                    self.params.offset_t = translation(&request.offset.translation.vector);
+                    self.queue.write_buffer(
+                        &self.params_buffer,
+                        0,
+                        bytemuck::bytes_of(&self.params),
+                    );
+                    let mut pass = encoder.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&self.pipeline);
+                    pass.set_bind_group(0, group, &[]);
+                    pass.dispatch_workgroups(self.params.count.div_ceil(64), 1, 1);
+                    plane_bytes = self.params.count as u64 * 16;
+                }
+                Some(request.out)
+            }
+            None => None,
+        };
+        let mut row_bytes = 0;
+        let rows = match rows {
+            Some(request) => {
+                request.out.clear();
+                row_bytes =
+                    self.images()?
+                        .encode_rows(&mut encoder, request.pose, request.shift)?;
+                Some(request.out)
+            }
+            None => None,
+        };
+        if plane_bytes + row_bytes == 0 {
+            return self.check();
         }
-        let bytes = self.params.count as u64 * 16;
-        encoder.copy_buffer_to_buffer(&self.output.raw, 0, &self.readback.raw, 0, bytes);
-        self.queue.submit([encoder.finish()]);
-        let slice = self.readback.raw.slice(..bytes);
-        let (sender, receiver) = futures_channel::oneshot::channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = sender.send(result);
-        });
-        // Browser callbacks are driven by its event loop. Only native tests poll.
-        #[cfg(not(target_arch = "wasm32"))]
-        self.device
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: Some(std::time::Duration::from_secs(30)),
-            })
-            .context("waiting for WebGPU")?;
-        receiver
-            .await
-            .context("WebGPU readback cancelled")?
-            .context("WebGPU readback")?;
-        {
-            let data = slice
-                .get_mapped_range()
-                .context("mapping the WebGPU readback")?;
-            // read_unaligned avoids relying on the browser's mapped allocation alignment.
-            for (p, bytes) in self.host_points.iter().zip(data.as_chunks::<16>().0) {
-                let plane: [f32; 4] = bytemuck::pod_read_unaligned(bytes);
+        self.readback
+            .reserve(&self.device, plane_bytes + row_bytes)?;
+        let row_source = self.intensity.as_ref().map(intensity::Images::row_buffer);
+        let mut copies = vec![(&self.output.raw, plane_bytes)];
+        if let Some(source) = row_source {
+            copies.push((source, row_bytes));
+        }
+        let pending = intensity::start_readback(&self.queue, encoder, &copies, &self.readback.raw);
+        let data = intensity::finish_readback(&self.device, pending).await?;
+        let (plane_words, row_words) = data.split_at((plane_bytes / 4) as usize);
+        if let Some(out) = planes {
+            for (p, plane) in self.host_points.iter().zip(plane_words.as_chunks::<4>().0) {
+                let plane = plane.map(f32::from_bits);
                 if plane.iter().all(|v| v.is_finite()) && plane[..3].iter().any(|v| *v != 0.0) {
                     out.push(PointXYZINormal::new(
                         p[0], p[1], p[2], plane[3], plane[0], plane[1], plane[2],
@@ -406,9 +615,35 @@ impl Correspondence {
                 }
             }
         }
-        self.readback.raw.unmap();
+        if let Some(out) = rows {
+            out.extend(intensity::Images::decode_rows(
+                &row_words[..(row_bytes / 4) as usize],
+            ));
+        }
         self.check()
     }
+}
+
+/// The correspondences of a filter iteration at the IMU pose `pose` and the
+/// lidar offset `offset`.
+pub struct PlanesRequest<'a> {
+    pub pose: &'a Isometry3<f64>,
+    pub offset: &'a Isometry3<f64>,
+    pub out: &'a mut Vec<PointXYZINormal>,
+}
+
+/// The photometric rows of a filter iteration at the lidar pose `pose` in the
+/// map, which moved by `shift` image-level cells in total.
+pub struct RowsRequest<'a> {
+    pub pose: &'a Isometry3<f64>,
+    pub shift: [i32; 3],
+    pub out: &'a mut Vec<Option<PhotometricResidual>>,
+}
+
+/// What one filter iteration asks of the device.
+pub struct Iteration<'a> {
+    pub planes: Option<PlanesRequest<'a>>,
+    pub rows: Option<RowsRequest<'a>>,
 }
 
 #[cfg(test)]
@@ -419,7 +654,7 @@ mod tests {
     use ros_pointcloud2::points::PointXYZ;
 
     // Some software adapters crash during concurrent device initialization.
-    static ADAPTER_TEST: Mutex<()> = Mutex::new(());
+    pub(crate) static ADAPTER_TEST: Mutex<()> = Mutex::new(());
 
     #[test]
     fn shader_validates_against_portable_webgpu() {
