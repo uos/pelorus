@@ -1,3 +1,4 @@
+use alloc::{format, string::String};
 use pelorus_core::{ComputeBackend, LioConfig};
 
 /// Runtime-selected GPU backend.
