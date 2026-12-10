@@ -20,15 +20,6 @@
 extern "C" {
 #endif
 
-void *cupcl_create_height_grid(void *stream, uint32_t slots, bool host_queries);
-void cupcl_destroy_height_grid(void *stream, void *grid);
-void cupcl_update_height_grid(void *stream, void *grid, const void *tiles,
-                              uint32_t tile_count, const void *points,
-                              uint32_t point_count, uint32_t scan);
-const void *cupcl_height_grid_host_pixels(void *stream, void *grid);
-void cupcl_query_height_grid(void *stream, void *grid, const void *queries,
-                             uint32_t count, void *results);
-
 // ------------------- Types -------------------
 typedef enum { Center, Nearby6, Nearby18, Nearby26 } NearbyType;
 

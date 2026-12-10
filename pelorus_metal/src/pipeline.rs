@@ -11,8 +11,6 @@ use crate::shaders;
 
 /// All compiled compute pipeline states (one per kernel).
 pub struct Pipelines {
-    pub height_grid_update: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    pub height_grid_query: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     pub hashmap_init: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     pub calculate_keys: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     pub reorder_points: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -72,8 +70,6 @@ impl Pipelines {
         };
 
         Self {
-            height_grid_update: make("height_grid_update"),
-            height_grid_query: make("height_grid_query"),
             hashmap_init: make("hashmap_init"),
             calculate_keys: make("calculate_keys"),
             reorder_points: make("reorder_points"),

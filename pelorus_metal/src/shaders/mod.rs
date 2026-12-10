@@ -6,13 +6,11 @@ pub const RADIX_SORT: &str = include_str!("radix_sort.metal");
 pub const DOWNSAMPLE: &str = include_str!("downsample.metal");
 pub const MULTIRESOLUTION: &str = include_str!("multiresolution.metal");
 
-const HEIGHT_GRID: &str = include_str!("height_grid.metal");
-
 pub fn full_source() -> String {
     // Order matters: multiresolution.metal uses iso_transform/symmetric_eigen_3x3
     // from common.metal and the Point/PointNormal structs from common.metal.
     format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
-        COMMON, HASHMAP, LOCALMAP, PLANES, RADIX_SORT, DOWNSAMPLE, MULTIRESOLUTION, HEIGHT_GRID
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        COMMON, HASHMAP, LOCALMAP, PLANES, RADIX_SORT, DOWNSAMPLE, MULTIRESOLUTION
     )
 }

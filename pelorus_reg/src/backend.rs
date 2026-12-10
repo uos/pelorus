@@ -22,15 +22,7 @@ impl ActiveBackend {
             return Self::Cpu;
         }
 
-        if config.map_height_grid
-            && (config.map_height_grid_informed_sampling
-                || config.map_height_grid_smooth_geometry
-                || config.map_height_grid_intensity_scale != 0.0)
-        {
-            return Self::Cpu;
-        }
-
-        if config.map_multiresolution || config.map_height_grid {
+        if config.map_multiresolution {
             #[cfg(feature = "cuda")]
             if pelorus_cuda::is_available() {
                 return Self::Cuda(pelorus_cuda::Stream::new());
@@ -40,9 +32,7 @@ impl ActiveBackend {
                 return Self::Vulkan(pelorus_vulkan::Stream::new());
             }
             #[cfg(all(feature = "metal", target_os = "macos"))]
-            if (config.map_height_grid && pelorus_metal::MetalHeightGrid::is_available())
-                || (!config.map_height_grid && pelorus_metal::is_multiresolution_available())
-            {
+            if pelorus_metal::is_multiresolution_available() {
                 return Self::Metal(pelorus_metal::Stream::new());
             }
             return Self::Cpu;

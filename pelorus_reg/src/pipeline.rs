@@ -78,9 +78,6 @@ impl Pipeline {
             },
             None,
         );
-        if config.map_height_grid && !config.lidar_planar {
-            map.enable_height_grid(config);
-        }
         if config.lidar_planar {
             map.ekf.planar = Some(crate::eqf::Planar::new(
                 config.base_to_lidar.rotation * Vector3::z(),
@@ -115,9 +112,14 @@ impl Pipeline {
         self.map.lock().get_state().lidar_imu_extrinsic
     }
 
-    /// Release the registration state's allocations before backend teardown.
+    /// Drop the GPU-resident buffer the registration state owns.
+    ///
+    /// Backend teardown destroys the device, and every child object has to be gone
+    /// before that. The plane buffer outlives the map and downsample state, so it
+    /// has to be released explicitly. Safe to call more than once. The registration
+    /// reallocates it on the next scan.
     pub fn release_gpu_buffers(&mut self) {
-        self.map.lock_ignoring_poison().release_gpu_buffers();
+        self.map.lock_ignoring_poison().planes_gpu_buffer = None;
     }
 
     pub fn lidar_vendor(&self) -> LidarVendor {
