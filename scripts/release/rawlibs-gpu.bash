@@ -72,7 +72,7 @@ cargo deb --package libpelorus-dev
 
 set_package_variant pelorus_cli/Cargo.toml pelorus-gpu \
   'pelorus, pelorus-cuda12-6, pelorus-cuda12-8, pelorus-cuda13-1, pelorus-vulkan'
-set_deb_metadata pelorus_cli/Cargo.toml depends 'minot (>= 0.16.0), minot (<< 0.17.0~), libvulkan1, $auto'
+set_deb_metadata pelorus_cli/Cargo.toml depends 'minot (>= 0.17.0), minot (<< 0.18.0~), libvulkan1, $auto'
 cargo deb --package pelorus_cli --features gpu,rerun
 
 mv target/debian/*.deb "dist/${ARCH}/"
