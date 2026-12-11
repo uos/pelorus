@@ -400,6 +400,141 @@ jobs:
           docker system prune -af --volumes
           docker builder prune -af
 
+  # stargazer runs the arm64 jobs one at a time on a 60 GB disk. The arm64
+  # musl builds wait for clean-4 so the CUDA images of the arm64 GPU jobs are
+  # gone before they start.
+  clean-4:
+    if: always()
+    needs:
+      - wheels-gnu-arm64
+    strategy:
+      matrix:
+        include:
+          - runner: macos-latest
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Docker clean
+        run: |
+          docker system prune -af --volumes
+          docker builder prune -af
+
+  cli-musl-arm64:
+    needs:
+      - sanity
+      - examples-regression
+      - clean-4
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-dev-resolute-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          ulimit -n 65536
+          apt-get update && apt-get install -y musl-tools
+          rustup self update
+          rustup toolchain uninstall stable
+          rustup toolchain install stable
+          rustup default stable
+          rustc --version
+          rustup target add $TARGET
+
+          mkdir -p "dist/${ARCH}"
+
+          # for ring
+          export CFLAGS_aarch64_unknown_linux_musl="-D__ARM_ARCH=8"
+          export RUSTFLAGS="-C target-feature=+crt-static"
+          cargo build -p pelorus_cli --release --target $TARGET
+          mv target/$TARGET/release/pelorus dist/${ARCH}/
+
+          cargo build -p pelorus_cli --release --target $TARGET --no-default-features --features ros2-client,processing-time-export,rayon
+          mv target/$TARGET/release/pelorus dist/${ARCH}/pelorus-dds
+
+          cargo build -p pelorus_cli --release --target $TARGET --no-default-features --features offline-hiroz,processing-time-export,rayon
+          mv target/$TARGET/release/pelorus dist/${ARCH}/pelorus-hiroz
+
+      - name: Upload
+        uses: actions/upload-artifact@v3
+        with:
+          name: artifacts-cli-musl
+          path: dist/
+
+
+  wheels-musl-arm64:
+    needs:
+      - sanity
+      - examples-regression
+      - clean-4
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-unknown-linux-musl # musl manylinux armv8
+            runner: ubuntu-dev-resolute-arm
+            zig: "no"
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+      USE_ZIG: ${{ matrix.zig }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build wheels
+        run: |
+          set -euo pipefail
+          ulimit -n 65536
+          if [[ "$TARGET" != *apple-darwin* ]]; then
+            apt-get update -y
+            apt-get install -y musl-tools patchelf
+          fi
+          rustup self update
+          rustup toolchain uninstall stable
+          rustup toolchain install stable
+          rustup default stable
+          rustc --version
+          rustup target add "$TARGET"
+
+          # for ring
+          export CFLAGS_aarch64_unknown_linux_gnu="-D__ARM_ARCH=8"
+          export CFLAGS_aarch64_unknown_linux_musl="-D__ARM_ARCH=8"
+
+          if [[ "$TARGET" == *apple-darwin* ]]; then
+            maturin build --manifest-path pelorus_cli/Cargo.toml --release --target-dir wheels --features rerun,metal
+            maturin build --manifest-path pelorus_py/Cargo.toml --release --target-dir wheels --features metal
+          else
+            ZIG=""
+            if [ "$USE_ZIG" = "yes" ]; then
+              ZIG="--zig"
+            fi
+
+            # A natively built musl target needs its tag forced. maturin only
+            # infers musllinux when zig tells it the target libc; building
+            # natively it just auditwheels the artifact, and a statically
+            # linked musl binary has no dynamic deps at all, so pelorus_cli
+            # came out tagged manylinux_2_17 - which no musl system will ever
+            # install.
+            COMPAT=""
+            if [ "$USE_ZIG" = "no" ] && [[ "$TARGET" == *-musl* ]]; then
+              COMPAT="--compatibility musllinux_1_2"
+            fi
+
+            maturin build $ZIG $COMPAT --manifest-path pelorus_cli/Cargo.toml --release --target-dir wheels --features rerun --target "$TARGET"
+            maturin build $ZIG $COMPAT --manifest-path pelorus_py/Cargo.toml --release --target-dir wheels --target "$TARGET"
+          fi
+
+      - name: Upload wheels
+        uses: actions/upload-artifact@v3
+        with:
+          name: wheels
+          path: target/wheels
+
+  # Source distributions, pip builds from source when no wheel matches.
+
   macos:
     strategy:
       matrix:
@@ -456,9 +591,6 @@ jobs:
           - target: x86_64-unknown-linux-musl
             runner: ubuntu-dev-resolute
             arch: amd64
-          - target: aarch64-unknown-linux-musl
-            runner: ubuntu-dev-resolute-arm
-            arch: arm64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -510,9 +642,6 @@ jobs:
           - target: x86_64-unknown-linux-musl # musl manylinux x64
             runner: ubuntu-dev-resolute
             zig: "yes"
-          - target: aarch64-unknown-linux-musl # musl manylinux armv8
-            runner: ubuntu-dev-resolute-arm
-            zig: "no"
           - target: armv7-unknown-linux-musleabihf # musl manylinux armv7
             runner: ubuntu-dev-resolute
             zig: "yes"
@@ -605,6 +734,8 @@ jobs:
       - ros-debs-arm64
       - glim-arm64
       - wheels-gnu-arm64
+      - cli-musl-arm64
+      - wheels-musl-arm64
     runs-on: ubuntu-dev-resolute
     steps:
       - uses: actions/checkout@v4
