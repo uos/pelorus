@@ -21,7 +21,8 @@ for arg in "$@"; do
 done
 
 # Topological publishing order for Pelorus workspace.
-# pelorus_vulkan depends on pelorus_localmap, so pelorus_localmap must publish first.
+# Each crate comes after every workspace crate it depends on, for example
+# pelorus_wgpu after pelorus_sync.
 PACKAGES=(
     "pelorus_core"
     "pelorus_protocol"
@@ -30,8 +31,8 @@ PACKAGES=(
     "pelorus_cuda"
     "pelorus_metal"
     "pelorus_vulkan"
-    "pelorus_wgpu"
     "pelorus_sync"
+    "pelorus_wgpu"
     "pelorus_reg"
     "pelorus_syncio"
     "pelorus_sdk"
