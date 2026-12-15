@@ -21,6 +21,8 @@ pub(crate) struct DownsampleScratchBuffers {
     selected: VulkanBuffer,
     medoids: VulkanBuffer,
     output_download: VulkanBuffer,
+    // The whole cloud sorted by time, for the full-scan output.
+    full_download: VulkanBuffer,
     run_starts: VulkanBuffer,
     run_ends: VulkanBuffer,
     unique_keys: VulkanBuffer,
@@ -122,6 +124,7 @@ fn ensure_downsample_state(stream: &Stream, capacity: usize) {
         selected: VulkanBuffer::new(stream, size_of::<PointXYZIT>(), new_cap),
         medoids: VulkanBuffer::new(stream, size_of::<PointXYZIT>(), new_cap),
         output_download: VulkanBuffer::new_host_readback(stream, size_of::<PointXYZIT>(), new_cap),
+        full_download: VulkanBuffer::new_host_readback(stream, size_of::<PointXYZIT>(), new_cap),
         run_starts: VulkanBuffer::new(stream, size_of::<u32>(), new_cap),
         run_ends: VulkanBuffer::new(stream, size_of::<u32>(), new_cap),
         unique_keys: VulkanBuffer::new(stream, size_of::<i32>(), new_cap),
@@ -175,6 +178,9 @@ pub struct VulkanDownsampleTimings {
     pub timestamp_key_build_ms: f64,
     pub timestamp_sort_ms: f64,
     pub download_ms: f64,
+    /// Sorting the whole cloud by time on the device, when asked.
+    pub full_sort_ms: f64,
+    pub full_download_ms: f64,
 }
 
 fn compare_downsample_points(a: &PointXYZIT, b: &PointXYZIT) -> std::cmp::Ordering {
@@ -192,12 +198,38 @@ pub fn downsample_points_vulkan(
     point_skip: usize,
     voxel_size: f32,
 ) -> (Vec<PointXYZIT>, VulkanDownsampleTimings) {
+    let (downsampled, _, timings) =
+        downsample_and_sort_points_vulkan(stream, filtered_cloud, point_skip, voxel_size, false);
+    (downsampled, timings)
+}
+
+/// [`downsample_points_vulkan`], and with `sort_full` also the whole
+/// `filtered_cloud` sorted by time, then x, y, z and intensity, as the full-scan
+/// output needs it. The cloud is on the device for the downsampling already,
+/// so this sorts it there in the same submission instead of on the CPU. `None`
+/// when not asked, or without a Vulkan device.
+pub fn downsample_and_sort_points_vulkan(
+    stream: &Stream,
+    filtered_cloud: &[PointXYZIT],
+    point_skip: usize,
+    voxel_size: f32,
+    sort_full: bool,
+) -> (
+    Vec<PointXYZIT>,
+    Option<Vec<PointXYZIT>>,
+    VulkanDownsampleTimings,
+) {
     if filtered_cloud.is_empty() {
-        return (Vec::new(), VulkanDownsampleTimings::default());
+        return (
+            Vec::new(),
+            sort_full.then(Vec::new),
+            VulkanDownsampleTimings::default(),
+        );
     }
 
     if !stream.is_vulkan() {
-        return downsample_points_host(filtered_cloud, point_skip, voxel_size);
+        let (downsampled, timings) = downsample_points_host(filtered_cloud, point_skip, voxel_size);
+        return (downsampled, None, timings);
     }
 
     let start_total = std::time::Instant::now();
@@ -454,7 +486,61 @@ pub fn downsample_points_vulkan(
     );
     session.barrier();
     session.write_timestamp(state.timestamp_pool, 8);
+
+    // The medoids are done with selected, keys and indices: reuse them to sort
+    // the whole cloud.
+    let full_n = filtered_cloud.len();
+    if sort_full {
+        session.write_timestamp(state.timestamp_pool, 10);
+        let mut full = PushConstants {
+            n: full_n as u32,
+            ..PushConstants::default()
+        };
+        for component in [4u32, 3, 2, 1, 0] {
+            full.j = component;
+            session.dispatch(
+                &state.compute,
+                state.compute.downsample_full_keys,
+                &all_buffers,
+                &full,
+                full_n as u32,
+            );
+            session.sort_barrier();
+            unsafe {
+                vrdxCmdSortKeyValue(
+                    session.command_buffer(),
+                    state.scratch.sorter,
+                    full_n as u32,
+                    keys_b,
+                    0,
+                    indices_b,
+                    0,
+                    sorter_scratch,
+                    0,
+                    vk::QueryPool::null(),
+                    0,
+                );
+            }
+            session.sort_barrier();
+        }
+        session.dispatch(
+            &state.compute,
+            state.compute.downsample_gather,
+            &all_buffers,
+            &full,
+            full_n as u32,
+        );
+        session.barrier();
+        session.write_timestamp(state.timestamp_pool, 11);
+    }
     session.shader_to_transfer_barrier();
+    if sort_full {
+        session.copy_buffer(
+            selected_b,
+            vk_buffer_handle(&state.scratch.full_download),
+            std::mem::size_of_val(filtered_cloud) as vk::DeviceSize,
+        );
+    }
     session.copy_buffer(
         medoids_b,
         output_download_b,
@@ -469,12 +555,15 @@ pub fn downsample_points_vulkan(
     session.write_timestamp(state.timestamp_pool, 9);
     session.submit();
 
+    // Queries 10 and 11 are only written with sort_full; reading an unwritten
+    // query fails the whole read.
     let mut timestamps = [0u64; 12];
+    let written = if sort_full { 12 } else { 10 };
     let query_ok = unsafe {
         state.context.device.get_query_pool_results(
             state.timestamp_pool,
             0,
-            &mut timestamps,
+            &mut timestamps[..written],
             vk::QueryResultFlags::TYPE_64,
         )
     }
@@ -501,8 +590,16 @@ pub fn downsample_points_vulkan(
     out.sort_unstable_by(compare_downsample_points);
     let timestamp_sort_ms = sort_start.elapsed().as_secs_f64() * 1000.0;
 
+    let full_start = std::time::Instant::now();
+    let full = sort_full.then(|| {
+        state.scratch.full_download.n = full_n;
+        state.scratch.full_download.download(stream)
+    });
+    let full_download_ms = full_start.elapsed().as_secs_f64() * 1000.0;
+
     (
         out,
+        full,
         VulkanDownsampleTimings {
             total_ms: start_total.elapsed().as_secs_f64() * 1000.0,
             upload_ms,
@@ -513,7 +610,19 @@ pub fn downsample_points_vulkan(
             unique_count_sync_ms,
             medoid_reduce_ms: elapsed_query_ms(7, 8),
             timestamp_sort_ms,
-            download_ms: download_ms + elapsed_query_ms(8, 9),
+            // 8..9 spans the full sort too.
+            download_ms: download_ms + elapsed_query_ms(8, 9)
+                - if sort_full {
+                    elapsed_query_ms(10, 11)
+                } else {
+                    0.0
+                },
+            full_sort_ms: if sort_full {
+                elapsed_query_ms(10, 11)
+            } else {
+                0.0
+            },
+            full_download_ms: if sort_full { full_download_ms } else { 0.0 },
             ..Default::default()
         },
     )

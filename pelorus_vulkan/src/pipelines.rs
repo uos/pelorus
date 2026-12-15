@@ -103,6 +103,8 @@ pub(crate) struct VulkanComputePipelines {
     pub(crate) downsample_build_keys: vk::Pipeline,
     pub(crate) downsample_medoids: vk::Pipeline,
     pub(crate) downsample_timestamp_keys: vk::Pipeline,
+    pub(crate) downsample_full_keys: vk::Pipeline,
+    pub(crate) downsample_gather: vk::Pipeline,
     pub(crate) multiresolution: Vec<vk::Pipeline>,
     shader_modules: Vec<vk::ShaderModule>,
 }
@@ -134,6 +136,8 @@ impl Drop for VulkanComputePipelines {
             device.destroy_pipeline(self.downsample_build_keys, None);
             device.destroy_pipeline(self.downsample_medoids, None);
             device.destroy_pipeline(self.downsample_timestamp_keys, None);
+            device.destroy_pipeline(self.downsample_full_keys, None);
+            device.destroy_pipeline(self.downsample_gather, None);
             for pipeline in self.multiresolution.drain(..) {
                 device.destroy_pipeline(pipeline, None);
             }
@@ -317,6 +321,12 @@ fn compile_pipelines(context: Arc<VulkanContext>) -> Arc<VulkanComputePipelines>
             &downsample_src,
             vec![("TIMESTAMP_KEYS", None)],
         ),
+        (
+            "downsample_full_keys",
+            &downsample_src,
+            vec![("FULL_KEYS", None)],
+        ),
+        ("downsample_gather", &downsample_src, vec![("GATHER", None)]),
     ];
 
     let mut modules = Vec::with_capacity(shader_defs.len());
@@ -354,6 +364,7 @@ fn compile_pipelines(context: Arc<VulkanContext>) -> Arc<VulkanComputePipelines>
             "MR_EVICT",
             "MR_COLLECT",
             "MR_MISS",
+            "MR_SELECT",
         ] {
             let spirv = compile_shader(&mut compiler, &source, name, &[(name, None)]);
             let module = create_shader_module(&context.device, &spirv);
@@ -390,6 +401,8 @@ fn compile_pipelines(context: Arc<VulkanContext>) -> Arc<VulkanComputePipelines>
         downsample_build_keys: pipelines[17],
         downsample_medoids: pipelines[18],
         downsample_timestamp_keys: pipelines[19],
+        downsample_full_keys: pipelines[20],
+        downsample_gather: pipelines[21],
         multiresolution,
         shader_modules: modules,
     })

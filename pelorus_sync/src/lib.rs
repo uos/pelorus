@@ -1387,6 +1387,39 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn vulkan_full_scan_sort_matches_cpu_sort() {
+        // Negative and signed-zero values in every field, repeated timestamps
+        // that the later fields must order, and exact duplicates.
+        let mut points = dense_downsample_cloud();
+        points.extend(adversarial_downsample_cloud());
+        let n = points.len();
+        for (i, point) in points.iter_mut().enumerate() {
+            point.timestamp = [-0.0, 0.0, -1e-3, 2e-3, -7.5][i % 5] + (i % 37) as f32 * 1e-4;
+            if i % 11 == 0 {
+                point.x = -point.x;
+                point.intensity = -0.0;
+            }
+        }
+        points.extend_from_within(..n / 3);
+        let mut expected = points.clone();
+        expected.sort_unstable_by(compare_point_timestamp);
+        let stream = pelorus_vulkan::Stream::new();
+        let (downsampled, sorted, _) =
+            pelorus_vulkan::downsample_and_sort_points_vulkan(&stream, &points, 1, 1.0, true);
+        let (unsorted_downsample, none, _) =
+            pelorus_vulkan::downsample_and_sort_points_vulkan(&stream, &points, 1, 1.0, false);
+
+        assert!(none.is_none());
+        assert_eq!(downsampled, unsorted_downsample);
+        let sorted = sorted.expect("a Vulkan device sorts the full scan");
+        assert_eq!(sorted.len(), expected.len());
+        for (index, (actual, expected)) in sorted.iter().zip(&expected).enumerate() {
+            assert_eq!(actual, expected, "full scan differs from CPU at point {index}");
+        }
+    }
+
     #[cfg(feature = "metal")]
     #[test]
     fn metal_downsample_matches_cpu_ties_and_ordering() {
@@ -1549,6 +1582,9 @@ struct DownsamplePhaseTimings {
     gpu_timestamp_key_build_us: u64,
     gpu_timestamp_sort_us: u64,
     gpu_download_us: u64,
+    /// Sorting the full scan by time on the device, and downloading it.
+    gpu_bypass_sort_us: u64,
+    gpu_bypass_download_us: u64,
 }
 
 type KeyedPoint = (i32, PointXYZIT);
@@ -1974,6 +2010,14 @@ fn add_gpu_downsample_timings(eval: &mut RuntimeEvaluator, timings: DownsamplePh
         timings.gpu_timestamp_sort_us,
     );
     add_timing("filter_downsample/gpu_download", timings.gpu_download_us);
+    add_timing(
+        "filter_downsample/gpu_bypass_sort",
+        timings.gpu_bypass_sort_us,
+    );
+    add_timing(
+        "filter_downsample/gpu_bypass_download",
+        timings.gpu_bypass_download_us,
+    );
 }
 
 #[cfg(feature = "cuda")]
@@ -2060,22 +2104,25 @@ thread_local! {
 }
 
 #[cfg(feature = "vulkan")]
+/// Also returns the whole `filtered_cloud` sorted by time with `sort_full`.
 fn try_vulkan_downsample_from_filtered(
     filtered_cloud: &[PointXYZIT],
     point_skip: usize,
     voxel_size: f32,
-) -> Option<(Vec<PointXYZIT>, DownsamplePhaseTimings)> {
+    sort_full: bool,
+) -> Option<NativeDownsample> {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*AVAILABLE.get_or_init(pelorus_vulkan::is_available) {
         return None;
     }
 
     Some(VULKAN_DOWNSAMPLE_STREAM.with(|stream| {
-        let (downsampled, timings) = pelorus_vulkan::downsample_points_vulkan(
+        let (downsampled, sorted_full, timings) = pelorus_vulkan::downsample_and_sort_points_vulkan(
             stream,
             filtered_cloud,
             point_skip,
             voxel_size,
+            sort_full,
         );
         let timings = DownsamplePhaseTimings {
             gpu_downsample_us: ms_to_us(timings.total_ms),
@@ -2089,8 +2136,10 @@ fn try_vulkan_downsample_from_filtered(
             gpu_timestamp_key_build_us: ms_to_us(timings.timestamp_key_build_ms),
             gpu_timestamp_sort_us: ms_to_us(timings.timestamp_sort_ms),
             gpu_download_us: ms_to_us(timings.download_ms),
+            gpu_bypass_sort_us: ms_to_us(timings.full_sort_ms),
+            gpu_bypass_download_us: ms_to_us(timings.full_download_ms),
         };
-        (downsampled, timings)
+        (downsampled, sorted_full, timings)
     }))
 }
 
@@ -2103,6 +2152,14 @@ enum Decoded {
     Filtered,
 }
 
+/// Medoids sorted by time, the full scan sorted by time if the device did
+/// that too, and the phase timings.
+type NativeDownsample = (
+    Vec<PointXYZIT>,
+    Option<Vec<PointXYZIT>>,
+    DownsamplePhaseTimings,
+);
+
 /// The downsampled scan of a device.
 enum DeviceDownsample {
     /// The native backends, which sort by time on the device.
@@ -2110,7 +2167,9 @@ enum DeviceDownsample {
         not(any(feature = "cuda", feature = "metal", feature = "vulkan")),
         expect(dead_code)
     )]
-    Native(Vec<PointXYZIT>, DownsamplePhaseTimings),
+    /// The second cloud is the whole filtered scan sorted by time, for the
+    /// full-scan output, when the device sorted it.
+    Native(NativeDownsample),
     /// Medoids in the order of [`downsample_points`] without the sort by
     /// time, and the milliseconds the device took.
     Unsorted(Vec<PointXYZIT>, Real),
@@ -2349,25 +2408,32 @@ fn filter_projected(
     not(any(feature = "cuda", feature = "metal", feature = "vulkan")),
     expect(unused_variables)
 )]
+/// With `sort_full`, the device may also sort the whole scan by time for the
+/// full-scan output.
 fn native_downsample(
     filtered: &[PointXYZIT],
     sync_params: &SyncParameters,
+    sort_full: bool,
 ) -> Option<DeviceDownsample> {
     #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
     if sync_params.preprocessing_backend == PreprocessingBackend::Backend {
         let point_skip = sync_params.downsample.point_skip.max(1);
         let voxel_size = sync_params.downsample.voxel_size;
         #[cfg(feature = "cuda")]
-        let gpu_downsample = try_cuda_downsample_from_filtered(filtered, point_skip, voxel_size);
+        let gpu_downsample = try_cuda_downsample_from_filtered(filtered, point_skip, voxel_size)
+            .map(|(points, timings)| (points, None, timings));
         #[cfg(not(feature = "cuda"))]
-        let gpu_downsample: Option<(Vec<PointXYZIT>, DownsamplePhaseTimings)> = None;
+        let gpu_downsample: Option<NativeDownsample> = None;
         #[cfg(feature = "metal")]
-        let gpu_downsample = gpu_downsample
-            .or_else(|| try_metal_downsample_from_filtered(filtered, point_skip, voxel_size));
+        let gpu_downsample = gpu_downsample.or_else(|| {
+            try_metal_downsample_from_filtered(filtered, point_skip, voxel_size)
+                .map(|(points, timings)| (points, None, timings))
+        });
         #[cfg(feature = "vulkan")]
-        let gpu_downsample = gpu_downsample
-            .or_else(|| try_vulkan_downsample_from_filtered(filtered, point_skip, voxel_size));
-        return gpu_downsample.map(|(points, timings)| DeviceDownsample::Native(points, timings));
+        let gpu_downsample = gpu_downsample.or_else(|| {
+            try_vulkan_downsample_from_filtered(filtered, point_skip, voxel_size, sort_full)
+        });
+        return gpu_downsample.map(DeviceDownsample::Native);
     }
     None
 }
@@ -2408,9 +2474,11 @@ fn downsample_filtered(
 
     let used_cpu_downsample = device.is_none();
     if let Some(device) = device {
+        let mut sorted_full = None;
         match device {
-            DeviceDownsample::Native(points, timings) => {
+            DeviceDownsample::Native((points, full, timings)) => {
                 downsampled = points;
+                sorted_full = full;
                 add_gpu_downsample_timings(eval, timings);
             }
             DeviceDownsample::Unsorted(points, milliseconds) => {
@@ -2424,10 +2492,16 @@ fn downsample_filtered(
             }
         }
         if bypass_output_downsample {
-            if sort_by_timestamp {
-                sort_bypass_cloud(&mut buffers.filtered_cloud, eval, mode)?;
-            }
-            raw_out = Some(::core::mem::take(&mut buffers.filtered_cloud));
+            raw_out = Some(match sorted_full {
+                // The device sorted it: keep the filtered buffer for the next scan.
+                Some(sorted) if sort_by_timestamp => sorted,
+                _ => {
+                    if sort_by_timestamp {
+                        sort_bypass_cloud(&mut buffers.filtered_cloud, eval, mode)?;
+                    }
+                    ::core::mem::take(&mut buffers.filtered_cloud)
+                }
+            });
         }
     } else if bypass_output_downsample {
         cpu_key_downsample(
@@ -2463,8 +2537,11 @@ fn downsample_filtered(
             );
             downsample_result?;
             bypass_result?;
-            eval.merge(&downsample_eval);
-            eval.merge(&bypass_eval);
+            // Fresh evaluators of this scan: add their measurements, merge would
+            // replace the totals of the earlier scans.
+            for (name, _, time) in downsample_eval.totals().chain(bypass_eval.totals()) {
+                eval.add_external_measurement(name, time.as_secs_f64() as Real * 1000.0);
+            }
         } else {
             cpu_reduce_downsample(
                 &mut buffers.keyed_points,
@@ -3708,7 +3785,9 @@ impl Preprocessor {
         #[cfg(not(any(feature = "cuda", feature = "metal", feature = "vulkan")))]
         let device_ms = None;
         let filtered = self.filter(decoded, device_ms)?;
-        let device = native_downsample(&filtered.points, &self.params);
+        let sort_full = self.params.downsample.keep_full_scan
+            && !matches!(self.vendor, LidarVendor::NoTimestamp);
+        let device = native_downsample(&filtered.points, &self.params, sort_full);
         self.finish_with(filtered, device)
     }
 

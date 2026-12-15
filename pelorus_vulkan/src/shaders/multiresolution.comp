@@ -90,8 +90,16 @@ layout(std430, set = 0, binding = 17) buffer MissCounter { uint miss_work_count;
 #elif defined(MR_CACHE)
 // Hash table of the previous level version (cells1, fits1).
 layout(std430, set = 0, binding = 16) readonly buffer PreviousTable { uint table_previous[]; };
+#elif defined(MR_SELECT)
+// Cells per eviction bucket, EVICT_BUCKETS entries.
+layout(std430, set = 0, binding = 16) buffer Histogram { uint hist[]; };
 #else
 layout(std430, set = 0, binding = 16) readonly buffer Offsets { uint offsets[]; };
+#endif
+
+#ifdef MR_SELECT
+// The bucket the eviction ends in and the number of listed candidates.
+layout(std430, set = 0, binding = 17) buffer SelectState { uint select_bucket; uint select_count; };
 #endif
 
 bool key_less(ivec3 a, ivec3 b) {
@@ -385,6 +393,21 @@ bool evict_less(MRCell a, MRCell b) {
            hb = uint64_t(high_b) + uint64_t(age_b) * (a.count >> 32);
   return ha != hb ? ha > hb : low_a != low_b ? low_a > low_b : key_less(a.key, b.key);
 }
+// Eviction selection. A full sort ranks every cell of a level only to drop the
+// few that do not fit. Instead the cells are bucketed by the top 16 bits of
+// their age/support ratio in f32, which orders them like evict_less up to the
+// f32 rounding (about 2^-21 relative) and buckets are 2^-8 wide or wider. So
+// every cell that evict_less ranks among the evicted lies in the bucket the
+// eviction ends in or above, or in the bucket right below it. Only those
+// candidates are sorted with the exact comparison, and the result is the same
+// set and order as a full sort.
+const uint EVICT_BUCKETS = 65536u;
+uint evict_bucket(MRCell c) {
+  if (c.count == uint64_t(0))
+    return 0u;
+  uint age = pc.scan_number >= c.scan ? pc.scan_number - c.scan : 0u;
+  return floatBitsToUint(float(age) / float(c.count)) >> 16;
+}
 #ifdef MR_SORT
 bool index_less(uint i, uint j) {
   if (i == 0xffffffffu)
@@ -395,11 +418,17 @@ bool index_less(uint i, uint j) {
   bool va = a.count != uint64_t(0), vb = b.count != uint64_t(0);
   if (va != vb)
     return va;
-  if (pc.nbtype == 1)
+  // 1 ranks the identity indices for eviction, 2 the listed candidates.
+  if (pc.nbtype != 0u)
     return evict_less(a, b);
   return key_equal(a.key, b.key) ? i < j : key_less(a.key, b.key);
 }
 shared uint sort_tile[256];
+#endif
+#ifdef MR_SELECT
+shared uint chunk_sum[256];
+#endif
+#ifdef MR_SORT
 
 // All lanes participate, including padding, so workgroup barriers are uniform.
 // The source index remains the tie-breaker, preserving temporal update order.
@@ -444,7 +473,7 @@ void main() {
 #ifdef MR_SORT
   uint lane = gl_LocalInvocationID.x;
   if (pc.k == 0) {
-    sort_tile[lane] = i < pc.n ? i : 0xffffffffu;
+    sort_tile[lane] = i < pc.n ? (pc.nbtype == 2u ? indices[i] : i) : 0xffffffffu;
     barrier();
     for (uint sequence = 2; sequence <= min(pc.cap, 256u); sequence *= 2)
       sort_local(i, sequence, sequence / 2);
@@ -567,6 +596,40 @@ void main() {
   if (i >= pc.n - pc.valid_size)
     return;
   output_cells[i] = input_cells[indices[i + pc.valid_size]];
+#endif
+#ifdef MR_SELECT
+  // pc.j: 0 clears the histogram, 1 counts the cells per bucket and keeps all
+  // of them, 2 finds the bucket in which the pc.valid_size evicted cells end,
+  // 3 lists the candidates in indices.
+  if (pc.j == 0u) {
+    if (i < EVICT_BUCKETS)
+      hist[i] = 0u;
+  } else if (pc.j == 1u) {
+    if (i < pc.n) {
+      flags[i] = 1u;
+      atomicAdd(hist[evict_bucket(input_cells[i])], 1u);
+    }
+  } else if (pc.j == 2u) {
+    // One workgroup. Lane t sums 256 buckets, counting down from the top.
+    const uint per_lane = EVICT_BUCKETS / 256u;
+    uint lane = gl_LocalInvocationID.x, top = EVICT_BUCKETS - 1u - lane * per_lane, sum = 0u;
+    for (uint b = 0u; b < per_lane; b++)
+      sum += hist[top - b];
+    chunk_sum[lane] = sum;
+    barrier();
+    if (lane == 0u) {
+      uint seen = 0u, chunk = 0u;
+      while (chunk < 255u && seen + chunk_sum[chunk] < pc.valid_size)
+        seen += chunk_sum[chunk++];
+      uint bucket = EVICT_BUCKETS - 1u - chunk * per_lane;
+      while (bucket > 0u && seen + hist[bucket] < pc.valid_size)
+        seen += hist[bucket--];
+      select_bucket = bucket;
+      select_count = 0u;
+    }
+  } else if (i < pc.n && evict_bucket(input_cells[i]) + 1u >= select_bucket) {
+    indices[atomicAdd(select_count, 1u)] = i;
+  }
 #endif
 #ifdef MR_EVICT
   // indices ranks the merged cells by eviction order and the first valid_size

@@ -36,6 +36,14 @@ bool point_lexicographically_less(Point lhs, Point rhs) {
     return lhs.i < rhs.i;
 }
 
+// A u32 that orders like the f32 under partial_cmp: -0 sorts with +0. NaN,
+// which partial_cmp leaves unordered, goes last.
+uint sortable_float(float value) {
+    if (value == 0.0) return 0x80000000u;
+    uint bits = floatBitsToUint(value);
+    return (bits & 0x80000000u) != 0u ? ~bits : bits | 0x80000000u;
+}
+
 void main() {
     uint idx = gl_GlobalInvocationID.x;
 
@@ -119,5 +127,31 @@ void main() {
     if (pc.j == 4u) value = p.i;
 
     keys[idx] = int(floatBitsToUint(value));
+#endif
+
+#ifdef FULL_KEYS
+    // Orders the whole cloud like the CPU's compare_point_timestamp: one stable
+    // radix pass per field, from the least significant (pc.j == 4, intensity)
+    // to the timestamp (pc.j == 0). The first pass starts from scan order.
+    if (idx >= pc.n) {
+        return;
+    }
+    if (pc.j == 4u) {
+        indices[idx] = idx;
+    }
+    Point p = input_points[pc.j == 4u ? idx : indices[idx]];
+    float value = p.t;
+    if (pc.j == 1u) value = p.x;
+    if (pc.j == 2u) value = p.y;
+    if (pc.j == 3u) value = p.z;
+    if (pc.j == 4u) value = p.i;
+    keys[idx] = int(sortable_float(value));
+#endif
+
+#ifdef GATHER
+    if (idx >= pc.n) {
+        return;
+    }
+    selected_points[idx] = input_points[indices[idx]];
 #endif
 }

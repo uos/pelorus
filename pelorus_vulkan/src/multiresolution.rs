@@ -63,8 +63,13 @@ struct Scratch {
     plane_readback: VulkanBuffer,
     counter: VulkanBuffer,
     poses: VulkanBuffer,
+    // Cells per eviction bucket, and the selected bucket and candidate count.
+    evict_hist: VulkanBuffer,
+    evict_select: VulkanBuffer,
     cap: usize,
 }
+// Must match EVICT_BUCKETS in multiresolution.comp.
+const EVICT_BUCKETS: u32 = 65536;
 
 /// Lidar-frame query points and the poses that move them into the map frame.
 pub(crate) struct PlaneQuery<'a> {
@@ -90,6 +95,18 @@ pub(crate) struct MultiResolutionMap {
     bypass_miss_cache: bool,
     base: f32,
     sensitivity: f32,
+}
+
+/// What MR_SORT orders, passed as nbtype.
+#[derive(Clone, Copy)]
+enum SortMode {
+    /// Cells by key, identity indices.
+    Key = 0,
+    /// Cells by eviction order, identity indices.
+    #[cfg(test)]
+    Evict = 1,
+    /// The listed eviction candidates by eviction order.
+    EvictCandidates = 2,
 }
 
 impl MultiResolutionMap {
@@ -151,6 +168,8 @@ impl MultiResolutionMap {
                 ),
                 counter: VulkanBuffer::new_host_visible(stream, 4, 1),
                 poses: VulkanBuffer::new_host_visible(stream, 8, 7),
+                evict_hist: alloc(4, EVICT_BUCKETS as usize),
+                evict_select: VulkanBuffer::new_host_visible(stream, 4, 2),
                 cap: 1,
             },
         };
@@ -230,10 +249,10 @@ impl MultiResolutionMap {
         session: &mut ComputeCommandSession<'_>,
         b: &[vk::Buffer],
         params: &PushConstants,
-        eviction: bool,
+        mode: SortMode,
     ) {
         let mut p = *params;
-        p.nbtype = u32::from(eviction);
+        p.nbtype = mode as u32;
         p.k = 0;
         self.dispatch(session, 1, b, &p, p.cap);
         // The initialization dispatch sorts each workgroup in shared memory.
@@ -253,6 +272,45 @@ impl MultiResolutionMap {
             }
             k *= 2;
         }
+    }
+    /// Lists the cells of b[0] that can be among the `excess` evicted ones and
+    /// ranks them by eviction order in the indices buffer, so its first
+    /// `excess` entries are those a full eviction sort would put first. Records
+    /// the selection into `session`, submits it to read the candidate count,
+    /// and returns a new session holding the ranking, with that count.
+    fn rank_eviction_candidates<'a>(
+        &'a self,
+        stream: &Stream,
+        mut session: ComputeCommandSession<'a>,
+        b: &[vk::Buffer; 18],
+        n: u32,
+        excess: u32,
+        scan: u32,
+    ) -> (ComputeCommandSession<'a>, u32) {
+        let mut select = *b;
+        select[16] = handle(&self.scratch.evict_hist);
+        select[17] = handle(&self.scratch.evict_select);
+        let mut p = self.params(n, scan);
+        p.valid_size = excess;
+        for (phase, items) in [(0, EVICT_BUCKETS), (1, n), (2, 1), (3, n)] {
+            p.j = phase;
+            self.dispatch(&mut session, 14, &select, &p, items);
+        }
+        session.shader_to_readback_barrier();
+        session.submit();
+        let mut selected = [0u32; 2];
+        self.scratch
+            .evict_select
+            .download_into(stream, &mut selected);
+        let candidates = selected[1];
+        let mut session = self.begin();
+        self.sort(
+            &mut session,
+            b,
+            &self.params(candidates, scan),
+            SortMode::EvictCandidates,
+        );
+        (session, candidates)
     }
     fn prefix(&self, session: &mut ComputeCommandSession<'_>, b: &[vk::Buffer], p: &PushConstants) {
         for (pipeline, items) in [
@@ -284,7 +342,7 @@ impl MultiResolutionMap {
         b[0] = handle(&self.scratch.work);
         b[1] = handle(&self.scratch.reduced);
         if !sorted {
-            self.sort(session, &b, &p, false);
+            self.sort(session, &b, &p, SortMode::Key);
         }
         p.nbtype = mode;
         self.dispatch(session, 2, &b, &p, n);
@@ -384,15 +442,24 @@ impl MultiResolutionMap {
             let mut p = self.params(merged_n, scan);
             let mut session = self.begin();
             if excess > 0 {
-                // Rank the merged cells by eviction order, then drop the evicted
-                // ones with an order-preserving compaction: the merge is already
-                // key-sorted, so no second sort is needed. The counter still
-                // holds merged_n for the prefix sum.
-                self.sort(&mut session, &b, &p, true);
-                p.valid_size = excess;
+                // Select the evicted cells, then drop them with an
+                // order-preserving compaction: the merge is already key-sorted,
+                // so no second sort is needed. The counter still holds merged_n
+                // for the prefix sum.
+                //
+                // Instead of ranking all merged cells, bucket them by an f32
+                // approximation of the eviction order and rank only the cells
+                // near and above the bucket the eviction ends in. See
+                // evict_bucket in multiresolution.comp for why this evicts the
+                // same cells in the same order.
+                let (next, candidates) =
+                    self.rank_eviction_candidates(stream, session, &b, merged_n, excess, scan);
+                session = next;
+                let mut cp = self.params(candidates, scan);
+                cp.valid_size = excess;
                 let mut evict = b;
                 evict[1] = handle(&self.scratch.work);
-                self.dispatch(&mut session, 11, &evict, &p, merged_n);
+                self.dispatch(&mut session, 11, &evict, &cp, candidates);
                 self.prefix(&mut session, &b, &p);
                 self.dispatch(&mut session, 3, &b, &p, merged_n);
             } else {
@@ -890,7 +957,12 @@ mod tests {
                 buffers[0] = handle(&map.scratch.work);
                 let params = map.params(n as u32, scan);
                 let mut session = map.begin();
-                map.sort(&mut session, &buffers, &params, eviction);
+                let mode = if eviction {
+                    SortMode::Evict
+                } else {
+                    SortMode::Key
+                };
+                map.sort(&mut session, &buffers, &params, mode);
                 session.shader_to_readback_barrier();
                 session.submit();
                 let mut sorted = vec![0u32; params.cap as usize];
@@ -911,6 +983,79 @@ mod tests {
                     expected.sort_by(|&a, &b| compare(a, b));
                     assert_eq!(&sorted[..n], expected);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn eviction_selection_matches_a_full_ranking() {
+        let stream = Stream::new();
+        let StreamBackend::Vulkan(context) = &stream.backend else {
+            return;
+        };
+        if !context.precise_multiresolution {
+            return;
+        }
+        let mut map = MultiResolutionMap::new(&stream, 4, 0.5, 1.0);
+        let scan = 5000u32;
+        for (n, spread) in [(1usize, 3u32), (300, 7), (5000, 50), (70_000, 2000)] {
+            map.ensure(&stream, n);
+            // Few distinct ages and counts give many equal ratios, ties broken by
+            // key; huge counts push the ratios to f32 rounding; empty cells must
+            // never be picked while valid ones remain.
+            let cells: Vec<Cell> = (0..n as u64)
+                .map(|i| Cell {
+                    key: [
+                        (i.wrapping_mul(2654435761) % 1031) as i32 - 515,
+                        (i % 13) as i32 - 6,
+                        (i % 5) as i32 - 2,
+                    ],
+                    scan: scan - (i.wrapping_mul(40503) % u64::from(spread)) as u32,
+                    count: match i % 11 {
+                        0 if i % 97 == 0 => 0,
+                        0 => (1u64 << 60) + i,
+                        1 => (1u64 << 40) + i * 3,
+                        _ => 1 + i.wrapping_mul(7919) % 64,
+                    },
+                    ..Cell::default()
+                })
+                .collect();
+            map.scratch.work.upload(&stream, &cells);
+            let mut expected: Vec<u32> = (0..n as u32).collect();
+            expected.sort_by(|&a, &b| {
+                let (ca, cb) = (&cells[a as usize], &cells[b as usize]);
+                match (ca.count != 0, cb.count != 0) {
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    _ => {
+                        let pa = u128::from(scan - ca.scan) * u128::from(cb.count);
+                        let pb = u128::from(scan - cb.scan) * u128::from(ca.count);
+                        pb.cmp(&pa).then(ca.key.cmp(&cb.key))
+                    }
+                }
+            });
+            for excess in [1, n / 100 + 1, n / 3 + 1, n] {
+                let mut buffers = map.buffers();
+                buffers[0] = handle(&map.scratch.work);
+                let session = map.begin();
+                let (session, candidates) = map.rank_eviction_candidates(
+                    &stream,
+                    session,
+                    &buffers,
+                    n as u32,
+                    excess as u32,
+                    scan,
+                );
+                session.shader_to_readback_barrier();
+                session.submit();
+                assert!(candidates as usize >= excess && candidates as usize <= n);
+                let mut ranked = vec![0u32; candidates as usize];
+                map.scratch.indices.download_into(&stream, &mut ranked);
+                assert_eq!(
+                    &ranked[..excess],
+                    &expected[..excess],
+                    "n={n} excess={excess} candidates={candidates}"
+                );
             }
         }
     }

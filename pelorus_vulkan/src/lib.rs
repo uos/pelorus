@@ -30,7 +30,9 @@ pub use buffer::{VulkanBuffer, get_used_memory};
 pub use context::{
     VulkanMetadata, VulkanVersion, get_vulkan_metadata, is_available, is_multiresolution_available,
 };
-pub use downsample::{VulkanDownsampleTimings, downsample_points_vulkan};
+pub use downsample::{
+    VulkanDownsampleTimings, downsample_and_sort_points_vulkan, downsample_points_vulkan,
+};
 pub use map::{
     add_to_map, cleanup_map, get_map, get_map_capacity, get_map_size, get_map_with_recency,
     init_map, init_map_with_mode, session_release, session_retain, shutdown,
