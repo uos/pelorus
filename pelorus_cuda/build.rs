@@ -226,10 +226,10 @@ fn main() {
                 .write_to_file(out_dir.join("bindings.rs"))
                 .expect("Couldn't write bindings!");
 
-            println!("cargo:info=CUDA library compiled and bindings generated successfully.");
+            println!("CUDA library compiled and bindings generated successfully.");
         } else {
             println!(
-                "cargo:warning=CUDA not found. Set the CUDA_HOME env variable if it exists on this target. Skipping CUDA build."
+                "CUDA toolkit not found. Skipping CUDA build. Set CUDA_HOME to the toolkit location if installed."
             );
 
             let bindings_path = out_dir.join("bindings.rs");

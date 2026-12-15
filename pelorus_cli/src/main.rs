@@ -4881,16 +4881,21 @@ fn set_backend_from_runtime(
 }
 
 fn log_active_backend(config: &LioConfig, active_backend: &ActiveBackend) {
-    match active_backend {
-        ActiveBackend::Cpu if config.cpu_only => info!("Backend: CPU (forced)"),
-        ActiveBackend::Cpu => info!("Backend: CPU"),
+    let active = match active_backend {
+        ActiveBackend::Cpu if config.cpu_only => "CPU (forced)",
+        ActiveBackend::Cpu => "CPU",
         #[cfg(feature = "cuda")]
-        ActiveBackend::Cuda(_) => info!("Backend: CUDA"),
+        ActiveBackend::Cuda(_) => "CUDA",
         #[cfg(feature = "metal")]
-        ActiveBackend::Metal(_) => info!("Backend: Metal"),
+        ActiveBackend::Metal(_) => "Metal",
         #[cfg(feature = "vulkan")]
-        ActiveBackend::Vulkan(_) => info!("Backend: Vulkan"),
-    }
+        ActiveBackend::Vulkan(_) => "Vulkan",
+    };
+    let compiled = ActiveBackend::compiled_backends()
+        .map(|backend| backend.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    info!("Backend: {active} (compiled backends: {compiled})");
 }
 
 #[cfg(feature = "cuda")]

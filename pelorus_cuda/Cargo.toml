@@ -12,13 +12,13 @@ version.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-nalgebra.workspace = true
-ros_pointcloud2.workspace = true
-pelorus_core = { workspace = true, features = ["std"] }
-pelorus_localmap = { workspace = true, features = ["std"] }
-log.workspace = true
-libc.workspace = true
-rustc-hash.workspace = true
+nalgebra = { workspace = true, optional = true }
+ros_pointcloud2 = { workspace = true, optional = true }
+pelorus_core = { workspace = true, features = ["std"], optional = true }
+pelorus_localmap = { workspace = true, features = ["std"], optional = true }
+log = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
+rustc-hash = { workspace = true, optional = true }
 
 [build-dependencies]
 bindgen.workspace = true
@@ -28,5 +28,13 @@ rayon = { workspace = true, optional = true }
 [features]
 default = ["rayon"]
 rayon = ["dep:rayon"]
-cuda_available = []
+cuda_available = [
+    "dep:libc",
+    "dep:log",
+    "dep:nalgebra",
+    "dep:pelorus_core",
+    "dep:pelorus_localmap",
+    "dep:ros_pointcloud2",
+    "dep:rustc-hash",
+]
 cuda_enable = []

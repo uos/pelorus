@@ -23,7 +23,6 @@ anyhow.workspace = true
 nalgebra.workspace = true
 rayon = { workspace = true, optional = true }
 either.workspace = true
-rand.workspace = true
 libm.workspace = true
 imu-calib = { workspace = true, optional = true }
 

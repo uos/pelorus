@@ -5541,7 +5541,6 @@ dependencies = [
  "pelorus_cuda",
  "pelorus_metal",
  "pelorus_vulkan",
- "rand 0.10.4",
  "rayon",
  "ros_pointcloud2",
 ]

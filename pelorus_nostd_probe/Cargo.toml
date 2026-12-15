@@ -13,7 +13,7 @@ publish = false
 [lib]
 crate-type = ["staticlib"]
 
-[dependencies]
+[target.'cfg(target_os = "none")'.dependencies]
 pelorus = { workspace = true, default-features = false }
 postcard.workspace = true
 

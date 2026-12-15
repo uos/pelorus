@@ -16,13 +16,12 @@ path = "src/main.rs"
 test = false
 bench = false
 
-[dependencies]
+[target.'cfg(target_arch = "riscv32")'.dependencies]
 pelorus = { workspace = true, default-features = false }
 pelorus_core.workspace = true
 ros_pointcloud2.workspace = true
 postcard.workspace = true
 
-[target.'cfg(target_arch = "riscv32")'.dependencies]
 critical-section = { version = "1.2", features = ["restore-state-bool"] }
 talc = { version = "4.4", default-features = false, features = ["lock_api"] }
 

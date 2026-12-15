@@ -17,6 +17,18 @@ pub enum ActiveBackend {
 }
 
 impl ActiveBackend {
+    /// Registration backends included in this build, regardless of device availability.
+    pub fn compiled_backends() -> impl Iterator<Item = ComputeBackend> {
+        [
+            ComputeBackend::Cpu,
+            ComputeBackend::Cuda,
+            ComputeBackend::Vulkan,
+            ComputeBackend::Metal,
+        ]
+        .into_iter()
+        .filter(|&backend| Self::compiled(backend))
+    }
+
     /// The backend `parallelism.backend` selects on this machine, or why the
     /// named one is not available. Creates no device resources.
     pub fn check(config: &LioConfig) -> Result<ComputeBackend, String> {
