@@ -1335,6 +1335,56 @@ mod tests {
         }
     }
 
+    /// The dense cloud with many timestamps at -0 and +0, so the medoid order
+    /// depends on the two zeros sorting as equal. NaN timestamps are dropped
+    /// by filter_point before downsampling, so they are not part of it.
+    #[cfg(any(feature = "cuda", feature = "vulkan"))]
+    fn signed_zero_timestamp_downsample_cloud() -> Vec<PointXYZIT> {
+        let mut points = dense_downsample_cloud();
+        for (i, point) in points.iter_mut().enumerate() {
+            point.timestamp = match i % 4 {
+                0 => -0.0,
+                2 => 0.0,
+                _ => point.timestamp,
+            };
+        }
+        points
+    }
+
+    /// Compares point clouds by their bits, so -0 and +0 count as different.
+    #[cfg(any(feature = "cuda", feature = "vulkan"))]
+    fn assert_same_bits(actual: &[PointXYZIT], expected: &[PointXYZIT], backend: &str) {
+        let bits = |p: &PointXYZIT| [p.x, p.y, p.z, p.intensity, p.timestamp].map(f32::to_bits);
+        assert_eq!(actual.len(), expected.len());
+        for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(
+                bits(actual),
+                bits(expected),
+                "{backend} downsample differs from CPU at output point {index}"
+            );
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_medoid_order_matches_cpu_with_signed_zero_timestamps() {
+        let points = signed_zero_timestamp_downsample_cloud();
+        let expected = cpu_downsample_reference(&points);
+        let stream = pelorus_cuda::Stream::new();
+        let (actual, _) = pelorus_cuda::downsample_points_cuda(&stream, &points, 1, 1.0);
+        assert_same_bits(&actual, &expected, "CUDA");
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn vulkan_medoid_order_matches_cpu_with_signed_zero_timestamps() {
+        let points = signed_zero_timestamp_downsample_cloud();
+        let expected = cpu_downsample_reference(&points);
+        let stream = pelorus_vulkan::Stream::new();
+        let (actual, _) = pelorus_vulkan::downsample_points_vulkan(&stream, &points, 1, 1.0);
+        assert_same_bits(&actual, &expected, "Vulkan");
+    }
+
     #[cfg(feature = "cuda")]
     #[test]
     fn cuda_downsample_matches_cpu_for_rounding_sensitive_medoid() {
@@ -2115,6 +2165,7 @@ fn try_cuda_downsample_from_filtered(
             gpu_timestamp_key_build_us: ms_to_us(timings.timestamp_key_build_ms),
             gpu_timestamp_sort_us: ms_to_us(timings.timestamp_sort_ms),
             gpu_download_us: ms_to_us(timings.download_ms),
+            ..Default::default()
         };
         (downsampled, timings)
     }))
@@ -2151,6 +2202,7 @@ fn try_metal_downsample_from_filtered(
             gpu_timestamp_key_build_us: ms_to_us(timings.timestamp_key_build_ms),
             gpu_timestamp_sort_us: ms_to_us(timings.timestamp_sort_ms),
             gpu_download_us: ms_to_us(timings.download_ms),
+            ..Default::default()
         };
         (downsampled, timings)
     }))
@@ -2462,10 +2514,7 @@ fn filter_projected(
 
 /// The native device downsampling of `filtered`, when the backend
 /// preprocesses.
-#[cfg_attr(
-    not(any(feature = "cuda", feature = "metal", feature = "vulkan")),
-    expect(unused_variables)
-)]
+#[cfg_attr(not(feature = "vulkan"), expect(unused_variables))]
 /// With `sort_full`, the device may also sort the whole scan by time for the
 /// full-scan output.
 fn native_downsample(

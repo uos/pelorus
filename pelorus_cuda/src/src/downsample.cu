@@ -255,8 +255,14 @@ __host__ __device__ __forceinline__ int32_t downsample_hash(const Point &p,
     return static_cast<int32_t>(h);
 }
 
-__device__ __forceinline__ uint32_t ordered_float_key(float value) {
-    const uint32_t bits = __float_as_uint(value);
+// A u32 that orders like the f32 under partial_cmp, with -0 equal to +0. NaN
+// gets a fixed place, positive NaN after +inf and negative NaN before -inf,
+// the same key as sortable_f32 in pelorus_sync. Only integer operations on the
+// raw bits, so no float comparison decides how a NaN or a zero sorts.
+__device__ __forceinline__ uint32_t ordered_float_key(uint32_t bits) {
+    if ((bits & 0x7fffffffu) == 0u) {
+        return 0x80000000u;
+    }
     return (bits & 0x80000000u) != 0u ? ~bits : (bits ^ 0x80000000u);
 }
 
@@ -268,21 +274,22 @@ enum class PointComponent : uint32_t {
     Intensity,
 };
 
-__device__ __forceinline__ float point_component(const Point &point,
-                                                 PointComponent component) {
+// The raw bits of one field of a point.
+__device__ __forceinline__ uint32_t point_component_bits(
+    const Point &point, PointComponent component) {
     switch (component) {
         case PointComponent::Timestamp:
-            return point.t;
+            return __float_as_uint(point.t);
         case PointComponent::X:
-            return point.x;
+            return __float_as_uint(point.x);
         case PointComponent::Y:
-            return point.y;
+            return __float_as_uint(point.y);
         case PointComponent::Z:
-            return point.z;
+            return __float_as_uint(point.z);
         case PointComponent::Intensity:
-            return point.i;
+            return __float_as_uint(point.i);
     }
-    return 0.0f;
+    return 0u;
 }
 
 __global__ void select_downsample_points_kernel(
@@ -319,17 +326,14 @@ __global__ void build_component_keys_kernel(
         return;
     }
 
-    float value = point_component(points[tid], component);
+    const uint32_t bits = point_component_bits(points[tid], component);
     if (numeric_order) {
-        // Rust's partial_cmp treats -0.0 and +0.0 as equal.
-        if (value == 0.0f) {
-            value = 0.0f;
-        }
-        keys[tid] = ordered_float_key(value);
+        // Match pelorus_sync::compare_f32.
+        keys[tid] = ordered_float_key(bits);
     } else {
         // Match pelorus_sync::keyed_point_sort_key, which orders secondary fields by
         // their raw f32 bit patterns.
-        keys[tid] = __float_as_uint(value);
+        keys[tid] = bits;
     }
 }
 
