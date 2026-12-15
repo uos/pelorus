@@ -36,11 +36,19 @@ bool point_lexicographically_less(Point lhs, Point rhs) {
     return lhs.i < rhs.i;
 }
 
-// A u32 that orders like the f32 under partial_cmp: -0 sorts with +0. NaN,
-// which partial_cmp leaves unordered, goes last.
-uint sortable_float(float value) {
-    if (value == 0.0) return 0x80000000u;
-    uint bits = floatBitsToUint(value);
+#ifdef FULL_KEYS
+// The input points as raw words, five per point in Point's field order. A
+// float load need not keep the bits of a NaN on every driver, so the sort keys
+// are read from here.
+layout(std430, set = 0, binding = 0) readonly buffer InputBits { uint input_bits[]; };
+#endif
+
+// A u32 that orders like the f32 under partial_cmp, with -0 equal to +0. NaN
+// gets a fixed place, positive NaN after +inf and negative NaN before -inf,
+// the same key as sortable_f32 in pelorus_sync. Only integer operations, since
+// float comparisons need not follow IEEE for NaN on every driver.
+uint sortable_bits(uint bits) {
+    if ((bits & 0x7fffffffu) == 0u) return 0x80000000u;
     return (bits & 0x80000000u) != 0u ? ~bits : bits | 0x80000000u;
 }
 
@@ -139,13 +147,10 @@ void main() {
     if (pc.j == 4u) {
         indices[idx] = idx;
     }
-    Point p = input_points[pc.j == 4u ? idx : indices[idx]];
-    float value = p.t;
-    if (pc.j == 1u) value = p.x;
-    if (pc.j == 2u) value = p.y;
-    if (pc.j == 3u) value = p.z;
-    if (pc.j == 4u) value = p.i;
-    keys[idx] = int(sortable_float(value));
+    uint src = pc.j == 4u ? idx : indices[idx];
+    // Point is x, y, z, i, t. pc.j is 0 for t and 1 to 4 for x, y, z, i.
+    uint field = pc.j == 0u ? 4u : pc.j - 1u;
+    keys[idx] = int(sortable_bits(input_bits[src * 5u + field]));
 #endif
 
 #ifdef GATHER

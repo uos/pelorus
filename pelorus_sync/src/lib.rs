@@ -1391,7 +1391,8 @@ mod tests {
     #[test]
     fn vulkan_full_scan_sort_matches_cpu_sort() {
         // Negative and signed-zero values in every field, repeated timestamps
-        // that the later fields must order, and exact duplicates.
+        // that the later fields must order, NaN intensities of both signs, and
+        // exact duplicates.
         let mut points = dense_downsample_cloud();
         points.extend(adversarial_downsample_cloud());
         let n = points.len();
@@ -1400,6 +1401,9 @@ mod tests {
             if i % 11 == 0 {
                 point.x = -point.x;
                 point.intensity = -0.0;
+            }
+            if i % 13 == 0 {
+                point.intensity = if i % 26 == 0 { f32::NAN } else { -f32::NAN };
             }
         }
         points.extend_from_within(..n / 3);
@@ -1411,13 +1415,50 @@ mod tests {
         let (unsorted_downsample, none, _) =
             pelorus_vulkan::downsample_and_sort_points_vulkan(&stream, &points, 1, 1.0, false);
 
+        // NaN never compares equal, so points are compared by their bits.
+        let bits = |p: &PointXYZIT| [p.x, p.y, p.z, p.intensity, p.timestamp].map(f32::to_bits);
         assert!(none.is_none());
-        assert_eq!(downsampled, unsorted_downsample);
+        assert_eq!(
+            downsampled.iter().map(bits).collect::<Vec<_>>(),
+            unsorted_downsample.iter().map(bits).collect::<Vec<_>>()
+        );
         let sorted = sorted.expect("a Vulkan device sorts the full scan");
         assert_eq!(sorted.len(), expected.len());
         for (index, (actual, expected)) in sorted.iter().zip(&expected).enumerate() {
-            assert_eq!(actual, expected, "full scan differs from CPU at point {index}");
+            assert_eq!(
+                bits(actual),
+                bits(expected),
+                "full scan differs from CPU at point {index}"
+            );
         }
+    }
+
+    #[test]
+    fn compare_f32_is_a_total_order_that_matches_partial_cmp() {
+        let values = [
+            f32::NEG_INFINITY,
+            -1.5,
+            -f32::MIN_POSITIVE,
+            -0.0,
+            0.0,
+            f32::MIN_POSITIVE,
+            2.0,
+            f32::INFINITY,
+        ];
+        for &a in &values {
+            for &b in &values {
+                assert_eq!(Some(compare_f32(a, b)), a.partial_cmp(&b), "{a} vs {b}");
+            }
+        }
+        use ::core::cmp::Ordering::{Greater, Less};
+        assert_eq!(compare_f32(f32::NAN, f32::INFINITY), Greater);
+        assert_eq!(compare_f32(-f32::NAN, f32::NEG_INFINITY), Less);
+        let mut sorted = [f32::NAN, 1.0, -f32::NAN, -1.0, 0.0];
+        sorted.sort_unstable_by(|a, b| compare_f32(*a, *b));
+        assert_eq!(
+            sorted.map(f32::to_bits),
+            [-f32::NAN, -1.0, 0.0, 1.0, f32::NAN].map(f32::to_bits)
+        );
     }
 
     #[cfg(feature = "metal")]
@@ -1611,9 +1652,26 @@ impl DownsampleBuffers {
     }
 }
 
+/// A u32 that orders like the f32 under `partial_cmp`, with -0 equal to +0.
+/// NaN gets a fixed place, positive NaN after +inf and negative NaN before
+/// -inf. The GPU backends sort with the same key, so their order matches the
+/// CPU even for NaN.
+#[inline]
+fn sortable_f32(value: f32) -> u32 {
+    if value == 0.0 {
+        return 0x8000_0000;
+    }
+    let bits = value.to_bits();
+    if bits & 0x8000_0000 != 0 {
+        !bits
+    } else {
+        bits | 0x8000_0000
+    }
+}
+
 #[inline]
 fn compare_f32(a: f32, b: f32) -> ::core::cmp::Ordering {
-    a.partial_cmp(&b).unwrap_or(::core::cmp::Ordering::Equal)
+    sortable_f32(a).cmp(&sortable_f32(b))
 }
 
 #[inline]

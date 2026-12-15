@@ -395,12 +395,22 @@ bool evict_less(MRCell a, MRCell b) {
 }
 // Eviction selection. A full sort ranks every cell of a level only to drop the
 // few that do not fit. Instead the cells are bucketed by the top 16 bits of
-// their age/support ratio in f32, which orders them like evict_less up to the
-// f32 rounding (about 2^-21 relative) and buckets are 2^-8 wide or wider. So
-// every cell that evict_less ranks among the evicted lies in the bucket the
-// eviction ends in or above, or in the bucket right below it. Only those
-// candidates are sorted with the exact comparison, and the result is the same
-// set and order as a full sort.
+// their age/support ratio in f32. The bit pattern of a non-negative f32 grows
+// with its value, so the buckets are ordered like evict_less, up to the f32
+// rounding of age, count and the division (about 2^-21 relative).
+//
+// Rounding can move a cell into the next bucket up or down. Buckets are 2^-8
+// wide or wider, so that only happens to a cell whose exact ratio lies within
+// the rounding of a bucket edge, and only across that one edge. Suppose a cell
+// that evict_less ranks among the evicted landed two or more buckets below B,
+// the bucket the eviction ends in. It then crossed the lower edge of its exact
+// bucket, so it sits at the bottom of that bucket. Every cell counted in B or
+// above has an exact ratio in the cell's exact bucket or higher, and in the
+// same bucket only after crossing its upper edge. All of them rank above the
+// cell, and they are at least as many as the evicted ones, which contradicts
+// the cell being evicted. So every evicted cell lies in B or above, or in the
+// bucket right below it. Only those candidates are sorted with the exact
+// comparison, and the result is the same set and order as a full sort.
 const uint EVICT_BUCKETS = 65536u;
 uint evict_bucket(MRCell c) {
   if (c.count == uint64_t(0))
