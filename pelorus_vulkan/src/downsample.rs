@@ -5,7 +5,7 @@ use crate::map::vk_buffer_handle;
 use crate::pipelines::{PushConstants, VulkanComputePipelines, build_pipelines};
 use crate::sorter::{
     VrdxSorter, VrdxSorterCreateInfo, VrdxSorterStorageRequirements, vrdxCmdSortKeyValue,
-    vrdxCreateSorter, vrdxGetSorterKeyValueStorageRequirements,
+    vrdxCmdSortKeyValueIndirect, vrdxCreateSorter, vrdxGetSorterKeyValueStorageRequirements,
 };
 use crate::stream::{Stream, StreamBackend};
 use ash::vk;
@@ -141,7 +141,7 @@ fn ensure_downsample_state(stream: &Stream, capacity: usize) {
 
     let query_pool_ci = vk::QueryPoolCreateInfo::default()
         .query_type(vk::QueryType::TIMESTAMP)
-        .query_count(12);
+        .query_count(QUERIES);
     let timestamp_pool = unsafe {
         context
             .device
@@ -183,8 +183,98 @@ pub struct VulkanDownsampleTimings {
     pub full_download_ms: f64,
 }
 
+/// Timestamp queries per downsampling, all written every time.
+const QUERIES: u32 = 14;
+
+/// Records sorting the points of binding 0 by time, then x, y, z and
+/// intensity, into binding 1, with the key of `pelorus_sync::compare_f32`:
+/// one stable radix pass per field, from the least significant. Uses the keys
+/// and indices buffers. With `count`, only the first that many points, read
+/// from the first u32 of that buffer on the device, are sorted out of `n`;
+/// the rest pass through in place.
+fn record_point_sort(
+    session: &mut ComputeCommandSession<'_>,
+    state: &VulkanDownsampleState,
+    buffers: &[vk::Buffer; 18],
+    n: u32,
+    count: Option<vk::Buffer>,
+) {
+    let mut params = PushConstants {
+        n,
+        ..PushConstants::default()
+    };
+    let keys = buffers[2];
+    let indices = buffers[3];
+    let sorter_scratch = vk_buffer_handle(&state.scratch.sorter_scratch);
+    for component in [4u32, 3, 2, 1, 0] {
+        params.j = component;
+        session.dispatch(
+            &state.compute,
+            state.compute.downsample_full_keys,
+            buffers,
+            &params,
+            n,
+        );
+        session.sort_barrier();
+        unsafe {
+            match count {
+                Some(count) => vrdxCmdSortKeyValueIndirect(
+                    session.command_buffer(),
+                    state.scratch.sorter,
+                    n,
+                    count,
+                    0,
+                    keys,
+                    0,
+                    indices,
+                    0,
+                    sorter_scratch,
+                    0,
+                    vk::QueryPool::null(),
+                    0,
+                ),
+                None => vrdxCmdSortKeyValue(
+                    session.command_buffer(),
+                    state.scratch.sorter,
+                    n,
+                    keys,
+                    0,
+                    indices,
+                    0,
+                    sorter_scratch,
+                    0,
+                    vk::QueryPool::null(),
+                    0,
+                ),
+            }
+        }
+        session.sort_barrier();
+    }
+    session.dispatch(
+        &state.compute,
+        state.compute.downsample_gather,
+        buffers,
+        &params,
+        n,
+    );
+    session.barrier();
+}
+
+/// The order of `pelorus_sync::compare_point_timestamp`, for the host fallback.
 fn compare_downsample_points(a: &PointXYZIT, b: &PointXYZIT) -> std::cmp::Ordering {
-    let compare = |lhs: f32, rhs: f32| lhs.partial_cmp(&rhs).unwrap_or(std::cmp::Ordering::Equal);
+    // pelorus_sync::sortable_f32: -0 equals +0, NaN has a fixed place.
+    let key = |value: f32| {
+        if value == 0.0 {
+            return 0x8000_0000;
+        }
+        let bits = value.to_bits();
+        if bits & 0x8000_0000 != 0 {
+            !bits
+        } else {
+            bits | 0x8000_0000
+        }
+    };
+    let compare = |lhs: f32, rhs: f32| key(lhs).cmp(&key(rhs));
     compare(a.timestamp, b.timestamp)
         .then_with(|| compare(a.x, b.x))
         .then_with(|| compare(a.y, b.y))
@@ -306,7 +396,7 @@ pub fn downsample_and_sort_points_vulkan(
             session.command_buffer(),
             state.timestamp_pool,
             0,
-            12,
+            QUERIES,
         );
     }
     session.write_timestamp(state.timestamp_pool, 0);
@@ -487,62 +577,41 @@ pub fn downsample_and_sort_points_vulkan(
     session.barrier();
     session.write_timestamp(state.timestamp_pool, 8);
 
-    // The medoids are done with selected, keys and indices: reuse them to sort
-    // the whole cloud.
+    // Sort the medoids by time on the device, as CUDA does, into selected,
+    // which the medoid kernel is done with. Only the unique count of them,
+    // which counter holds on the device; the slots after it are not downloaded.
+    let mut sort_buffers = all_buffers;
+    sort_buffers[0] = medoids_b;
+    sort_buffers[1] = selected_b;
+    session.write_timestamp(state.timestamp_pool, 12);
+    record_point_sort(
+        &mut session,
+        state,
+        &sort_buffers,
+        selected_size as u32,
+        Some(counter_b),
+    );
+    session.write_timestamp(state.timestamp_pool, 13);
+
+    // Then the whole cloud, into medoids, which is free again.
     let full_n = filtered_cloud.len();
+    session.write_timestamp(state.timestamp_pool, 10);
     if sort_full {
-        session.write_timestamp(state.timestamp_pool, 10);
-        let mut full = PushConstants {
-            n: full_n as u32,
-            ..PushConstants::default()
-        };
-        for component in [4u32, 3, 2, 1, 0] {
-            full.j = component;
-            session.dispatch(
-                &state.compute,
-                state.compute.downsample_full_keys,
-                &all_buffers,
-                &full,
-                full_n as u32,
-            );
-            session.sort_barrier();
-            unsafe {
-                vrdxCmdSortKeyValue(
-                    session.command_buffer(),
-                    state.scratch.sorter,
-                    full_n as u32,
-                    keys_b,
-                    0,
-                    indices_b,
-                    0,
-                    sorter_scratch,
-                    0,
-                    vk::QueryPool::null(),
-                    0,
-                );
-            }
-            session.sort_barrier();
-        }
-        session.dispatch(
-            &state.compute,
-            state.compute.downsample_gather,
-            &all_buffers,
-            &full,
-            full_n as u32,
-        );
-        session.barrier();
-        session.write_timestamp(state.timestamp_pool, 11);
+        sort_buffers[0] = input_b;
+        sort_buffers[1] = medoids_b;
+        record_point_sort(&mut session, state, &sort_buffers, full_n as u32, None);
     }
+    session.write_timestamp(state.timestamp_pool, 11);
     session.shader_to_transfer_barrier();
     if sort_full {
         session.copy_buffer(
-            selected_b,
+            medoids_b,
             vk_buffer_handle(&state.scratch.full_download),
             std::mem::size_of_val(filtered_cloud) as vk::DeviceSize,
         );
     }
     session.copy_buffer(
-        medoids_b,
+        selected_b,
         output_download_b,
         (selected_size * size_of::<PointXYZIT>()) as vk::DeviceSize,
     );
@@ -555,15 +624,12 @@ pub fn downsample_and_sort_points_vulkan(
     session.write_timestamp(state.timestamp_pool, 9);
     session.submit();
 
-    // Queries 10 and 11 are only written with sort_full; reading an unwritten
-    // query fails the whole read.
-    let mut timestamps = [0u64; 12];
-    let written = if sort_full { 12 } else { 10 };
+    let mut timestamps = [0u64; QUERIES as usize];
     let query_ok = unsafe {
         state.context.device.get_query_pool_results(
             state.timestamp_pool,
             0,
-            &mut timestamps[..written],
+            &mut timestamps,
             vk::QueryResultFlags::TYPE_64,
         )
     }
@@ -583,12 +649,8 @@ pub fn downsample_and_sort_points_vulkan(
 
     state.scratch.output_download.n = unique_count;
     let download_start = std::time::Instant::now();
-    let mut out: Vec<PointXYZIT> = state.scratch.output_download.download(stream);
+    let out: Vec<PointXYZIT> = state.scratch.output_download.download(stream);
     let download_ms = download_start.elapsed().as_secs_f64() * 1000.0;
-
-    let sort_start = std::time::Instant::now();
-    out.sort_unstable_by(compare_downsample_points);
-    let timestamp_sort_ms = sort_start.elapsed().as_secs_f64() * 1000.0;
 
     let full_start = std::time::Instant::now();
     let full = sort_full.then(|| {
@@ -609,19 +671,12 @@ pub fn downsample_and_sort_points_vulkan(
             run_starts_scan_ms: elapsed_query_ms(5, 6),
             unique_count_sync_ms,
             medoid_reduce_ms: elapsed_query_ms(7, 8),
-            timestamp_sort_ms,
-            // 8..9 spans the full sort too.
+            timestamp_sort_ms: elapsed_query_ms(12, 13),
+            // 8..9 spans both sorts too.
             download_ms: download_ms + elapsed_query_ms(8, 9)
-                - if sort_full {
-                    elapsed_query_ms(10, 11)
-                } else {
-                    0.0
-                },
-            full_sort_ms: if sort_full {
-                elapsed_query_ms(10, 11)
-            } else {
-                0.0
-            },
+                - elapsed_query_ms(12, 13)
+                - elapsed_query_ms(10, 11),
+            full_sort_ms: elapsed_query_ms(10, 11),
             full_download_ms: if sort_full { full_download_ms } else { 0.0 },
             ..Default::default()
         },

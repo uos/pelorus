@@ -48,4 +48,22 @@ unsafe extern "C" {
         query_pool: vk::QueryPool,
         query: u32,
     );
+    /// vrdxCmdSortKeyValue for the u32 count at `indirect_offset` of
+    /// `indirect_buffer`, at most `max_element_count`. The buffer needs
+    /// TRANSFER_SRC usage, and its write a barrier to compute shader reads.
+    pub(crate) fn vrdxCmdSortKeyValueIndirect(
+        command_buffer: vk::CommandBuffer,
+        sorter: VrdxSorter,
+        max_element_count: u32,
+        indirect_buffer: vk::Buffer,
+        indirect_offset: vk::DeviceSize,
+        keys_buffer: vk::Buffer,
+        keys_offset: vk::DeviceSize,
+        values_buffer: vk::Buffer,
+        values_offset: vk::DeviceSize,
+        storage_buffer: vk::Buffer,
+        storage_offset: vk::DeviceSize,
+        query_pool: vk::QueryPool,
+        query: u32,
+    );
 }

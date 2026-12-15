@@ -195,9 +195,20 @@ pub fn downsample_points_metal_impl(
     // produce — and that order comes from an atomic race, which made the whole
     // Metal backend nondeterministic run to run. Comparing the remaining
     // fields makes the result a function of the medoid *set* alone.
-    // `unwrap_or(Equal)` rather than `unwrap()` so a NaN coordinate sorts
-    // instead of panicking, again matching the CPU comparator.
-    let cmp = |x: f32, y: f32| x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal);
+    // The key of `pelorus_sync::sortable_f32`, so -0 equals +0 and NaN has a
+    // fixed place, again matching the CPU comparator.
+    let key = |value: f32| -> u32 {
+        if value == 0.0 {
+            return 0x8000_0000;
+        }
+        let bits = value.to_bits();
+        if bits & 0x8000_0000 != 0 {
+            !bits
+        } else {
+            bits | 0x8000_0000
+        }
+    };
+    let cmp = |x: f32, y: f32| key(x).cmp(&key(y));
     out.sort_unstable_by(|a, b| {
         cmp(a.timestamp, b.timestamp)
             .then_with(|| cmp(a.x, b.x))

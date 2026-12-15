@@ -1385,6 +1385,28 @@ mod tests {
         assert_same_bits(&actual, &expected, "Vulkan");
     }
 
+    /// Infinite timestamps pass filter_point. The device sorts the medoids
+    /// together with the slots past the unique count, whose sentinel must still
+    /// sort after them. A medoid carries its voxel's earliest time, so whole
+    /// voxels are made infinite, at x of both signs.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn vulkan_medoid_order_matches_cpu_with_infinite_timestamps() {
+        let mut points = dense_downsample_cloud();
+        // dense_downsample_cloud lists one point of every voxel per sample.
+        for (i, point) in points.iter_mut().enumerate() {
+            match (i % 4096) % 7 {
+                0 => point.timestamp = f32::INFINITY,
+                3 => point.timestamp = f32::NEG_INFINITY,
+                _ => {}
+            }
+        }
+        let expected = cpu_downsample_reference(&points);
+        let stream = pelorus_vulkan::Stream::new();
+        let (actual, _) = pelorus_vulkan::downsample_points_vulkan(&stream, &points, 1, 1.0);
+        assert_same_bits(&actual, &expected, "Vulkan");
+    }
+
     #[cfg(feature = "cuda")]
     #[test]
     fn cuda_downsample_matches_cpu_for_rounding_sensitive_medoid() {
