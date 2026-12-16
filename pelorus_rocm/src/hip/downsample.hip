@@ -121,6 +121,13 @@ struct DownsampleScratch {
     uint32_t *num_unique = nullptr;
     uint32_t *timestamp_keys = nullptr;
     uint32_t *timestamp_keys_alt = nullptr;
+    // The point order the sorts permute, so a pass moves an index and not a
+    // whole point.
+    uint32_t *order = nullptr;
+    uint32_t *order_alt = nullptr;
+    // Keys of two components at once, the more significant in the high bits.
+    uint64_t *pair_keys = nullptr;
+    uint64_t *pair_keys_alt = nullptr;
     Point *host_input = nullptr;
     Point *host_output = nullptr;
     // Pinned, so its readback is a queued copy rather than a blocking one.
@@ -183,6 +190,10 @@ void free_scratch() {
     free_device(g_scratch.num_unique);
     free_device(g_scratch.timestamp_keys);
     free_device(g_scratch.timestamp_keys_alt);
+    free_device(g_scratch.order);
+    free_device(g_scratch.order_alt);
+    free_device(g_scratch.pair_keys);
+    free_device(g_scratch.pair_keys_alt);
     free_host(g_scratch.host_input);
     free_host(g_scratch.host_output);
     free_host(g_scratch.host_unique);
@@ -214,6 +225,10 @@ void ensure_capacity(size_t n) {
     alloc_device(g_scratch.run_starts, new_capacity);
     alloc_device(g_scratch.timestamp_keys, new_capacity);
     alloc_device(g_scratch.timestamp_keys_alt, new_capacity);
+    alloc_device(g_scratch.order, new_capacity);
+    alloc_device(g_scratch.order_alt, new_capacity);
+    alloc_device(g_scratch.pair_keys, new_capacity);
+    alloc_device(g_scratch.pair_keys_alt, new_capacity);
     alloc_device(g_scratch.num_unique, 1);
     alloc_host(g_scratch.host_input, new_capacity);
     alloc_host(g_scratch.host_output, new_capacity);
@@ -227,8 +242,8 @@ void ensure_temp_storage(uint32_t n) {
     size_t max_temp_bytes = 0;
 
     (void)hipcub::DeviceRadixSort::SortPairs(nullptr, temp_bytes, g_scratch.keys,
-                                    g_scratch.keys_alt, g_scratch.selected,
-                                    g_scratch.selected_alt, n);
+                                    g_scratch.keys_alt, g_scratch.order,
+                                    g_scratch.order_alt, n);
     max_temp_bytes = std::max(max_temp_bytes, temp_bytes);
 
     temp_bytes = 0;
@@ -247,8 +262,14 @@ void ensure_temp_storage(uint32_t n) {
     (void)hipcub::DeviceRadixSort::SortPairs(nullptr, temp_bytes,
                                     g_scratch.timestamp_keys,
                                     g_scratch.timestamp_keys_alt,
-                                    g_scratch.medoids, g_scratch.medoids_alt,
-                                    n);
+                                    g_scratch.order, g_scratch.order_alt, n);
+    max_temp_bytes = std::max(max_temp_bytes, temp_bytes);
+
+    temp_bytes = 0;
+    (void)hipcub::DeviceRadixSort::SortPairs(nullptr, temp_bytes,
+                                    g_scratch.pair_keys,
+                                    g_scratch.pair_keys_alt,
+                                    g_scratch.order, g_scratch.order_alt, n);
     max_temp_bytes = std::max(max_temp_bytes, temp_bytes);
 
     if (g_scratch.cub_temp_bytes < max_temp_bytes) {
@@ -323,33 +344,100 @@ __global__ void select_downsample_points_kernel(
     selected[tid] = input[src_idx];
 }
 
+__global__ void iota_kernel(uint32_t n, uint32_t *__restrict__ order) {
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid < n) {
+        order[tid] = tid;
+    }
+}
+
+__global__ void gather_points_kernel(const Point *__restrict__ points,
+                                     const uint32_t *__restrict__ order,
+                                     uint32_t n, Point *__restrict__ out) {
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid < n) {
+        out[tid] = points[order[tid]];
+    }
+}
+
+// The voxel keys of the points in `order`.
 __global__ void build_voxel_keys_kernel(const Point *__restrict__ points,
+                                        const uint32_t *__restrict__ order,
                                         uint32_t n, float voxel_size,
                                         int32_t *__restrict__ keys) {
     const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= n) {
         return;
     }
-    keys[tid] = downsample_hash(points[tid], voxel_size);
+    keys[tid] = downsample_hash(points[order[tid]], voxel_size);
 }
 
-__global__ void build_component_keys_kernel(
-    const Point *__restrict__ points, uint32_t n, PointComponent component,
-    bool numeric_order, uint32_t *__restrict__ keys) {
-    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (tid >= n) {
-        return;
-    }
+__device__ __forceinline__ uint32_t component_key(const Point &point,
+                                                  PointComponent component,
+                                                  bool numeric_order) {
+    const uint32_t bits = point_component_bits(point, component);
+    // Numeric order matches pelorus_sync::compare_f32. Otherwise it matches
+    // pelorus_sync::keyed_point_sort_key, which orders secondary fields by
+    // their raw f32 bit patterns.
+    return numeric_order ? ordered_float_key(bits) : bits;
+}
 
-    const uint32_t bits = point_component_bits(points[tid], component);
-    if (numeric_order) {
-        // Match pelorus_sync::compare_f32.
-        keys[tid] = ordered_float_key(bits);
-    } else {
-        // Match pelorus_sync::keyed_point_sort_key, which orders secondary fields by
-        // their raw f32 bit patterns.
-        keys[tid] = bits;
+// The keys of one component of the points in `order`.
+__global__ void build_component_keys_kernel(
+    const Point *__restrict__ points, const uint32_t *__restrict__ order,
+    uint32_t n, PointComponent component, bool numeric_order,
+    uint32_t *__restrict__ keys) {
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid < n) {
+        keys[tid] = component_key(points[order[tid]], component, numeric_order);
     }
+}
+
+// The keys of two components of the points in `order`, `high` the more
+// significant.
+__global__ void build_pair_keys_kernel(
+    const Point *__restrict__ points, const uint32_t *__restrict__ order,
+    uint32_t n, PointComponent high, PointComponent low, bool numeric_order,
+    uint64_t *__restrict__ keys) {
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid < n) {
+        const Point &point = points[order[tid]];
+        keys[tid] = uint64_t(component_key(point, high, numeric_order)) << 32 |
+                    component_key(point, low, numeric_order);
+    }
+}
+
+uint32_t grid_dim(uint32_t n);
+
+// Stably sorts the order of `n` points by (timestamp, x, y, z, intensity) in
+// three passes over (z, intensity), (x, y) and the timestamp. Returns the
+// buffer holding the order, one of order and order_alt.
+uint32_t *sort_order_by_components(hipStream_t stream, const Point *points,
+                                   uint32_t n, bool numeric_order) {
+    constexpr PointComponent pairs[][2] = {
+        {PointComponent::Z, PointComponent::Intensity},
+        {PointComponent::X, PointComponent::Y}};
+    uint32_t *order = g_scratch.order;
+    uint32_t *order_alt = g_scratch.order_alt;
+    iota_kernel<<<grid_dim(n), THREADS, 0, stream>>>(n, order);
+    for (const auto &pair : pairs) {
+        build_pair_keys_kernel<<<grid_dim(n), THREADS, 0, stream>>>(
+            points, order, n, pair[0], pair[1], numeric_order,
+            g_scratch.pair_keys);
+        size_t temp_bytes = g_scratch.cub_temp_bytes;
+        (void)hipcub::DeviceRadixSort::SortPairs(
+            g_scratch.cub_temp, temp_bytes, g_scratch.pair_keys,
+            g_scratch.pair_keys_alt, order, order_alt, n, 0, 64, stream);
+        std::swap(order, order_alt);
+    }
+    build_component_keys_kernel<<<grid_dim(n), THREADS, 0, stream>>>(
+        points, order, n, PointComponent::Timestamp, numeric_order,
+        g_scratch.timestamp_keys);
+    size_t temp_bytes = g_scratch.cub_temp_bytes;
+    (void)hipcub::DeviceRadixSort::SortPairs(
+        g_scratch.cub_temp, temp_bytes, g_scratch.timestamp_keys,
+        g_scratch.timestamp_keys_alt, order, order_alt, n, 0, 32, stream);
+    return order_alt;
 }
 
 __device__ __forceinline__ bool point_lexicographically_less(
@@ -526,32 +614,23 @@ uint32_t downsample_points_impl(void *stream, const Point *points_cpu,
         // intensity_bits). CUB radix sort is stable, so sorting the secondary
         // fields from least to most significant before the voxel hash exactly
         // reproduces that lexicographic order.
-        constexpr PointComponent components[] = {
-            PointComponent::Intensity, PointComponent::Z, PointComponent::Y,
-            PointComponent::X, PointComponent::Timestamp};
-        Point *src = g_scratch.selected;
-        Point *dst = g_scratch.selected_alt;
-        for (PointComponent component : components) {
-            build_component_keys_kernel<<<grid_dim(selected_size), THREADS, 0,
-                                          hip_stream>>>(
-                src, selected_size, component, false,
-                g_scratch.timestamp_keys);
-            temp_bytes = g_scratch.cub_temp_bytes;
-            (void)hipcub::DeviceRadixSort::SortPairs(
-                g_scratch.cub_temp, temp_bytes, g_scratch.timestamp_keys,
-                g_scratch.timestamp_keys_alt, src, dst, selected_size, 0, 32,
-                hip_stream);
-            std::swap(src, dst);
-        }
-
+        uint32_t *order = sort_order_by_components(
+            hip_stream, g_scratch.selected, selected_size, false);
+        uint32_t *voxel_order =
+            order == g_scratch.order ? g_scratch.order_alt : g_scratch.order;
         build_voxel_keys_kernel<<<grid_dim(selected_size), THREADS, 0,
                                   hip_stream>>>(
-            src, selected_size, voxel_size, g_scratch.keys);
+            g_scratch.selected, order, selected_size, voxel_size,
+            g_scratch.keys);
         temp_bytes = g_scratch.cub_temp_bytes;
         (void)hipcub::DeviceRadixSort::SortPairs(
             g_scratch.cub_temp, temp_bytes, g_scratch.keys, g_scratch.keys_alt,
-            src, dst, selected_size, 0, 32, hip_stream);
-        sorted_points = dst;
+            order, voxel_order, selected_size, 0, 32, hip_stream);
+        gather_points_kernel<<<grid_dim(selected_size), THREADS, 0,
+                               hip_stream>>>(g_scratch.selected, voxel_order,
+                                             selected_size,
+                                             g_scratch.selected_alt);
+        sorted_points = g_scratch.selected_alt;
     });
 
     stage_timers.measure(DownsampleStage::RunLengthEncode, hip_stream, [&]() {
@@ -604,24 +683,13 @@ uint32_t downsample_points_impl(void *stream, const Point *points_cpu,
     stage_timers.measure(DownsampleStage::TimestampSort, hip_stream, [&]() {
         // Match compare_point_timestamp:
         // (timestamp, x, y, z, intensity), all in numeric f32 order.
-        constexpr PointComponent components[] = {
-            PointComponent::Intensity, PointComponent::Z, PointComponent::Y,
-            PointComponent::X, PointComponent::Timestamp};
-        Point *src = g_scratch.medoids;
-        Point *dst = g_scratch.medoids_alt;
-        for (PointComponent component : components) {
-            build_component_keys_kernel<<<grid_dim(unique_count), THREADS, 0,
-                                          hip_stream>>>(
-                src, unique_count, component, true,
-                g_scratch.timestamp_keys);
-            temp_bytes = g_scratch.cub_temp_bytes;
-            (void)hipcub::DeviceRadixSort::SortPairs(
-                g_scratch.cub_temp, temp_bytes, g_scratch.timestamp_keys,
-                g_scratch.timestamp_keys_alt, src, dst, unique_count, 0, 32,
-                hip_stream);
-            std::swap(src, dst);
-        }
-        ordered_medoids = src;
+        uint32_t *order = sort_order_by_components(
+            hip_stream, g_scratch.medoids, unique_count, true);
+        gather_points_kernel<<<grid_dim(unique_count), THREADS, 0,
+                               hip_stream>>>(g_scratch.medoids, order,
+                                             unique_count,
+                                             g_scratch.medoids_alt);
+        ordered_medoids = g_scratch.medoids_alt;
     });
 
     // The full scan sorted by time with the same five passes, from the
@@ -630,23 +698,12 @@ uint32_t downsample_points_impl(void *stream, const Point *points_cpu,
     if (full_out != nullptr) {
         Point *full_sorted = nullptr;
         stage_timers.measure(DownsampleStage::FullSort, hip_stream, [&]() {
-            constexpr PointComponent components[] = {
-                PointComponent::Intensity, PointComponent::Z, PointComponent::Y,
-                PointComponent::X, PointComponent::Timestamp};
-            Point *src = g_scratch.input;
-            Point *dst = g_scratch.selected;
-            for (PointComponent component : components) {
-                build_component_keys_kernel<<<grid_dim(cloud_size), THREADS, 0,
-                                              hip_stream>>>(
-                    src, cloud_size, component, true, g_scratch.timestamp_keys);
-                temp_bytes = g_scratch.cub_temp_bytes;
-                (void)hipcub::DeviceRadixSort::SortPairs(
-                    g_scratch.cub_temp, temp_bytes, g_scratch.timestamp_keys,
-                    g_scratch.timestamp_keys_alt, src, dst, cloud_size, 0, 32,
-                    hip_stream);
-                std::swap(src, dst);
-            }
-            full_sorted = src;
+            uint32_t *order = sort_order_by_components(
+                hip_stream, g_scratch.input, cloud_size, true);
+            gather_points_kernel<<<grid_dim(cloud_size), THREADS, 0,
+                                   hip_stream>>>(g_scratch.input, order,
+                                                 cloud_size, g_scratch.selected);
+            full_sorted = g_scratch.selected;
         });
         stage_timers.measure(DownsampleStage::FullDownload, hip_stream, [&]() {
             HIP_CHECK(hipMemcpyAsync(g_scratch.host_full, full_sorted,

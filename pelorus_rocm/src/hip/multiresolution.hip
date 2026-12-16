@@ -84,7 +84,9 @@ struct MissWork {
 struct Level {
   Cell *cells;
   Fit *fits;
-  int *table;
+  // Hash table slots hold a cell's key in xyz next to its index in w, so a
+  // probe reads one slot and not the cell. An index of -1 marks an empty slot.
+  int4 *table;
   uint32_t n, table_n;
   float resolution;
   MissSlot *miss;
@@ -95,7 +97,7 @@ struct Storage {
   // carried over from the previous version instead of being recomputed.
   Buffer<Cell> cells, cells_next;
   Buffer<Fit> fits, fits_next;
-  Buffer<int> table, table_next;
+  Buffer<int4> table, table_next;
   Buffer<unsigned char> dirty;
   Buffer<MissSlot> miss;
   uint32_t n = 0, budget = 0, table_n = 0, miss_n = 0;
@@ -113,6 +115,8 @@ struct State {
   Buffer<unsigned char> flags;
   Buffer<MissWork> work;
   Buffer<uint32_t> counters;
+  // The cells the fit refresh refits, and their count.
+  Buffer<uint32_t> refit, refit_count;
   Buffer<EvictKey> evict;
   // Histogram of the eviction buckets and the selected bucket.
   Buffer<uint32_t> evict_hist, evict_bucket;
@@ -193,11 +197,11 @@ __device__ uint32_t hash(int3 k) {
 __device__ int lookup(Level l, int3 key) {
   uint32_t slot = hash(key) & (l.table_n - 1);
   for (uint32_t i = 0; i < l.table_n; ++i) {
-    int index = l.table[slot];
-    if (index < 0)
+    int4 entry = l.table[slot];
+    if (entry.w < 0)
       return -1;
-    if (equal(l.cells[index].key, key))
-      return index;
+    if (entry.x == key.x && entry.y == key.y && entry.z == key.z)
+      return entry.w;
     slot = (slot + 1) & (l.table_n - 1);
   }
   return -1;
@@ -206,9 +210,14 @@ __global__ void index_cells(Level l) {
   uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= l.n)
     return;
-  uint32_t slot = hash(l.cells[i].key) & (l.table_n - 1);
-  while (atomicCAS(l.table + slot, -1, int(i)) != -1)
+  int3 key = l.cells[i].key;
+  uint32_t slot = hash(key) & (l.table_n - 1);
+  while (atomicCAS(&l.table[slot].w, -1, int(i)) != -1)
     slot = (slot + 1) & (l.table_n - 1);
+  // Lookups run in later kernels, so the key may follow the claimed index.
+  l.table[slot].x = key.x;
+  l.table[slot].y = key.y;
+  l.table[slot].z = key.z;
 }
 __device__ void pool(Dist &a, const Dist &b) {
   if (!b.count)
@@ -342,10 +351,14 @@ __global__ void combine(const Cell *in, uint32_t n, Cell *out, bool temporal,
   }
   out[i] = c;
 }
-// Stable merge of two key-sorted runs: at equal keys the cells of `a` come
-// first. Each cell finds its output slot by binary search in the other run.
-__global__ void merge_cells(const Cell *a, uint32_t na, const Cell *b,
-                            uint32_t nb, Cell *out) {
+// Merges the key-sorted cells of the map `a` with the key-sorted cells `b` of
+// a scan, both without repeated keys, and updates the map cell of a key in
+// both with the scan's cell. Each cell finds its output slot by binary search
+// in the other run. A scan cell that updated a map cell leaves an empty cell
+// with its key in its slot, so the output is the stable merge with equal keys
+// combined in place, and the compaction drops the empty cells.
+__global__ void merge_update_cells(const Cell *a, uint32_t na, const Cell *b,
+                                   uint32_t nb, Cell *out, float sensitivity) {
   uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= na + nb)
     return;
@@ -360,7 +373,10 @@ __global__ void merge_cells(const Cell *a, uint32_t na, const Cell *b,
       else
         hi = m;
     }
-    out[i + lo] = a[i];
+    Cell c = a[i];
+    if (lo < nb && equal(b[lo].key, k))
+      update(c.d, b[lo].d, sensitivity);
+    out[i + lo] = c;
   } else {
     // Cells of a with a smaller or equal key.
     uint32_t j = i - na;
@@ -373,7 +389,13 @@ __global__ void merge_cells(const Cell *a, uint32_t na, const Cell *b,
       else
         hi = m;
     }
-    out[j + lo] = b[j];
+    if (lo && equal(a[lo - 1].key, k)) {
+      Cell c{};
+      c.key = k;
+      out[j + lo] = c;
+    } else {
+      out[j + lo] = b[j];
+    }
   }
 }
 // The fields eviction ranks by, so it sorts 32 instead of 80 bytes per cell.
@@ -579,22 +601,33 @@ __global__ void mark_dirty(const Cell *changed, uint32_t n, Level next,
           dirty[j] = 1;
       }
 }
-// Carries unchanged fits over from the previous level version and refits the
-// rest. Gives the same fits as refitting every cell of the new version.
-__global__ void refresh_fits(Level prev, Level next, const unsigned char *dirty,
-                             float base) {
+// Pass 1 of the fit refresh: carries unchanged fits over from the previous
+// level version and lists the cells to refit. Pass 2 refits them in a kernel
+// where all threads take the same path. Together they give the same fits as
+// refitting every cell of the new version.
+__global__ void carry_fits(Level prev, Level next, const unsigned char *dirty,
+                           uint32_t *refit, uint32_t *refit_n) {
   uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= next.n)
     return;
-  int3 key = next.cells[i].key;
   if (!dirty[i]) {
-    int j = lookup(prev, key);
+    int j = lookup(prev, next.cells[i].key);
     if (j >= 0) {
       next.fits[i] = prev.fits[j];
       return;
     }
   }
-  next.fits[i] = neighborhood(next, key, base);
+  refit[atomicAdd(refit_n, 1u)] = i;
+}
+// Pass 2 of the fit refresh, launched for every cell. The count stays on the
+// device, so the host does not wait for pass 1.
+__global__ void refit_cells(Level next, const uint32_t *refit,
+                            const uint32_t *refit_n, float base) {
+  uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= *refit_n)
+    return;
+  uint32_t c = refit[i];
+  next.fits[c] = neighborhood(next, next.cells[c].key, base);
 }
 // Neighborhood fits of absent cells do not change while the map is unchanged,
 // but the iterated correction queries them up to max_iter + 1 times per scan.
@@ -1759,6 +1792,7 @@ void init_multiresolution_impl(uint32_t capacity, float base,
   s.base = base;
   s.sensitivity = sensitivity;
   s.counters.reserve(1);
+  s.refit_count.reserve(1);
   s.selected.reserve(1);
   MR_CHECK(hipHostMalloc(&s.selected_host, sizeof(uint32_t)));
   for (int i = 0; i < 4; ++i) {
@@ -1775,7 +1809,7 @@ void init_multiresolution_impl(uint32_t capacity, float base,
       l.table_n *= 2;
     l.table.reserve(l.table_n);
     l.table_next.reserve(l.table_n);
-    MR_CHECK(hipMemset(l.table.p, 255, size_t(l.table_n) * sizeof(int)));
+    MR_CHECK(hipMemset(l.table.p, 255, size_t(l.table_n) * sizeof(int4)));
     // State 0 belongs to version 0, which is never current: all slots empty.
     l.miss_n = l.table_n;
     l.miss.reserve(l.miss_n);
@@ -1817,15 +1851,15 @@ void add_multiresolution_impl(hipStream_t stream, Point *points, uint32_t n,
     s.scratch.reserve(total);
     s.merged.reserve(total);
 
-    // Both inputs are already key-sorted. Stable merge keeps the old map
-    // before this scan at equal keys.
+    // Both inputs are key-sorted, so one pass merges and updates them.
     if (total)
-      merge_cells<<<blocks(total), 256, 0, stream>>>(
-          l.cells.p, l.n, s.batches.p, batches, s.scratch.p);
-    combine<<<blocks(total), 256, 0, stream>>>(s.scratch.p, total, s.merged.p,
-                                               true, s.sensitivity);
+      merge_update_cells<<<blocks(total), 256, 0, stream>>>(
+          l.cells.p, l.n, s.batches.p, batches, s.merged.p, s.sensitivity);
+    // The surviving cells go straight to the next level. Evictions compact
+    // them once more into scratch, which then becomes the next level.
+    l.cells_next.reserve(total);
     uint32_t count =
-        select_if(stream, s.merged.p, s.scratch.p, total, ValidCell{});
+        select_if(stream, s.merged.p, l.cells_next.p, total, ValidCell{});
     uint32_t excess = count > l.budget ? count - l.budget : 0;
     uint32_t n_next = count - excess;
     if (excess) {
@@ -1835,10 +1869,10 @@ void add_multiresolution_impl(hipStream_t stream, Point *points, uint32_t n,
       s.evict.reserve(count);
       s.evicted.reserve(count);
       s.evicted_cells.reserve(excess);
-      rank_eviction_candidates(stream, s.scratch.p, count, excess, scan);
+      rank_eviction_candidates(stream, l.cells_next.p, count, excess, scan);
       MR_CHECK(hipMemsetAsync(s.evicted.p, 0, count, stream));
       flag_evicted<<<blocks(excess), 256, 0, stream>>>(
-          s.evict.p, excess, s.scratch.p, s.evicted.p, s.evicted_cells.p);
+          s.evict.p, excess, l.cells_next.p, s.evicted.p, s.evicted_cells.p);
       if (i == 1 && mr::intensity != nullptr) {
         // Evicted cells free their images.
         std::vector<Cell> gone(excess);
@@ -1850,15 +1884,12 @@ void add_multiresolution_impl(hipStream_t stream, Point *points, uint32_t n,
           if (c.image >= 0)
             s.freed.push_back(c.image);
       }
-      compact_flagged_if(stream, s.scratch.p, s.evicted.p, l.cells_next.p,
+      compact_flagged_if(stream, l.cells_next.p, s.evicted.p, s.scratch.p,
                          count, NotFlagged{}, n_next);
-    } else {
-      MR_CHECK(hipMemcpyAsync(l.cells_next.p, s.scratch.p,
-                               n_next * sizeof(Cell), hipMemcpyDeviceToDevice,
-                               stream));
+      l.cells_next.swap(s.scratch);
     }
     Level prev = view(i), next = view_next(i, n_next);
-    MR_CHECK(hipMemsetAsync(next.table, 255, next.table_n * sizeof(int),
+    MR_CHECK(hipMemsetAsync(next.table, 255, next.table_n * sizeof(int4),
                              stream));
     if (n_next)
       index_cells<<<blocks(n_next), 256, 0, stream>>>(next);
@@ -1870,9 +1901,14 @@ void add_multiresolution_impl(hipStream_t stream, Point *points, uint32_t n,
     if (excess && n_next)
       mark_dirty<<<blocks(excess), 256, 0, stream>>>(s.evicted_cells.p, excess, next,
                                                      l.dirty.p);
-    if (n_next)
-      refresh_fits<<<blocks(n_next), 256, 0, stream>>>(prev, next, l.dirty.p,
-                                                       s.base);
+    if (n_next) {
+      s.refit.reserve(n_next);
+      MR_CHECK(hipMemsetAsync(s.refit_count.p, 0, sizeof(uint32_t), stream));
+      carry_fits<<<blocks(n_next), 256, 0, stream>>>(
+          prev, next, l.dirty.p, s.refit.p, s.refit_count.p);
+      refit_cells<<<blocks(n_next), 256, 0, stream>>>(next, s.refit.p,
+                                                      s.refit_count.p, s.base);
+    }
     l.cells.swap(l.cells_next);
     l.fits.swap(l.fits_next);
     l.table.swap(l.table_next);
