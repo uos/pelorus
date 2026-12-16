@@ -1,6 +1,7 @@
 # yaml-language-server: $schema=https://raw.githubusercontent.com/SchemaStore/schemastore/refs/heads/master/src/schemas/json/github-workflow.json
 # Docs Workflow for Pelorus. The schema is used until there is one for Forgejo.
-# The site is deployed to https://pelorus.steado.tech/docs/ and redeployed for tagged releases and for pushes to main that touch docs/ or this workflow.
+# Pushes to main that touch docs/ or this workflow build the site as a check.
+# Release tags and manual runs deploy it to https://pelorus.steado.tech/docs/, so the site matches the published version.
 # ci.yml builds the docs as a check on every push that changes more than docs/.
 
 name: Docs
@@ -32,6 +33,7 @@ jobs:
           cargo run -p pelorus_docs
           cd docs && uvx zensical build --clean
       - name: Deploy to pelorus.steado.tech/docs
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         env:
           WEB_DEPLOY_KEY: ${{ secrets.WEB_DEPLOY_KEY }}
         run: |
