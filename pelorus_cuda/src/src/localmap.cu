@@ -3,6 +3,7 @@
 // The map update, LRU ranking, and plane-selection stages mirror the Metal and
 // Vulkan backends while using CUB for sorting and scans.
 
+#include <core/cuda_wait.cuh>
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -925,7 +926,7 @@ void init_map_impl(cudaStream_t stream, uint32_t capacity, float voxel_size,
 
     // Init hashmap
     hashmap_init_kernel<<<grid_dim(table_cap), 256, 0, stream>>>(s->table_keys, table_cap);
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(pelorus_wait_stream(stream));
 }
 
 void add_to_map_impl(cudaStream_t stream, Point* points, uint32_t n_points, Pose pose, uint32_t scan_id) {
@@ -1049,7 +1050,7 @@ void add_to_map_impl(cudaStream_t stream, Point* points, uint32_t n_points, Pose
         s->d_lru_mapping, s->dist_cap, lru_less, stream);
 
     if (s->trace_map_debug && ((scan_number % 100u) == 0u)) {
-        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(pelorus_wait_stream(stream));
         uint32_t unique = 0;
         uint32_t add_cursor = 0;
         uint32_t lru_cursor = 0;
@@ -1111,7 +1112,7 @@ uint32_t planes_impl(cudaStream_t stream, Point* cloud, uint32_t cloud_size,
         out_buff, s->scratch_plane_flags, s->scratch_compacted_planes,
         s->d_selected_planes, cloud_size, stream);
 
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(pelorus_wait_stream(stream));
 
     uint32_t selected = 0;
     CUDA_CHECK(cudaMemcpy(&selected, s->d_selected_planes, sizeof(selected),
@@ -1120,7 +1121,7 @@ uint32_t planes_impl(cudaStream_t stream, Point* cloud, uint32_t cloud_size,
         CUDA_CHECK(cudaMemcpyAsync(out_buff, s->scratch_compacted_planes,
                                    selected * sizeof(PointNormal),
                                    cudaMemcpyDeviceToDevice, stream));
-        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(pelorus_wait_stream(stream));
     }
 
     return selected;

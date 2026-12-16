@@ -1,4 +1,5 @@
 #define CUB_WRAPPED_NAMESPACE pelorus_multires_cccl
+#include <core/cuda_wait.cuh>
 #include <algorithm>
 #include <cassert>
 #include <climits>
@@ -108,7 +109,7 @@ struct State {
   uint32_t capacity;
   // Map version for the miss caches, advanced after every map update.
   uint32_t version = 1;
-  Buffer<Sample> samples, valid_samples;
+  Buffer<Sample> samples;
   Buffer<Cell> batches, parents, scratch, merged;
   Buffer<PointNormal> planes;
   Buffer<unsigned char> flags;
@@ -141,13 +142,15 @@ struct CellLess {
     return less(a.key, b.key);
   }
 };
+// Invalid samples sort after all valid ones, so the valid ones need no
+// compaction before the sort. A stable sort leaves them in the order a sort of
+// the compacted samples gives.
 struct SampleLess {
   __host__ __device__ bool operator()(const Sample &a, const Sample &b) const {
-    return less(a.key, b.key);
+    if (a.valid != b.valid)
+      return a.valid;
+    return a.valid && less(a.key, b.key);
   }
-};
-struct ValidSample {
-  __host__ __device__ bool operator()(const Sample &a) const { return a.valid; }
 };
 struct ValidCell {
   __host__ __device__ bool operator()(const Cell &a) const {
@@ -284,12 +287,13 @@ __global__ void scan_cells(const Sample *s, uint32_t n, uint32_t scan,
   Cell cell{};
   cell.key = s[i].key;
   cell.image = -1;
-  if (i && equal(s[i - 1].key, s[i].key)) {
+  // Invalid samples, sorted last, make no cell (count 0).
+  if (!s[i].valid || (i && equal(s[i - 1].key, s[i].key))) {
     out[i] = cell;
     return;
   }
   uint32_t end = i + 1;
-  while (end < n && equal(s[i].key, s[end].key))
+  while (end < n && s[end].valid && equal(s[i].key, s[end].key))
     ++end;
   cell.d.count = end - i;
   cell.d.scan = scan;
@@ -694,7 +698,7 @@ static uint32_t selected_count(cudaStream_t stream) {
   auto &s = *state;
   MR_CHECK(cudaMemcpyAsync(s.selected_host, s.selected.p, sizeof(uint32_t),
                            cudaMemcpyDeviceToHost, stream));
-  MR_CHECK(cudaStreamSynchronize(stream));
+  MR_CHECK(pelorus_wait_stream(stream));
   return *s.selected_host;
 }
 // Order-preserving compaction of the items `op` keeps. Returns their count.
@@ -721,6 +725,23 @@ static uint32_t select_flagged_if(cudaStream_t stream, In in, Flags flags,
                                         n, op, stream);
   });
   return selected_count(stream);
+}
+// select_flagged_if without reading the count back, for a count known ahead.
+// Builds with PELORUS_CUDA_SYNC_CHECKS read it back and check it.
+template <class In, class Flags, class Out, class Op>
+static void compact_flagged_if(cudaStream_t stream, In in, Flags flags, Out out,
+                               uint32_t n, Op op, uint32_t expected) {
+  if (!n)
+    return;
+  uint32_t *selected = state->selected.p;
+  cub_call([&](void *temp, size_t &bytes) {
+    return cub::DeviceSelect::FlaggedIf(temp, bytes, in, flags, out, selected,
+                                        n, op, stream);
+  });
+#ifdef PELORUS_CUDA_SYNC_CHECKS
+  assert(selected_count(stream) == expected);
+#endif
+  (void)expected;
 }
 // Stable in-place sort by `less`.
 template <class T, class Less>
@@ -1695,20 +1716,18 @@ void add_multiresolution_impl(cudaStream_t stream, Point *points, uint32_t n,
   auto &s = *state;
 
   s.samples.reserve(n);
-  s.valid_samples.reserve(n);
   s.scratch.reserve(n);
   s.batches.reserve(n);
   s.parents.reserve(n);
   transform_samples<<<blocks(n), 256, 0, stream>>>(points, n, pose,
                                                    s.base * .5f, s.samples.p);
-  n = select_if(stream, s.samples.p, s.valid_samples.p, n, ValidSample{});
-  if (!n)
-    return;
-  stable_sort(stream, s.valid_samples.p, n, SampleLess{});
-  scan_cells<<<blocks(n), 256, 0, stream>>>(s.valid_samples.p, n, scan,
-                                            s.scratch.p);
+  stable_sort(stream, s.samples.p, n, SampleLess{});
+  scan_cells<<<blocks(n), 256, 0, stream>>>(s.samples.p, n, scan, s.scratch.p);
   uint32_t batches =
       select_if(stream, s.scratch.p, s.batches.p, n, ValidCell{});
+  // No cells means no valid samples. The map stays as it is.
+  if (!batches)
+    return;
   for (int i = 0; i < 4; ++i) {
     if (i) {
       parent_keys<<<blocks(batches), 256, 0, stream>>>(s.batches.p, batches);
@@ -1730,8 +1749,11 @@ void add_multiresolution_impl(cudaStream_t stream, Point *points, uint32_t n,
           l.cells.p, l.n, s.batches.p, batches, s.scratch.p);
     combine<<<blocks(total), 256, 0, stream>>>(s.scratch.p, total, s.merged.p,
                                                true, s.sensitivity);
+    // The surviving cells go straight to the next level. Evictions compact
+    // them once more into scratch, which then becomes the next level.
+    l.cells_next.reserve(total);
     uint32_t count =
-        select_if(stream, s.merged.p, s.scratch.p, total, ValidCell{});
+        select_if(stream, s.merged.p, l.cells_next.p, total, ValidCell{});
     uint32_t excess = count > l.budget ? count - l.budget : 0;
     uint32_t n_next = count - excess;
     if (excess) {
@@ -1741,31 +1763,26 @@ void add_multiresolution_impl(cudaStream_t stream, Point *points, uint32_t n,
       s.evict.reserve(count);
       s.evicted.reserve(count);
       s.evicted_cells.reserve(excess);
-      evict_keys<<<blocks(count), 256, 0, stream>>>(s.scratch.p, count, scan,
-                                                    s.evict.p);
+      evict_keys<<<blocks(count), 256, 0, stream>>>(l.cells_next.p, count,
+                                                    scan, s.evict.p);
       stable_sort(stream, s.evict.p, count, EvictKeyLess{});
       MR_CHECK(cudaMemsetAsync(s.evicted.p, 0, count, stream));
       flag_evicted<<<blocks(excess), 256, 0, stream>>>(
-          s.evict.p, excess, s.scratch.p, s.evicted.p, s.evicted_cells.p);
+          s.evict.p, excess, l.cells_next.p, s.evicted.p, s.evicted_cells.p);
       if (i == 1 && mr::intensity != nullptr) {
         // Evicted cells free their images.
         std::vector<Cell> gone(excess);
         MR_CHECK(cudaMemcpyAsync(gone.data(), s.evicted_cells.p,
                                  excess * sizeof(Cell), cudaMemcpyDeviceToHost,
                                  stream));
-        MR_CHECK(cudaStreamSynchronize(stream));
+        MR_CHECK(pelorus_wait_stream(stream));
         for (auto &c : gone)
           if (c.image >= 0)
             s.freed.push_back(c.image);
       }
-      uint32_t kept = select_flagged_if(stream, s.scratch.p, s.evicted.p,
-                                        l.cells_next.p, count, NotFlagged{});
-      assert(kept == n_next);
-      (void)kept;
-    } else {
-      MR_CHECK(cudaMemcpyAsync(l.cells_next.p, s.scratch.p,
-                               n_next * sizeof(Cell), cudaMemcpyDeviceToDevice,
-                               stream));
+      compact_flagged_if(stream, l.cells_next.p, s.evicted.p, s.scratch.p,
+                         count, NotFlagged{}, n_next);
+      l.cells_next.swap(s.scratch);
     }
     Level prev = view(i), next = view_next(i, n_next);
     MR_CHECK(cudaMemsetAsync(next.table, 255, next.table_n * sizeof(int),
@@ -1789,7 +1806,7 @@ void add_multiresolution_impl(cudaStream_t stream, Point *points, uint32_t n,
     l.n = n_next;
   }
   MR_CHECK(cudaGetLastError());
-  MR_CHECK(cudaStreamSynchronize(stream));
+  MR_CHECK(pelorus_wait_stream(stream));
   // The map changed, so cached fits of absent cells are stale.
   ++s.version;
 }
@@ -1910,13 +1927,13 @@ static uint32_t read_counted(cudaStream_t stream, const uint32_t *count,
   if (guess)
     MR_CHECK(cudaMemcpyAsync(host.p, items, guess * sizeof(T),
                              cudaMemcpyDeviceToHost, stream));
-  MR_CHECK(cudaStreamSynchronize(stream));
+  MR_CHECK(pelorus_wait_stream(stream));
   uint32_t n = *t.count_host.p;
   if (n > guess) {
     MR_CHECK(cudaMemcpyAsync(host.p + guess, items + guess,
                              (n - guess) * sizeof(T), cudaMemcpyDeviceToHost,
                              stream));
-    MR_CHECK(cudaStreamSynchronize(stream));
+    MR_CHECK(pelorus_wait_stream(stream));
   }
   hint = n + n / 4 + 64;
   uint32_t written = n < capacity ? n : capacity;
@@ -1950,7 +1967,7 @@ uint32_t intensity_scan_impl(cudaStream_t stream, Point *out,
   if (n) {
     MR_CHECK(cudaMemcpyAsync(out, t.points.p, size_t(n) * sizeof(Point),
                              cudaMemcpyDeviceToHost, stream));
-    MR_CHECK(cudaStreamSynchronize(stream));
+    MR_CHECK(pelorus_wait_stream(stream));
   }
   return t.n_points;
 }
@@ -2087,7 +2104,7 @@ uint32_t intensity_take_views_impl(cudaStream_t stream, IntensityView *out,
   t.n_views = 0;
   if (!n)
     return 0;
-  MR_CHECK(cudaStreamSynchronize(stream));
+  MR_CHECK(pelorus_wait_stream(stream));
   uint32_t written = n < capacity ? n : capacity;
   memcpy(out, t.views_host.p, written * sizeof(IntensityView));
   return n;
@@ -2132,7 +2149,7 @@ void intensity_rows_impl(cudaStream_t stream, uint32_t n, Pose pose,
       t.pixel_size, weight, huber, t.rows.p);
   MR_CHECK(cudaMemcpyAsync(t.rows_host.p, t.rows.p, n * sizeof(IntensityRow),
                            cudaMemcpyDeviceToHost, stream));
-  MR_CHECK(cudaStreamSynchronize(stream));
+  MR_CHECK(pelorus_wait_stream(stream));
   memcpy(out, t.rows_host.p, n * sizeof(IntensityRow));
 }
 void intensity_cleanup_impl() {

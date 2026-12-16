@@ -1,3 +1,4 @@
+#include <core/cuda_wait.cuh>
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -117,6 +118,8 @@ struct DownsampleScratch {
     uint32_t *timestamp_keys_alt = nullptr;
     Point *host_input = nullptr;
     Point *host_output = nullptr;
+    // Pinned, so its readback is a queued copy rather than a blocking one.
+    uint32_t *host_unique = nullptr;
     void *cub_temp = nullptr;
     size_t cub_temp_bytes = 0;
     size_t capacity = 0;
@@ -174,6 +177,7 @@ void free_scratch() {
     free_device(g_scratch.timestamp_keys_alt);
     free_host(g_scratch.host_input);
     free_host(g_scratch.host_output);
+    free_host(g_scratch.host_unique);
     free_device(g_scratch.cub_temp);
     g_scratch.cub_temp_bytes = 0;
     g_scratch.capacity = 0;
@@ -203,6 +207,7 @@ void ensure_capacity(size_t n) {
     alloc_device(g_scratch.num_unique, 1);
     alloc_host(g_scratch.host_input, new_capacity);
     alloc_host(g_scratch.host_output, new_capacity);
+    alloc_host(g_scratch.host_unique, 1);
     g_scratch.capacity = new_capacity;
     g_scratch.host_capacity = new_capacity;
 }
@@ -546,12 +551,12 @@ uint32_t downsample_points_impl(void *stream, const Point *points_cpu,
                                       cuda_stream);
     });
 
-    uint32_t unique_count = 0;
     const auto unique_sync_start = std::chrono::steady_clock::now();
-    CUDA_CHECK(cudaMemcpyAsync(&unique_count, g_scratch.num_unique,
+    CUDA_CHECK(cudaMemcpyAsync(g_scratch.host_unique, g_scratch.num_unique,
                                sizeof(uint32_t), cudaMemcpyDeviceToHost,
                                cuda_stream));
-    CUDA_CHECK(cudaStreamSynchronize(cuda_stream));
+    CUDA_CHECK(pelorus_wait_stream(cuda_stream));
+    uint32_t unique_count = *g_scratch.host_unique;
     timings.unique_count_sync_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
                                                   unique_sync_start)
@@ -602,7 +607,7 @@ uint32_t downsample_points_impl(void *stream, const Point *points_cpu,
         CUDA_CHECK(cudaMemcpyAsync(g_scratch.host_output, ordered_medoids,
                                    unique_count * sizeof(Point),
                                    cudaMemcpyDeviceToHost, cuda_stream));
-        CUDA_CHECK(cudaStreamSynchronize(cuda_stream));
+        CUDA_CHECK(pelorus_wait_stream(cuda_stream));
         std::memcpy(out_points, g_scratch.host_output, unique_count * sizeof(Point));
         timings.download_ms = std::chrono::duration<double, std::milli>(
                                   std::chrono::steady_clock::now() - download_start)
@@ -613,7 +618,7 @@ uint32_t downsample_points_impl(void *stream, const Point *points_cpu,
                                        unique_count * sizeof(Point),
                                        cudaMemcpyDeviceToDevice, cuda_stream));
         }
-        CUDA_CHECK(cudaStreamSynchronize(cuda_stream));
+        CUDA_CHECK(pelorus_wait_stream(cuda_stream));
         timings.download_ms = 0.0;
     }
 

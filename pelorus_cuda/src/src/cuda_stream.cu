@@ -1,3 +1,4 @@
+#include <core/cuda_wait.cuh>
 #include <core/cuda_driver.cuh>
 #include <core/cuda_stream.cuh>
 
@@ -35,7 +36,7 @@ cudaStream_t CudaStream::handle() const { return m_stream; }
 CudaContextPtr CudaStream::context() const { return m_ctx; }
 
 void CudaStream::synchronize() {
-  RM_CUDA_CHECK(cudaStreamSynchronize(m_stream));
+  RM_CUDA_CHECK(pelorus_wait_stream(m_stream));
 }
 
 } // namespace rmagine

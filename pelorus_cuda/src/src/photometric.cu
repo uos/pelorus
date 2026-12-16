@@ -6,6 +6,7 @@
 // normalization, which add in any order. build.rs compiles this file without
 // fused multiply-add, and the arc tangent is the libm (musl) algorithm, so the
 // image normalization matches the CPU bit for bit.
+#include <core/cuda_wait.cuh>
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -553,7 +554,7 @@ bool normalize_impl(void *stream, const Point *points, uint32_t n, const uint32_
     PM_CHECK(cudaGetLastError());
     PM_CHECK(cudaMemcpyAsync(g_pm.host_out, g_pm.out, size_t(n) * sizeof(float),
                              cudaMemcpyDeviceToHost, s));
-    PM_CHECK(cudaStreamSynchronize(s));
+    PM_CHECK(pelorus_wait_stream(s));
     std::memcpy(out, g_pm.host_out, size_t(n) * sizeof(float));
     return true;
 }

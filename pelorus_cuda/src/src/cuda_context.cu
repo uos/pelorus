@@ -1,3 +1,4 @@
+#include <mutex>
 #include <core/cuda_context.cuh>
 #include <core/cuda_driver.cuh>
 #include <cstring>
@@ -50,10 +51,21 @@ CudaContext::CudaContext(int device_id) {
   if (driver.init(0) != CUDA_SUCCESS)
     throw std::runtime_error("failed to initialize CUDA driver");
 
+  // By default CUDA waits for the GPU by spinning a CPU core for the whole
+  // wait. Blocking sync sleeps until the GPU signals, which keeps the CPU free
+  // while work is offloaded. Runtime calls can also run on the device's
+  // primary context, so it gets the same flag.
+  static std::once_flag primary_blocking_sync;
+  std::call_once(primary_blocking_sync, [device_id] {
+    if (cudaSetDevice(device_id) == cudaSuccess)
+      (void)cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
+  });
 #if CUDA_VERSION >= 13000
-  const auto result = driver.context_create(&m_context, nullptr, 0, device_id);
+  const auto result = driver.context_create(
+      &m_context, nullptr, CU_CTX_SCHED_BLOCKING_SYNC, device_id);
 #else
-  const auto result = driver.context_create(&m_context, 0, device_id);
+  const auto result =
+      driver.context_create(&m_context, CU_CTX_SCHED_BLOCKING_SYNC, device_id);
 #endif
   if (result != CUDA_SUCCESS)
     throw std::runtime_error("failed to create CUDA context");
