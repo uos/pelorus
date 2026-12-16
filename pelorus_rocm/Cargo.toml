@@ -1,0 +1,40 @@
+[package]
+name = "pelorus_rocm"
+description = "ROCm (HIP) Accelerated Components for Pelorus Odometry on AMD GPUs."
+edition.workspace = true
+include.workspace = true
+keywords.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+version.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+nalgebra = { workspace = true, optional = true }
+ros_pointcloud2 = { workspace = true, optional = true }
+pelorus_core = { workspace = true, features = ["std"], optional = true }
+pelorus_localmap = { workspace = true, features = ["std"], optional = true }
+log = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
+rustc-hash = { workspace = true, optional = true }
+
+[build-dependencies]
+bindgen.workspace = true
+walkdir.workspace = true
+rayon = { workspace = true, optional = true }
+
+[features]
+default = ["rayon"]
+rayon = ["dep:rayon"]
+rocm_available = [
+    "dep:libc",
+    "dep:log",
+    "dep:nalgebra",
+    "dep:pelorus_core",
+    "dep:pelorus_localmap",
+    "dep:ros_pointcloud2",
+    "dep:rustc-hash",
+]
+rocm_enable = []

@@ -9,6 +9,7 @@ const _: () = assert!(
         && cfg!(any(
             feature = "threads",
             feature = "cuda",
+            feature = "rocm",
             feature = "metal",
             feature = "vulkan",
             feature = "webgpu"
@@ -26,7 +27,7 @@ use ros_pointcloud2::prelude::*;
 pub mod backend;
 pub mod lidar_only;
 pub use backend::ActiveBackend;
-#[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+#[cfg(device_backend)]
 pub mod device_intensity;
 pub mod eqf;
 pub mod imu;

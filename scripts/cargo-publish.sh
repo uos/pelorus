@@ -31,6 +31,7 @@ PACKAGES=(
     "pelorus_cuda"
     "pelorus_metal"
     "pelorus_vulkan"
+    "pelorus_rocm"
     "pelorus_sync"
     "pelorus_wgpu"
     "pelorus_reg"

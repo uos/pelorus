@@ -8,8 +8,9 @@ use pelorus::{Handle, ImuMeasurement, Odometry as RsOdometry, Pcloud2Field, RawP
 #[cfg(any(
     all(feature = "cuda", feature = "metal"),
     all(feature = "metal", feature = "vulkan"),
+    all(feature = "metal", feature = "rocm"),
 ))]
-compile_error!("Metal cannot be combined with CUDA or Vulkan");
+compile_error!("Metal cannot be combined with CUDA, Vulkan or ROCm");
 
 #[allow(non_camel_case_types)]
 #[repr(C)]

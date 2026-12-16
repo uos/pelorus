@@ -3239,13 +3239,7 @@ fn lio_with_ready_signal(
             #[cfg(feature = "processing-time-export")]
             let latency_started = latency_file.as_ref().map(|_| scan.received_at);
             let LioScan {
-                #[cfg(any(
-                    feature = "mt_pubsub",
-                    all(
-                        feature = "rerun",
-                        any(feature = "cuda", feature = "metal", feature = "vulkan")
-                    )
-                ))]
+                #[cfg(any(feature = "mt_pubsub", all(feature = "rerun", device_backend)))]
                 scan_id,
                 cloud_header,
                 odom_time,
@@ -3267,7 +3261,7 @@ fn lio_with_ready_signal(
             let init_guess_lidar = origin.to_world(&init_guess_lidar);
             let config = core.config();
             let cloud_for_reg = core.registered_cloud();
-            #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+            #[cfg(device_backend)]
             let active_backend = core.active_backend();
             let orig_frame = cloud_header.frame_id.clone();
             let orig_time = cloud_header.stamp;
@@ -3607,11 +3601,15 @@ fn lio_with_ready_signal(
 
                         out
                     }
-                    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+                    #[cfg(device_backend)]
                     (None, gpu_cloud) => {
                         let buff = match (gpu_cloud, &active_backend) {
                             #[cfg(feature = "cuda")]
                             (LocatedBufferView::Cuda { buffer }, ActiveBackend::Cuda(stream)) => {
+                                buffer.into_cloud(stream)
+                            }
+                            #[cfg(feature = "rocm")]
+                            (LocatedBufferView::Rocm { buffer }, ActiveBackend::Rocm(stream)) => {
                                 buffer.into_cloud(stream)
                             }
                             #[cfg(feature = "metal")]
@@ -3889,6 +3887,8 @@ fn lio_with_ready_signal(
                         ActiveBackend::Cpu => None,
                         #[cfg(feature = "cuda")]
                         ActiveBackend::Cuda(_) => Some(pelorus_cuda::get_map_with_recency()),
+                        #[cfg(feature = "rocm")]
+                        ActiveBackend::Rocm(_) => Some(pelorus_rocm::get_map_with_recency()),
                         #[cfg(feature = "metal")]
                         ActiveBackend::Metal(_) => Some(pelorus_metal::get_map_with_recency()),
                         #[cfg(feature = "vulkan")]
@@ -4862,7 +4862,17 @@ fn set_backend_from_runtime(
         ActiveBackend::Cuda(_) => (
             cpu_backend_label(config),
             Some("CUDA".to_string()),
-            pelorus_cuda::get_cuda_metadata().map(|m| format_cuda_metadata_details(&m)),
+            pelorus_cuda::get_cuda_metadata().map(|m| {
+                format_runtime_details(m.runtime_version, m.driver_version, &m.device_name)
+            }),
+        ),
+        #[cfg(feature = "rocm")]
+        ActiveBackend::Rocm(_) => (
+            cpu_backend_label(config),
+            Some("ROCm".to_string()),
+            pelorus_rocm::get_rocm_metadata().map(|m| {
+                format_runtime_details(m.runtime_version, m.driver_version, &m.device_name)
+            }),
         ),
         #[cfg(feature = "metal")]
         ActiveBackend::Metal(_) => (
@@ -4886,6 +4896,8 @@ fn log_active_backend(config: &LioConfig, active_backend: &ActiveBackend) {
         ActiveBackend::Cpu => "CPU",
         #[cfg(feature = "cuda")]
         ActiveBackend::Cuda(_) => "CUDA",
+        #[cfg(feature = "rocm")]
+        ActiveBackend::Rocm(_) => "ROCm",
         #[cfg(feature = "metal")]
         ActiveBackend::Metal(_) => "Metal",
         #[cfg(feature = "vulkan")]
@@ -4898,23 +4910,22 @@ fn log_active_backend(config: &LioConfig, active_backend: &ActiveBackend) {
     info!("Backend: {active} (compiled backends: {compiled})");
 }
 
-#[cfg(feature = "cuda")]
-fn format_cuda_metadata_details(metadata: &pelorus_cuda::CudaMetadata) -> String {
-    let primary = metadata
-        .runtime_version
-        .or(metadata.driver_version)
-        .map(|v| v.to_string())
-        .unwrap_or_else(|| "unknown".to_string());
-
-    let maybe_driver_suffix = match (metadata.runtime_version, metadata.driver_version) {
-        (Some(runtime), Some(driver)) if runtime != driver => format!(" (driver {})", driver),
+/// The runtime version, the driver version when it differs, and the device
+/// name of a CUDA or ROCm device.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+fn format_runtime_details<V: core::fmt::Display + PartialEq>(
+    runtime_version: Option<V>,
+    driver_version: Option<V>,
+    device_name: &str,
+) -> String {
+    let driver_suffix = match (&runtime_version, &driver_version) {
+        (Some(runtime), Some(driver)) if runtime != driver => format!(" (driver {driver})"),
         _ => String::new(),
     };
-
-    format!(
-        "v{}{} - {}",
-        primary, maybe_driver_suffix, metadata.device_name
-    )
+    let primary = runtime_version
+        .or(driver_version)
+        .map_or_else(|| "unknown".to_string(), |v| v.to_string());
+    format!("v{primary}{driver_suffix} - {device_name}")
 }
 
 #[cfg(feature = "vulkan")]

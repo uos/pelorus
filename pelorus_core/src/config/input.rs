@@ -715,6 +715,8 @@ named!(name_computebackend, ComputeBackend, {
     V3 => ComputeBackend::Metal,
     #[serde(rename = "cpu")]
     V4 => ComputeBackend::Cpu,
+    #[serde(rename = "rocm")]
+    V5 => ComputeBackend::Rocm,
 });
 
 named!(name_preprocessingbackend, PreprocessingBackend, {

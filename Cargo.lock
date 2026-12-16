@@ -5301,6 +5301,7 @@ dependencies = [
  "pelorus_metal",
  "pelorus_protocol",
  "pelorus_reg",
+ "pelorus_rocm",
  "pelorus_sync",
  "pelorus_syncio",
  "pelorus_tui",
@@ -5497,6 +5498,7 @@ dependencies = [
  "pelorus_cuda",
  "pelorus_localmap",
  "pelorus_metal",
+ "pelorus_rocm",
  "pelorus_sync",
  "pelorus_vulkan",
  "pelorus_wgpu",
@@ -5504,6 +5506,22 @@ dependencies = [
  "ros_pointcloud2",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "pelorus_rocm"
+version = "0.3.0"
+dependencies = [
+ "bindgen 0.73.2",
+ "libc",
+ "log",
+ "nalgebra 0.35.0",
+ "pelorus_core",
+ "pelorus_localmap",
+ "rayon",
+ "ros_pointcloud2",
+ "rustc-hash 2.1.3",
+ "walkdir",
 ]
 
 [[package]]
@@ -5540,6 +5558,7 @@ dependencies = [
  "pelorus_core",
  "pelorus_cuda",
  "pelorus_metal",
+ "pelorus_rocm",
  "pelorus_vulkan",
  "rayon",
  "ros_pointcloud2",

@@ -142,7 +142,7 @@ impl Pipeline {
     pub fn release_gpu_buffers(&mut self) {
         let mut map = self.map.lock_ignoring_poison();
         map.planes_gpu_buffer = None;
-        #[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+        #[cfg(device_backend)]
         {
             map.device_intensity = None;
         }

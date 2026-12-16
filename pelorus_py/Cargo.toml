@@ -33,6 +33,8 @@ rayon = ["pelorus/rayon"]
 downsample = ["pelorus/downsample"]
 gpu = ["cuda", "vulkan"]
 cuda = ["pelorus/cuda"]
+# AMD GPUs through HIP, needs ROCm to build, see docs/docs/install.md.
+rocm = ["pelorus/rocm"]
 metal = ["pelorus/metal"]
 vulkan = ["pelorus/vulkan"]
 no-imu-sync = ["pelorus/no-imu-sync"]

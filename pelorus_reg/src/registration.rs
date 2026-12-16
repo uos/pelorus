@@ -25,12 +25,16 @@ use ros_pointcloud2::prelude::*;
 use pelorus_cuda::CudaBuffer;
 #[cfg(feature = "metal")]
 use pelorus_metal::MetalBuffer;
+#[cfg(feature = "rocm")]
+use pelorus_rocm::RocmBuffer;
 #[cfg(feature = "vulkan")]
 use pelorus_vulkan::VulkanBuffer;
 
 pub enum GpuPlanesBuffer {
     #[cfg(feature = "cuda")]
     Cuda(CudaBuffer),
+    #[cfg(feature = "rocm")]
+    Rocm(RocmBuffer),
     #[cfg(feature = "metal")]
     Metal(MetalBuffer),
     #[cfg(feature = "vulkan")]
@@ -99,7 +103,7 @@ pub struct RegistrationState {
     /// Normalized full scan of the current registration, reused across scans.
     normalized_scan: pelorus_localmap::NormalizedScan,
     /// Intensity images of the device map, when a device holds the map.
-    #[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+    #[cfg(device_backend)]
     pub device_intensity: Option<crate::device_intensity::DeviceIntensity>,
     /// Where the intensity images live when WebGPU accelerates the CPU map.
     #[cfg(feature = "webgpu")]
@@ -190,6 +194,12 @@ impl RegistrationState {
                     anyhow::bail!("CUDA backend requires CUDA buffer");
                 }
             }
+            #[cfg(feature = "rocm")]
+            ActiveBackend::Rocm(_) => {
+                if !matches!(cloud, LocatedBufferView::Rocm { .. }) {
+                    anyhow::bail!("ROCm backend requires ROCm buffer");
+                }
+            }
             #[cfg(feature = "metal")]
             ActiveBackend::Metal(_) => {
                 if !matches!(cloud, LocatedBufferView::Metal { .. }) {
@@ -216,6 +226,12 @@ impl RegistrationState {
             ActiveBackend::Cuda(_) => {
                 if !matches!(planes_gpu_buffer, Some(GpuPlanesBuffer::Cuda(_))) {
                     anyhow::bail!("CUDA backend: GPU planes buffer not allocated");
+                }
+            }
+            #[cfg(feature = "rocm")]
+            ActiveBackend::Rocm(_) => {
+                if !matches!(planes_gpu_buffer, Some(GpuPlanesBuffer::Rocm(_))) {
+                    anyhow::bail!("ROCm backend: GPU planes buffer not allocated");
                 }
             }
             #[cfg(feature = "metal")]
@@ -294,7 +310,7 @@ impl RegistrationState {
             intensity: None,
             preprocessing_backend,
             normalized_scan: Default::default(),
-            #[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+            #[cfg(device_backend)]
             device_intensity: None,
             #[cfg(feature = "webgpu")]
             webgpu_images: WebGpuImages::Unused,
@@ -504,6 +520,8 @@ impl RegistrationState {
             ActiveBackend::Cpu => {}
             #[cfg(feature = "cuda")]
             ActiveBackend::Cuda(_) => pelorus_cuda::cleanup_map(),
+            #[cfg(feature = "rocm")]
+            ActiveBackend::Rocm(_) => pelorus_rocm::cleanup_map(),
             #[cfg(feature = "metal")]
             ActiveBackend::Metal(_) => pelorus_metal::cleanup_map(),
             #[cfg(feature = "vulkan")]
@@ -768,7 +786,7 @@ impl RegistrationState {
         {
             self.webgpu_normalized = false;
         }
-        #[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+        #[cfg(device_backend)]
         if let Some(images) = &mut self.device_intensity {
             if on_backend {
                 images.load_scan(backend, points.unwrap_or(&[]), normalization);
@@ -904,6 +922,8 @@ impl RegistrationState {
             ActiveBackend::Cpu => self.map.is_empty(),
             #[cfg(feature = "cuda")]
             ActiveBackend::Cuda(_) => pelorus_cuda::get_map_size() == 0,
+            #[cfg(feature = "rocm")]
+            ActiveBackend::Rocm(_) => pelorus_rocm::get_map_size() == 0,
             #[cfg(feature = "metal")]
             ActiveBackend::Metal(_) => pelorus_metal::get_map_size() == 0,
             #[cfg(feature = "vulkan")]
@@ -937,6 +957,19 @@ impl RegistrationState {
                     // initial/map-only update visible before returning.
                     stream.sync();
                 }
+                #[cfg(feature = "rocm")]
+                ActiveBackend::Rocm(stream) => {
+                    let LocatedBufferView::Rocm { buffer } = cloud else {
+                        anyhow::bail!("ROCm backend requires ROCm buffer");
+                    };
+                    let transl = &imu_transform.translation.vector.into();
+                    let rot_quat: pelorus_rocm::Quaternion = imu_transform.rotation.into();
+                    pelorus_rocm::add_to_map(stream, buffer, transl, &rot_quat, scan_id);
+                    // add_to_map is asynchronous. The next registration starts by
+                    // reading the device-side map size on the host, so make the
+                    // initial/map-only update visible before returning.
+                    stream.sync();
+                }
                 #[cfg(feature = "metal")]
                 ActiveBackend::Metal(stream) => {
                     let LocatedBufferView::Metal { buffer } = cloud else {
@@ -956,7 +989,7 @@ impl RegistrationState {
                     pelorus_vulkan::add_to_map(stream, buffer, transl, &rot_quat, scan_id);
                 }
             }
-            #[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+            #[cfg(device_backend)]
             if let (Some(images), Some(points)) = (&mut self.device_intensity, full_cloud) {
                 images.integrate(backend, points, &imu_transform.cast(), scan_id);
             }
@@ -974,30 +1007,19 @@ impl RegistrationState {
                 eval_cb.write().start("ekf_correct").unwrap();
             }
 
-            // Allocate / grow buffers based on the active backend
+            if self.planes_cpu_buffer.capacity() < cloud.len() {
+                // `reserve` counts from `len`, not `capacity`. Passing the
+                // capacity-relative amount can leave the buffer with less than
+                // `cloud.len()` capacity, which the `set_len(cloud.len())` in the
+                // GPU branches below would then overrun.
+                let additional = cloud_len_alloc.saturating_sub(self.planes_cpu_buffer.len());
+                self.planes_cpu_buffer.reserve(additional);
+            }
+            // Allocate / grow the device buffers of the active backend.
             match backend {
-                ActiveBackend::Cpu => {
-                    if self.planes_cpu_buffer.capacity() < cloud.len() {
-                        // `reserve` counts from `len`, not `capacity`. Passing the
-                        // capacity-relative amount can leave the buffer with less than
-                        // `cloud.len()` capacity, which the `set_len(cloud.len())` in the
-                        // GPU branches below would then overrun.
-                        let additional =
-                            cloud_len_alloc.saturating_sub(self.planes_cpu_buffer.len());
-                        self.planes_cpu_buffer.reserve(additional);
-                    }
-                }
+                ActiveBackend::Cpu => {}
                 #[cfg(feature = "cuda")]
                 ActiveBackend::Cuda(stream) => {
-                    if self.planes_cpu_buffer.capacity() < cloud.len() {
-                        // `reserve` counts from `len`, not `capacity`. Passing the
-                        // capacity-relative amount can leave the buffer with less than
-                        // `cloud.len()` capacity, which the `set_len(cloud.len())` in the
-                        // GPU branches below would then overrun.
-                        let additional =
-                            cloud_len_alloc.saturating_sub(self.planes_cpu_buffer.len());
-                        self.planes_cpu_buffer.reserve(additional);
-                    }
                     let needs_alloc = match &self.planes_gpu_buffer {
                         Some(GpuPlanesBuffer::Cuda(buf)) => buf.n < cloud.len(),
                         _ => true,
@@ -1010,17 +1032,22 @@ impl RegistrationState {
                         )));
                     }
                 }
+                #[cfg(feature = "rocm")]
+                ActiveBackend::Rocm(stream) => {
+                    let needs_alloc = match &self.planes_gpu_buffer {
+                        Some(GpuPlanesBuffer::Rocm(buf)) => buf.n < cloud.len(),
+                        _ => true,
+                    };
+                    if needs_alloc {
+                        self.planes_gpu_buffer = Some(GpuPlanesBuffer::Rocm(RocmBuffer::new(
+                            stream,
+                            std::mem::size_of::<PointXYZINormal>(),
+                            cloud_len_alloc,
+                        )));
+                    }
+                }
                 #[cfg(feature = "metal")]
                 ActiveBackend::Metal(stream) => {
-                    if self.planes_cpu_buffer.capacity() < cloud.len() {
-                        // `reserve` counts from `len`, not `capacity`. Passing the
-                        // capacity-relative amount can leave the buffer with less than
-                        // `cloud.len()` capacity, which the `set_len(cloud.len())` in the
-                        // GPU branches below would then overrun.
-                        let additional =
-                            cloud_len_alloc.saturating_sub(self.planes_cpu_buffer.len());
-                        self.planes_cpu_buffer.reserve(additional);
-                    }
                     let needs_alloc = match &self.planes_gpu_buffer {
                         Some(GpuPlanesBuffer::Metal(buf)) => buf.n < cloud.len(),
                         _ => true,
@@ -1035,15 +1062,6 @@ impl RegistrationState {
                 }
                 #[cfg(feature = "vulkan")]
                 ActiveBackend::Vulkan(stream) => {
-                    if self.planes_cpu_buffer.capacity() < cloud.len() {
-                        // `reserve` counts from `len`, not `capacity`. Passing the
-                        // capacity-relative amount can leave the buffer with less than
-                        // `cloud.len()` capacity, which the `set_len(cloud.len())` in the
-                        // GPU branches below would then overrun.
-                        let additional =
-                            cloud_len_alloc.saturating_sub(self.planes_cpu_buffer.len());
-                        self.planes_cpu_buffer.reserve(additional);
-                    }
                     if self.planes_vulkan_download_buffer.capacity() < cloud.len() {
                         let additional = cloud_len_alloc
                             .saturating_sub(self.planes_vulkan_download_buffer.len());
@@ -1082,7 +1100,7 @@ impl RegistrationState {
             let intensity_enabled = self.intensity.is_some();
             // With a device map, the images live on the device. The filter
             // awaits this callback before the map changes.
-            #[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+            #[cfg(device_backend)]
             let device_images = self
                 .device_intensity
                 .as_mut()
@@ -1095,7 +1113,7 @@ impl RegistrationState {
             #[cfg(feature = "rayon")]
             let execution_planner = Arc::clone(&self.execution_planner);
 
-            #[cfg(not(any(feature = "cuda", feature = "metal", feature = "vulkan")))]
+            #[cfg(not(device_backend))]
             let _ = planes_gpu_buffer_ptr;
 
             let eval_cb_inner = eval_cb.clone();
@@ -1228,6 +1246,8 @@ impl RegistrationState {
                         ActiveBackend::Cpu => None,
                         #[cfg(feature = "cuda")]
                         ActiveBackend::Cuda(_) => pelorus_cuda::try_get_gpu_timings(),
+                        #[cfg(feature = "rocm")]
+                        ActiveBackend::Rocm(_) => pelorus_rocm::try_get_gpu_timings(),
                         #[cfg(feature = "metal")]
                         ActiveBackend::Metal(_) => pelorus_metal::try_get_gpu_timings(),
                         #[cfg(feature = "vulkan")]
@@ -1402,6 +1422,64 @@ impl RegistrationState {
                                 },
                                 &pelorus_cuda::Pose {
                                     position: pelorus_cuda::Vector3::new(
+                                        ekf_state.offset_t_l_i.x,
+                                        ekf_state.offset_t_l_i.y,
+                                        ekf_state.offset_t_l_i.z,
+                                    ),
+                                    orientation: offset_q,
+                                },
+                                planes_buf,
+                                planes_gpu,
+                            );
+                            eval_actual.add_external_measurement(
+                                "ekf_correct/model/planes/kernel_compact",
+                                timings.kernel_compact_ms,
+                            );
+                            eval_actual.add_external_measurement(
+                                "ekf_correct/model/planes/download",
+                                timings.download_ms,
+                            );
+                            planes_buf
+                        }
+                        #[cfg(feature = "rocm")]
+                        ActiveBackend::Rocm(stream) => {
+                            let planes_buf = unsafe { &mut *planes_cpu_buffer_ptr };
+                            planes_buf.clear();
+                            unsafe { planes_buf.set_len(cloud.len()) };
+                            let planes_gpu = match unsafe { &mut *planes_gpu_buffer_ptr } {
+                                Some(GpuPlanesBuffer::Rocm(buf)) => buf,
+                                _ => {
+                                    *valid = false;
+                                    *num_measurements = 0;
+                                    return;
+                                }
+                            };
+                            let LocatedBufferView::Rocm { buffer } = cloud else {
+                                *valid = false;
+                                *num_measurements = 0;
+                                return;
+                            };
+                            let pose_q: pelorus_rocm::Quaternion =
+                                (*ekf_state.pose().rotation().quaternion()).into();
+                            let offset_q: pelorus_rocm::Quaternion =
+                                (*ekf_state.offset_r_l_i.quaternion()).into();
+                            let pose_t = ekf_state
+                                .pose()
+                                .matrix()
+                                .column(3)
+                                .fixed_rows::<3>(0)
+                                .into_owned();
+                            let timings = pelorus_rocm::planes_rocm(
+                                stream,
+                                buffer,
+                                &pelorus_rocm::Pose {
+                                    position: pelorus_rocm::Vector3::new(
+                                        pose_t.x, pose_t.y, pose_t.z,
+                                    ),
+                                    orientation: pose_q,
+                                },
+                                &pelorus_rocm::Pose {
+                                    position: pelorus_rocm::Vector3::new(
                                         ekf_state.offset_t_l_i.x,
                                         ekf_state.offset_t_l_i.y,
                                         ekf_state.offset_t_l_i.z,
@@ -1621,7 +1699,7 @@ impl RegistrationState {
                                 #[allow(unreachable_patterns)]
                                 _ => &[],
                             };
-                            #[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+                            #[cfg(device_backend)]
                             if let Some(images) = device_images {
                                 return unsafe { &mut *images }.sample(
                                     backend,
@@ -1651,11 +1729,11 @@ impl RegistrationState {
                             }
                             *h_x = grown;
                         }
-                        #[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+                        #[cfg(device_backend)]
                         let device_rows = device_images.map(|images| {
                             unsafe { &mut *images }.rows(backend, samples, &lidar_to_world)
                         });
-                        #[cfg(not(any(feature = "cuda", feature = "vulkan", feature = "metal")))]
+                        #[cfg(not(device_backend))]
                         let device_rows: Option<Vec<Option<PhotometricResidual>>> = None;
                         #[cfg(feature = "webgpu")]
                         let device_rows = device_rows.or(webgpu_rows);
@@ -1681,12 +1759,12 @@ impl RegistrationState {
                             *num_measurements += 1;
                         }
                         if iteration == 0 && scan_id.is_multiple_of(100) {
-                            #[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+                            #[cfg(device_backend)]
                             let image_count = device_images.map_or_else(
                                 || map.intensity_image_count(),
                                 |images| unsafe { &*images }.image_count(),
                             );
-                            #[cfg(not(any(feature = "cuda", feature = "vulkan", feature = "metal")))]
+                            #[cfg(not(device_backend))]
                             let image_count = map.intensity_image_count();
                             #[cfg(feature = "webgpu")]
                             let image_count = match webgpu_slot.as_deref() {
@@ -1755,6 +1833,21 @@ impl RegistrationState {
                 );
                 stream.sync();
             }
+            #[cfg(feature = "rocm")]
+            ActiveBackend::Rocm(stream) => {
+                let LocatedBufferView::Rocm { buffer } = cloud else {
+                    anyhow::bail!("ROCm backend requires ROCm buffer");
+                };
+                let rot_quat: pelorus_rocm::Quaternion = t_w_l.rotation.into();
+                pelorus_rocm::add_to_map(
+                    stream,
+                    buffer,
+                    &t_w_l.translation.vector.into(),
+                    &rot_quat,
+                    scan_id,
+                );
+                stream.sync();
+            }
             #[cfg(feature = "metal")]
             ActiveBackend::Metal(stream) => {
                 let LocatedBufferView::Metal { buffer } = cloud else {
@@ -1781,7 +1874,7 @@ impl RegistrationState {
                 pelorus_vulkan::add_to_map(stream, buffer, transl, &rot_quat, scan_id);
             }
         }
-        #[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+        #[cfg(device_backend)]
         if let (Some(images), Some(points)) = (&mut self.device_intensity, full_cloud) {
             images.integrate(backend, points, &t_w_l.cast(), scan_id);
         }

@@ -10,6 +10,8 @@ use pelorus_localmap::{IntensitySample, PhotometricResidual, ScanNormalization};
 pub enum DeviceIntensity {
     #[cfg(feature = "cuda")]
     Cuda(Box<pelorus_cuda::CudaIntensity>),
+    #[cfg(feature = "rocm")]
+    Rocm(Box<pelorus_rocm::RocmIntensity>),
     #[cfg(feature = "vulkan")]
     Vulkan(Box<pelorus_vulkan::VulkanIntensity>),
     #[cfg(feature = "metal")]
@@ -28,6 +30,10 @@ impl DeviceIntensity {
             ActiveBackend::Cuda(stream) => Some(Self::Cuda(Box::new(
                 pelorus_cuda::CudaIntensity::new(stream, settings, config.map_resolution),
             ))),
+            #[cfg(feature = "rocm")]
+            ActiveBackend::Rocm(stream) => Some(Self::Rocm(Box::new(
+                pelorus_rocm::RocmIntensity::new(stream, settings, config.map_resolution),
+            ))),
             #[cfg(feature = "vulkan")]
             ActiveBackend::Vulkan(stream) => Some(Self::Vulkan(Box::new(
                 pelorus_vulkan::VulkanIntensity::new(stream, settings, config.map_resolution),
@@ -44,6 +50,8 @@ impl DeviceIntensity {
         match self {
             #[cfg(feature = "cuda")]
             Self::Cuda(images) => images.image_count(),
+            #[cfg(feature = "rocm")]
+            Self::Rocm(images) => images.image_count(),
             #[cfg(feature = "vulkan")]
             Self::Vulkan(images) => images.image_count(),
             #[cfg(feature = "metal")]
@@ -65,6 +73,10 @@ impl DeviceIntensity {
         match (self, backend) {
             #[cfg(feature = "cuda")]
             (Self::Cuda(images), ActiveBackend::Cuda(stream)) => {
+                images.load_scan(stream, points, normalization)
+            }
+            #[cfg(feature = "rocm")]
+            (Self::Rocm(images), ActiveBackend::Rocm(stream)) => {
                 images.load_scan(stream, points, normalization)
             }
             #[cfg(feature = "vulkan")]
@@ -93,6 +105,10 @@ impl DeviceIntensity {
             (Self::Cuda(images), ActiveBackend::Cuda(stream)) => {
                 images.integrate(stream, points, pose, scan)
             }
+            #[cfg(feature = "rocm")]
+            (Self::Rocm(images), ActiveBackend::Rocm(stream)) => {
+                images.integrate(stream, points, pose, scan)
+            }
             #[cfg(feature = "vulkan")]
             (Self::Vulkan(images), ActiveBackend::Vulkan(stream)) => {
                 images.integrate(stream, points, pose, scan)
@@ -118,6 +134,10 @@ impl DeviceIntensity {
             (Self::Cuda(images), ActiveBackend::Cuda(stream)) => {
                 images.sample(stream, points, pose)
             }
+            #[cfg(feature = "rocm")]
+            (Self::Rocm(images), ActiveBackend::Rocm(stream)) => {
+                images.sample(stream, points, pose)
+            }
             #[cfg(feature = "vulkan")]
             (Self::Vulkan(images), ActiveBackend::Vulkan(stream)) => {
                 images.sample(stream, points, pose)
@@ -141,6 +161,8 @@ impl DeviceIntensity {
         match (self, backend) {
             #[cfg(feature = "cuda")]
             (Self::Cuda(images), ActiveBackend::Cuda(stream)) => images.rows(stream, samples, pose),
+            #[cfg(feature = "rocm")]
+            (Self::Rocm(images), ActiveBackend::Rocm(stream)) => images.rows(stream, samples, pose),
             #[cfg(feature = "vulkan")]
             (Self::Vulkan(images), ActiveBackend::Vulkan(stream)) => {
                 images.rows(stream, samples, pose)

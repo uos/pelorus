@@ -2,6 +2,7 @@
 members = [
   "pelorus_core",
   "pelorus_cuda",
+  "pelorus_rocm",
   "pelorus_metal",
   "pelorus_vulkan",
   "pelorus_wgpu",
@@ -36,6 +37,7 @@ include = [
   "**/*.rl",
   "**/*.cu",
   "**/*.cuh",
+  "**/*.hip",
   "**/*.h",
   "**/*.hpp",
   "**/*.cpp",
@@ -62,6 +64,7 @@ pelorus_sync = { path = "pelorus_sync", version = "0.3.0", default-features = fa
 pelorus_syncio = { path = "pelorus_syncio", version = "0.3.0", default-features = false }
 pelorus_localmap = { path = "pelorus_localmap", version = "0.3.0", default-features = false }
 pelorus_cuda = { path = "pelorus_cuda", version = "0.3.0", default-features = false }
+pelorus_rocm = { path = "pelorus_rocm", version = "0.3.0", default-features = false }
 pelorus_metal = { path = "pelorus_metal", version = "0.3.0" }
 pelorus_vulkan = { path = "pelorus_vulkan", version = "0.3.0", default-features = false }
 pelorus_wgpu = { path = "pelorus_wgpu", version = "0.3.0" }

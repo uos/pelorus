@@ -16,6 +16,7 @@ rust-version.workspace = true
 pelorus_core.workspace = true
 pelorus_sync = { workspace = true, default-features = false }
 pelorus_cuda = { workspace = true, optional = true }
+pelorus_rocm = { workspace = true, optional = true }
 pelorus_metal = { workspace = true, optional = true }
 pelorus_vulkan = { workspace = true, optional = true }
 pelorus_wgpu = { workspace = true, optional = true }
@@ -55,6 +56,7 @@ rayon = [
     "ros_pointcloud2/rayon",
     "faer/rayon",
     "pelorus_cuda?/rayon",
+    "pelorus_rocm?/rayon",
     "pelorus_vulkan?/rayon",
 ]
 os-rng-seed = ["std", "pelorus_localmap/os-rng-seed"]
@@ -63,6 +65,7 @@ plain-update = ["pelorus_localmap/plain-update"]
 # Compute the odometry in f32 instead of f64 (see `pelorus_core::Real`).
 f32 = ["pelorus_core/f32"]
 cuda = ["std", "dep:pelorus_cuda", "pelorus_cuda/cuda_available", "pelorus_cuda/cuda_enable", "pelorus_sync/cuda"]
+rocm = ["std", "dep:pelorus_rocm", "pelorus_rocm/rocm_available", "pelorus_rocm/rocm_enable", "pelorus_sync/rocm"]
 metal = ["std", "dep:pelorus_metal", "pelorus_metal/metal_available", "pelorus_metal/metal_enable", "pelorus_sync/metal"]
 vulkan = ["std", "dep:pelorus_vulkan", "pelorus_vulkan/vulkan_available", "pelorus_vulkan/vulkan_enable", "pelorus_sync/vulkan"]
 

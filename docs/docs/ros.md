@@ -38,13 +38,14 @@ Compile-time options are CMake arguments, named after the Cargo feature in upper
 colcon build --packages-select pelorus --cmake-args -D PELORUS_GPU=ON
 ```
 
-`PELORUS_GPU`, `PELORUS_CUDA`, `PELORUS_METAL`, `PELORUS_VULKAN` and `PELORUS_LARGE_PROCESSING_QUEUE` can also be set as environment variables of the same name.
+`PELORUS_GPU`, `PELORUS_CUDA`, `PELORUS_METAL`, `PELORUS_VULKAN`, `PELORUS_ROCM` and `PELORUS_LARGE_PROCESSING_QUEUE` can also be set as environment variables of the same name.
 
 | Option | Effect |
 | --- | --- |
 | `PELORUS_GPU` | Build with CUDA and Vulkan for runtime backend selection. |
 | `PELORUS_CUDA` | CUDA acceleration. The CUDA directory is searched for, and `CUDA_HOME` overrides the result. |
 | `PELORUS_VULKAN` | Vulkan acceleration. See [building from source](install.md#building-from-source). |
+| `PELORUS_ROCM` | ROCm acceleration on AMD GPUs. See [building from source](install.md#building-from-source). |
 | `PELORUS_METAL` | Metal acceleration on macOS with Apple Silicon. |
 | `PELORUS_RERUN` | Compile [Rerun](https://rerun.io/) visualization support, activated at runtime with `output.rerun = true`. |
 | `PELORUS_MIMALLOC` | Use mimalloc as the allocator. |

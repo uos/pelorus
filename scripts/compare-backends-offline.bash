@@ -42,10 +42,12 @@ TRAJ_RAYON="${OUTPUT_DIR}/pelorus_traj_rayon_${RUN_ID}.tum"
 TRAJ_METAL="${OUTPUT_DIR}/pelorus_traj_metal_${RUN_ID}.tum"
 TRAJ_CUDA="${OUTPUT_DIR}/pelorus_traj_cuda_${RUN_ID}.tum"
 TRAJ_VULKAN="${OUTPUT_DIR}/pelorus_traj_vulkan_${RUN_ID}.tum"
+TRAJ_ROCM="${OUTPUT_DIR}/pelorus_traj_rocm_${RUN_ID}.tum"
 COMPARISON_JSON_RAYON="${OUTPUT_DIR}/comparison_metrics_rayon_vs_cpu_${RUN_ID}.json"
 COMPARISON_JSON_METAL="${OUTPUT_DIR}/comparison_metrics_metal_vs_cpu_${RUN_ID}.json"
 COMPARISON_JSON_CUDA="${OUTPUT_DIR}/comparison_metrics_cuda_vs_cpu_${RUN_ID}.json"
 COMPARISON_JSON_VULKAN="${OUTPUT_DIR}/comparison_metrics_vulkan_vs_cpu_${RUN_ID}.json"
+COMPARISON_JSON_ROCM="${OUTPUT_DIR}/comparison_metrics_rocm_vs_cpu_${RUN_ID}.json"
 
 # Helper functions
 log_info() {
@@ -98,9 +100,9 @@ parse_args() {
 Usage: $0 [--backends <list|auto>] <bagfile-path> [config-file]
 
 Options:
-  --multiresolution  Test the multiresolution map (CPU, Rayon, CUDA, Vulkan, Metal).
+  --multiresolution  Test the multiresolution map (CPU, Rayon, CUDA, Vulkan, ROCm, Metal).
   --backends   Comma-separated list of backends to test against CPU.
-               Supported values: rayon,cuda,metal,vulkan
+               Supported values: rayon,cuda,metal,vulkan,rocm
                Special value: auto (default) -> run all available backends.
 EOF
                 exit 0
@@ -121,9 +123,15 @@ EOF
 
 is_valid_backend() {
     case "$1" in
-        rayon|cuda|metal|vulkan) return 0 ;;
+        rayon|cuda|metal|vulkan|rocm) return 0 ;;
         *) return 1 ;;
     esac
+}
+
+has_amd_rocm_hardware() {
+    [[ -e /dev/kfd ]] || return 1
+    command -v rocminfo >/dev/null 2>&1 || return 1
+    rocminfo 2>/dev/null | grep -Eq "Name: +gfx[1-9]"
 }
 
 has_vulkan_hardware() {
@@ -168,6 +176,7 @@ backend_supported_on_host() {
         metal) is_macos ;;
         cuda) has_nvidia_hardware ;;
         vulkan) has_vulkan_hardware ;;
+        rocm) has_amd_rocm_hardware ;;
         *) return 1 ;;
     esac
 }
@@ -178,6 +187,7 @@ backend_display_name() {
         metal) echo "Metal" ;;
         cuda) echo "CUDA" ;;
         vulkan) echo "Vulkan" ;;
+        rocm) echo "ROCm" ;;
         *) echo "$1" ;;
     esac
 }
@@ -188,7 +198,7 @@ resolve_requested_backends() {
     local result=""
     
     if [[ "$spec" == "auto" ]]; then
-        for b in rayon metal cuda vulkan; do
+        for b in rayon metal cuda vulkan rocm; do
             if backend_supported_on_host "$b"; then
                 if [[ -z "$result" ]]; then
                     result="$b"
@@ -208,7 +218,7 @@ resolve_requested_backends() {
         local b
         b="$(echo "$raw" | tr '[:upper:]' '[:lower:]' | xargs)"
         [[ -n "$b" ]] || continue
-        is_valid_backend "$b" || fail "Unknown backend '$b' (supported: rayon, cuda, metal, vulkan)"
+        is_valid_backend "$b" || fail "Unknown backend '$b' (supported: rayon, cuda, metal, vulkan, rocm)"
         # Deduplicate while preserving order
         if [[ " $result " != *" $b "* ]]; then
             if [[ -z "$result" ]]; then
@@ -312,13 +322,13 @@ run_backend_test() {
     local -a pelorus_args=(offline -c "$CONFIG_FILE" "$BAGFILE" -o "output.trajectory=\"$output_file\"")
     if [[ "$MULTIRESOLUTION" == true ]]; then
         case "$backend_name" in
-            CPU|Rayon|CUDA|Vulkan|Metal) ;;
+            CPU|Rayon|CUDA|Vulkan|ROCm|Metal) ;;
             *) fail "Multiresolution is not implemented for $backend_name" ;;
         esac
         pelorus_args+=(-o registration.map.resolution.type=Multi)
         pelorus_args+=(-o output.terminal.ui=false -o output.terminal.debug=false)
         pelorus_args+=(-o output.terminal.log_level=Info)
-        if [[ "$backend_name" == CUDA || "$backend_name" == Vulkan || "$backend_name" == Metal ]]; then
+        if [[ "$backend_name" == CUDA || "$backend_name" == Vulkan || "$backend_name" == ROCm || "$backend_name" == Metal ]]; then
             pelorus_args+=(-o "parallelism.backend=$backend_name")
         else
             pelorus_args+=(-o parallelism.backend=CPU)
@@ -395,7 +405,7 @@ run_backend_test() {
     fi
     
     # Verify output file was created
-    if [[ "$MULTIRESOLUTION" == true && ( "$backend_name" == CUDA || "$backend_name" == Vulkan || "$backend_name" == Metal ) ]]; then
+    if [[ "$MULTIRESOLUTION" == true && ( "$backend_name" == CUDA || "$backend_name" == Vulkan || "$backend_name" == ROCm || "$backend_name" == Metal ) ]]; then
         grep -q "Backend: $backend_name" "$run_log" || fail "$backend_name comparison used a fallback backend"
     fi
     if [[ ! -f "$output_file" ]]; then
@@ -552,6 +562,10 @@ read -r -a requested_backends <<< "$requested_backends_str"
             vulkan)
                 traj_file="$TRAJ_VULKAN"
                 comparison_json="$COMPARISON_JSON_VULKAN"
+                ;;
+            rocm)
+                traj_file="$TRAJ_ROCM"
+                comparison_json="$COMPARISON_JSON_ROCM"
                 ;;
             *)
                 fail "Unhandled backend: $backend"

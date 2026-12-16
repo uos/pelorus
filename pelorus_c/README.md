@@ -29,12 +29,14 @@ sudo make install
 - `PELORUS_FEATURE_METAL` - Enable Metal acceleration (default: OFF)
 - `PELORUS_FEATURE_CUDA` - Enable CUDA acceleration (default: OFF)
 - `PELORUS_FEATURE_VULKAN` - Enable Vulkan acceleration (default: OFF)
+- `PELORUS_FEATURE_ROCM` - Enable ROCm acceleration on AMD GPUs (default: OFF)
 - `PELORUS_FEATURE_NO_IMU_SYNC` - Disable IMU synchronization (default: OFF)
 - `PELORUS_FEATURE_LARGE_PROCESSING_QUEUE` - Use larger internal processing queues (default: OFF)
 
 Select at most one GPU backend. Metal is available on macOS. CUDA requires a
 supported NVIDIA CUDA installation. Vulkan requires a compatible Vulkan device
-and driver. If no GPU backend is selected, Pelorus uses the CPU backend.
+and driver. ROCm requires the HIP compiler and runtime of ROCm and an AMD GPU
+it supports. If no GPU backend is selected, Pelorus uses the CPU backend.
 
 Example with CUDA:
 

@@ -15,6 +15,7 @@ rust-version.workspace = true
 [dependencies]
 pelorus_core.workspace = true
 pelorus_cuda = { optional = true, workspace = true }
+pelorus_rocm = { optional = true, workspace = true }
 pelorus_metal = { optional = true, workspace = true }
 pelorus_vulkan = { optional = true, workspace = true }
 ros_pointcloud2.workspace = true
@@ -33,6 +34,7 @@ imu-fusion.workspace = true
 [features]
 downsample = []
 cuda = ["std", "dep:pelorus_cuda", "pelorus_cuda/cuda_available", "pelorus_cuda/cuda_enable"]
+rocm = ["std", "dep:pelorus_rocm", "pelorus_rocm/rocm_available", "pelorus_rocm/rocm_enable"]
 metal = ["std", "dep:pelorus_metal", "pelorus_metal/metal_available", "pelorus_metal/metal_enable"]
 vulkan = ["std", "dep:pelorus_vulkan", "pelorus_vulkan/vulkan_available", "pelorus_vulkan/vulkan_enable"]
 no-imu-sync = []
@@ -54,5 +56,6 @@ rayon = [
     "dep:rayon",
     "ros_pointcloud2/rayon",
     "pelorus_cuda?/rayon",
+    "pelorus_rocm?/rayon",
     "pelorus_vulkan?/rayon",
 ]

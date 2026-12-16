@@ -1058,11 +1058,12 @@ parallelism {
   # machine, so raising this trades headroom for latency.
   num_threads = 3
 
-  # Where registration runs. Auto takes the first available of CUDA, Vulkan and
-  # Metal and the CPU otherwise. A named backend that is not available on the
-  # machine stops Pelorus with an error instead of falling back.
-  # Auto | CUDA | Vulkan | Metal | CPU
-  # @enum auto, cuda, vulkan, metal, cpu
+  # Where registration runs. Auto takes the first available of CUDA, Vulkan,
+  # ROCm and Metal and the CPU otherwise, so AMD GPUs run on Vulkan unless ROCm
+  # is named. A named backend that is not available on the machine stops
+  # Pelorus with an error instead of falling back.
+  # Auto | CUDA | Vulkan | ROCm | Metal | CPU
+  # @enum auto, cuda, vulkan, rocm, metal, cpu
   # @enum_case insensitive
   backend = Auto
 

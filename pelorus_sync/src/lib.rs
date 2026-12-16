@@ -9,6 +9,7 @@ const _: () = assert!(
         && cfg!(any(
             feature = "threads",
             feature = "cuda",
+            feature = "rocm",
             feature = "metal",
             feature = "vulkan"
         ))),
@@ -55,11 +56,13 @@ use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use pelorus_core::Instant;
-#[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+#[cfg(device_backend)]
 use pelorus_core::PreprocessingBackend;
 use pelorus_core::sync::Mutex;
 #[cfg(feature = "cuda")]
 use pelorus_cuda::CudaBuffer;
+#[cfg(feature = "rocm")]
+use pelorus_rocm::RocmBuffer;
 #[cfg(feature = "vulkan")]
 use pelorus_vulkan::VulkanBuffer;
 #[cfg(feature = "threads")]
@@ -187,6 +190,8 @@ use imu::*;
 pub trait BufferStream {}
 #[cfg(feature = "cuda")]
 impl BufferStream for pelorus_cuda::Stream {}
+#[cfg(feature = "rocm")]
+impl BufferStream for pelorus_rocm::Stream {}
 #[cfg(feature = "metal")]
 impl BufferStream for pelorus_metal::Stream {}
 #[cfg(feature = "vulkan")]
@@ -308,6 +313,10 @@ pub enum LocatedBufferView<T> {
     Cuda {
         buffer: pelorus_cuda::CudaBuffer,
     },
+    #[cfg(feature = "rocm")]
+    Rocm {
+        buffer: pelorus_rocm::RocmBuffer,
+    },
     #[cfg(feature = "metal")]
     Metal {
         buffer: pelorus_metal::MetalBuffer,
@@ -325,10 +334,22 @@ impl<T> LocatedBufferView<T> {
             buffer: CudaBuffer::new(stream, size_of::<T>(), len),
         }
     }
+    #[cfg(feature = "rocm")]
+    pub fn alloc_points_rocm(stream: &pelorus_rocm::Stream, len: usize) -> Self {
+        Self::Rocm {
+            buffer: RocmBuffer::new(stream, size_of::<T>(), len),
+        }
+    }
     #[cfg(feature = "cuda")]
     pub fn alloc_neighbors_cuda(stream: &pelorus_cuda::Stream, len: usize) -> Self {
         Self::Cuda {
             buffer: CudaBuffer::new(stream, size_of::<usize>(), len),
+        }
+    }
+    #[cfg(feature = "rocm")]
+    pub fn alloc_neighbors_rocm(stream: &pelorus_rocm::Stream, len: usize) -> Self {
+        Self::Rocm {
+            buffer: RocmBuffer::new(stream, size_of::<usize>(), len),
         }
     }
     #[cfg(feature = "metal")]
@@ -364,6 +385,12 @@ impl<T> LocatedBufferView<T> {
             buffer: CudaBuffer::from_cloud(stream, src),
         }
     }
+    #[cfg(feature = "rocm")]
+    pub fn copy_from_slice_rocm(stream: &pelorus_rocm::Stream, src: &[PointXYZIT]) -> Self {
+        Self::Rocm {
+            buffer: RocmBuffer::from_cloud(stream, src),
+        }
+    }
     #[cfg(feature = "metal")]
     pub fn copy_from_slice_metal(stream: &pelorus_metal::Stream, src: &[PointXYZIT]) -> Self {
         Self::Metal {
@@ -382,6 +409,20 @@ impl<T> LocatedBufferView<T> {
         if let LocatedBufferView::Cuda { buffer } = self {
             if buffer.n < len {
                 *buffer = pelorus_cuda::CudaBuffer::new(
+                    stream,
+                    size_of::<T>(),
+                    (len as f32 * 1.2) as usize,
+                );
+            } else {
+                buffer.n = len;
+            }
+        }
+    }
+    #[cfg(feature = "rocm")]
+    pub fn realloc_if_needed_rocm(&mut self, stream: &pelorus_rocm::Stream, len: usize) {
+        if let LocatedBufferView::Rocm { buffer } = self {
+            if buffer.n < len {
+                *buffer = pelorus_rocm::RocmBuffer::new(
                     stream,
                     size_of::<T>(),
                     (len as f32 * 1.2) as usize,
@@ -421,6 +462,12 @@ impl<T> LocatedBufferView<T> {
             buffer.upload(stream, src);
         }
     }
+    #[cfg(feature = "rocm")]
+    pub fn upload_from_slice_rocm(&mut self, stream: &pelorus_rocm::Stream, src: &[PointXYZIT]) {
+        if let LocatedBufferView::Rocm { buffer } = self {
+            buffer.upload(stream, src);
+        }
+    }
 
     #[cfg(feature = "metal")]
     pub fn upload_from_slice_metal(&mut self, stream: &pelorus_metal::Stream, src: &[PointXYZIT]) {
@@ -444,6 +491,8 @@ impl<T> LocatedBufferView<T> {
             LocatedBufferView::Ram(point_xyzs) => point_xyzs.len(),
             #[cfg(feature = "cuda")]
             LocatedBufferView::Cuda { buffer: cloud } => cloud.n,
+            #[cfg(feature = "rocm")]
+            LocatedBufferView::Rocm { buffer: cloud } => cloud.n,
             #[cfg(feature = "metal")]
             LocatedBufferView::Metal { buffer } => buffer.n,
             #[cfg(feature = "vulkan")]
@@ -600,7 +649,7 @@ mod tests {
         downsampled
     }
 
-    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+    #[cfg(device_backend)]
     fn dense_downsample_cloud() -> Vec<PointXYZIT> {
         let voxel_count = 4096usize;
         let points_per_voxel = 16usize;
@@ -633,7 +682,7 @@ mod tests {
         points
     }
 
-    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+    #[cfg(device_backend)]
     fn rounding_sensitive_medoid_cloud() -> Vec<PointXYZIT> {
         vec![
             PointXYZIT {
@@ -1307,38 +1356,10 @@ mod tests {
         assert_eq!(actual, vec![points[4], points[2], points[3]]);
     }
 
-    #[cfg(feature = "cuda")]
-    #[test]
-    fn cuda_downsample_matches_cpu_ties_and_ordering() {
-        let points = adversarial_downsample_cloud();
-        let expected = cpu_downsample_reference(&points);
-        let stream = pelorus_cuda::Stream::new();
-        let (actual, _) = pelorus_cuda::downsample_points_cuda(&stream, &points, 1, 1.0);
-
-        assert_eq!(actual, expected);
-    }
-
-    #[cfg(feature = "cuda")]
-    #[test]
-    fn cuda_downsample_matches_cpu_at_realistic_density() {
-        let points = dense_downsample_cloud();
-        let expected = cpu_downsample_reference(&points);
-        let stream = pelorus_cuda::Stream::new();
-        let (actual, _) = pelorus_cuda::downsample_points_cuda(&stream, &points, 1, 1.0);
-
-        assert_eq!(actual.len(), expected.len());
-        for (index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
-            assert_eq!(
-                actual, expected,
-                "CUDA downsample differs from CPU at output point {index}"
-            );
-        }
-    }
-
     /// The dense cloud with many timestamps at -0 and +0, so the medoid order
     /// depends on the two zeros sorting as equal. NaN timestamps are dropped
     /// by filter_point before downsampling, so they are not part of it.
-    #[cfg(any(feature = "cuda", feature = "vulkan"))]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
     fn signed_zero_timestamp_downsample_cloud() -> Vec<PointXYZIT> {
         let mut points = dense_downsample_cloud();
         for (i, point) in points.iter_mut().enumerate() {
@@ -1352,7 +1373,7 @@ mod tests {
     }
 
     /// Compares point clouds by their bits, so -0 and +0 count as different.
-    #[cfg(any(feature = "cuda", feature = "vulkan"))]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
     fn assert_same_bits(actual: &[PointXYZIT], expected: &[PointXYZIT], backend: &str) {
         let bits = |p: &PointXYZIT| [p.x, p.y, p.z, p.intensity, p.timestamp].map(f32::to_bits);
         assert_eq!(actual.len(), expected.len());
@@ -1363,26 +1384,6 @@ mod tests {
                 "{backend} downsample differs from CPU at output point {index}"
             );
         }
-    }
-
-    #[cfg(feature = "cuda")]
-    #[test]
-    fn cuda_medoid_order_matches_cpu_with_signed_zero_timestamps() {
-        let points = signed_zero_timestamp_downsample_cloud();
-        let expected = cpu_downsample_reference(&points);
-        let stream = pelorus_cuda::Stream::new();
-        let (actual, _) = pelorus_cuda::downsample_points_cuda(&stream, &points, 1, 1.0);
-        assert_same_bits(&actual, &expected, "CUDA");
-    }
-
-    #[cfg(feature = "vulkan")]
-    #[test]
-    fn vulkan_medoid_order_matches_cpu_with_signed_zero_timestamps() {
-        let points = signed_zero_timestamp_downsample_cloud();
-        let expected = cpu_downsample_reference(&points);
-        let stream = pelorus_vulkan::Stream::new();
-        let (actual, _) = pelorus_vulkan::downsample_points_vulkan(&stream, &points, 1, 1.0);
-        assert_same_bits(&actual, &expected, "Vulkan");
     }
 
     /// Infinite timestamps pass filter_point. The device sorts the medoids
@@ -1407,61 +1408,15 @@ mod tests {
         assert_same_bits(&actual, &expected, "Vulkan");
     }
 
-    #[cfg(feature = "cuda")]
-    #[test]
-    fn cuda_downsample_matches_cpu_for_rounding_sensitive_medoid() {
-        let points = rounding_sensitive_medoid_cloud();
-        let expected = cpu_downsample_reference(&points);
-        let stream = pelorus_cuda::Stream::new();
-        let (actual, _) = pelorus_cuda::downsample_points_cuda(&stream, &points, 1, 1.0);
+    /// The downsampled cloud of point skip 1 and 1 m voxels, and with
+    /// `sort_full` the whole cloud sorted by time.
+    #[cfg(any(feature = "rocm", feature = "vulkan"))]
+    type DownsampleAndSort = fn(&[PointXYZIT], bool) -> (Vec<PointXYZIT>, Option<Vec<PointXYZIT>>);
 
-        assert_eq!(expected, vec![points[0]]);
-        assert_eq!(actual, expected);
-    }
-
-    #[cfg(feature = "vulkan")]
-    #[test]
-    fn vulkan_downsample_matches_cpu_ties_and_ordering() {
-        let points = adversarial_downsample_cloud();
-        let expected = cpu_downsample_reference(&points);
-        let stream = pelorus_vulkan::Stream::new();
-        let (actual, _) = pelorus_vulkan::downsample_points_vulkan(&stream, &points, 1, 1.0);
-
-        assert_eq!(actual, expected);
-    }
-
-    #[cfg(feature = "vulkan")]
-    #[test]
-    fn vulkan_downsample_matches_cpu_for_rounding_sensitive_medoid() {
-        let points = rounding_sensitive_medoid_cloud();
-        let expected = cpu_downsample_reference(&points);
-        let stream = pelorus_vulkan::Stream::new();
-        let (actual, _) = pelorus_vulkan::downsample_points_vulkan(&stream, &points, 1, 1.0);
-
-        assert_eq!(expected, vec![points[0]]);
-        assert_eq!(actual, expected);
-    }
-
-    #[cfg(feature = "vulkan")]
-    #[test]
-    fn vulkan_downsample_matches_cpu_at_realistic_density() {
-        let points = dense_downsample_cloud();
-        let expected = cpu_downsample_reference(&points);
-        let stream = pelorus_vulkan::Stream::new();
-        let (actual, _) = pelorus_vulkan::downsample_points_vulkan(&stream, &points, 1, 1.0);
-
-        assert_eq!(actual.len(), expected.len());
-        for (index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
-            assert_eq!(
-                actual, expected,
-                "Vulkan downsample differs from CPU at output point {index}"
-            );
-        }
-    }
-
-    #[cfg(feature = "vulkan")]
-    #[test]
-    fn vulkan_full_scan_sort_matches_cpu_sort() {
+    /// The device sorts the full scan exactly like the CPU, and sorting it
+    /// leaves the medoids unchanged.
+    #[cfg(any(feature = "rocm", feature = "vulkan"))]
+    fn assert_full_scan_sort_matches_cpu(downsample_and_sort: DownsampleAndSort, backend: &str) {
         // Negative and signed-zero values in every field, repeated timestamps
         // that the later fields must order, NaN intensities of both signs, and
         // exact duplicates.
@@ -1481,11 +1436,8 @@ mod tests {
         points.extend_from_within(..n / 3);
         let mut expected = points.clone();
         expected.sort_unstable_by(compare_point_timestamp);
-        let stream = pelorus_vulkan::Stream::new();
-        let (downsampled, sorted, _) =
-            pelorus_vulkan::downsample_and_sort_points_vulkan(&stream, &points, 1, 1.0, true);
-        let (unsorted_downsample, none, _) =
-            pelorus_vulkan::downsample_and_sort_points_vulkan(&stream, &points, 1, 1.0, false);
+        let (downsampled, sorted) = downsample_and_sort(&points, true);
+        let (unsorted_downsample, none) = downsample_and_sort(&points, false);
 
         // NaN never compares equal, so points are compared by their bits.
         let bits = |p: &PointXYZIT| [p.x, p.y, p.z, p.intensity, p.timestamp].map(f32::to_bits);
@@ -1494,13 +1446,117 @@ mod tests {
             downsampled.iter().map(bits).collect::<Vec<_>>(),
             unsorted_downsample.iter().map(bits).collect::<Vec<_>>()
         );
-        let sorted = sorted.expect("a Vulkan device sorts the full scan");
+        let sorted = sorted.unwrap_or_else(|| panic!("a {backend} device sorts the full scan"));
         assert_eq!(sorted.len(), expected.len());
         for (index, (actual, expected)) in sorted.iter().zip(&expected).enumerate() {
             assert_eq!(
                 bits(actual),
                 bits(expected),
                 "full scan differs from CPU at point {index}"
+            );
+        }
+    }
+
+    /// The checks every native downsample passes, for a backend's
+    /// `downsample_points` with arguments `(stream, points, point_skip, voxel_size)`.
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
+    macro_rules! native_downsample_tests {
+        ($backend:literal, $stream:ty, $downsample:path) => {
+            use super::*;
+
+            fn downsample(points: &[PointXYZIT]) -> Vec<PointXYZIT> {
+                $downsample(&<$stream>::new(), points, 1, 1.0).0
+            }
+
+            #[test]
+            fn downsample_matches_cpu_ties_and_ordering() {
+                let points = adversarial_downsample_cloud();
+                assert_eq!(downsample(&points), cpu_downsample_reference(&points));
+            }
+
+            #[test]
+            fn downsample_matches_cpu_at_realistic_density() {
+                let points = dense_downsample_cloud();
+                let expected = cpu_downsample_reference(&points);
+                let actual = downsample(&points);
+                assert_eq!(actual.len(), expected.len());
+                for (index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+                    assert_eq!(
+                        actual, expected,
+                        "{} downsample differs from CPU at output point {index}",
+                        $backend
+                    );
+                }
+            }
+
+            #[test]
+            fn medoid_order_matches_cpu_with_signed_zero_timestamps() {
+                let points = signed_zero_timestamp_downsample_cloud();
+                let expected = cpu_downsample_reference(&points);
+                assert_same_bits(&downsample(&points), &expected, $backend);
+            }
+
+            #[test]
+            fn downsample_matches_cpu_for_rounding_sensitive_medoid() {
+                let points = rounding_sensitive_medoid_cloud();
+                let expected = cpu_downsample_reference(&points);
+                assert_eq!(expected, vec![points[0]]);
+                assert_eq!(downsample(&points), expected);
+            }
+        };
+    }
+
+    #[cfg(feature = "cuda")]
+    mod cuda {
+        native_downsample_tests!(
+            "CUDA",
+            pelorus_cuda::Stream,
+            pelorus_cuda::downsample_points_cuda
+        );
+    }
+
+    #[cfg(feature = "rocm")]
+    mod rocm {
+        native_downsample_tests!(
+            "ROCm",
+            pelorus_rocm::Stream,
+            pelorus_rocm::downsample_points_rocm
+        );
+
+        #[test]
+        fn full_scan_sort_matches_cpu_sort() {
+            assert_full_scan_sort_matches_cpu(
+                |points, sort_full| {
+                    let stream = pelorus_rocm::Stream::new();
+                    let (medoids, sorted, _) = pelorus_rocm::downsample_and_sort_points_rocm(
+                        &stream, points, 1, 1.0, sort_full,
+                    );
+                    (medoids, sorted)
+                },
+                "ROCm",
+            );
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    mod vulkan {
+        native_downsample_tests!(
+            "Vulkan",
+            pelorus_vulkan::Stream,
+            pelorus_vulkan::downsample_points_vulkan
+        );
+
+        #[test]
+        fn full_scan_sort_matches_cpu_sort() {
+            assert_full_scan_sort_matches_cpu(
+                |points, sort_full| {
+                    let stream = pelorus_vulkan::Stream::new();
+                    let (medoids, sorted, _) = pelorus_vulkan::downsample_and_sort_points_vulkan(
+                        &stream, points, 1, 1.0, sort_full,
+                    );
+                    (medoids, sorted)
+                },
+                "Vulkan",
             );
         }
     }
@@ -2150,15 +2206,67 @@ fn add_gpu_downsample_timings(eval: &mut RuntimeEvaluator, timings: DownsamplePh
     );
 }
 
+/// The device the preprocessing runs on, the backend registration resolved
+/// to. Unset, the first available device in the order of
+/// `parallelism.backend = Auto` preprocesses.
+#[cfg(device_backend)]
+static PREPROCESSING_DEVICE: std::sync::OnceLock<pelorus_core::ComputeBackend> =
+    std::sync::OnceLock::new();
+
+/// Puts the preprocessing on the device of `backend`, the one registration
+/// runs on. Only the first call counts.
+pub fn set_preprocessing_device(backend: pelorus_core::ComputeBackend) {
+    #[cfg(device_backend)]
+    let _ = PREPROCESSING_DEVICE.set(backend);
+    #[cfg(not(device_backend))]
+    let _ = backend;
+}
+
+/// Whether the preprocessing may run on the device of `backend`.
+#[cfg(device_backend)]
+pub(crate) fn preprocesses_on(backend: pelorus_core::ComputeBackend) -> bool {
+    match PREPROCESSING_DEVICE.get() {
+        None | Some(pelorus_core::ComputeBackend::Auto) => true,
+        Some(&chosen) => chosen == backend,
+    }
+}
+
 #[cfg(feature = "cuda")]
 thread_local! {
     static CUDA_DOWNSAMPLE_STREAM: pelorus_cuda::Stream = pelorus_cuda::Stream::new();
 }
+#[cfg(feature = "rocm")]
+thread_local! {
+    static ROCM_DOWNSAMPLE_STREAM: pelorus_rocm::Stream = pelorus_rocm::Stream::new();
+}
 
-#[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+#[cfg(device_backend)]
 #[inline]
 fn ms_to_us(ms: f64) -> u64 {
     (ms * 1000.0) as u64
+}
+
+/// The phase timings of a native downsample from the timings of its backend.
+/// Each backend has its own struct with the same fields in milliseconds.
+#[cfg(device_backend)]
+macro_rules! downsample_phase_timings {
+    ($timings:expr) => {{
+        let timings = &$timings;
+        DownsamplePhaseTimings {
+            gpu_downsample_us: ms_to_us(timings.total_ms),
+            gpu_upload_us: ms_to_us(timings.upload_ms),
+            gpu_key_build_us: ms_to_us(timings.key_build_ms),
+            gpu_keyed_sort_us: ms_to_us(timings.keyed_sort_ms),
+            gpu_run_length_encode_us: ms_to_us(timings.run_length_encode_ms),
+            gpu_run_starts_scan_us: ms_to_us(timings.run_starts_scan_ms),
+            gpu_unique_count_sync_us: ms_to_us(timings.unique_count_sync_ms),
+            gpu_medoid_reduce_us: ms_to_us(timings.medoid_reduce_ms),
+            gpu_timestamp_key_build_us: ms_to_us(timings.timestamp_key_build_ms),
+            gpu_timestamp_sort_us: ms_to_us(timings.timestamp_sort_ms),
+            gpu_download_us: ms_to_us(timings.download_ms),
+            ..Default::default()
+        }
+    }};
 }
 
 #[cfg(feature = "cuda")]
@@ -2175,21 +2283,36 @@ fn try_cuda_downsample_from_filtered(
     Some(CUDA_DOWNSAMPLE_STREAM.with(|stream| {
         let (downsampled, timings) =
             pelorus_cuda::downsample_points_cuda(stream, filtered_cloud, point_skip, voxel_size);
-        let timings = DownsamplePhaseTimings {
-            gpu_downsample_us: ms_to_us(timings.total_ms),
-            gpu_upload_us: ms_to_us(timings.upload_ms),
-            gpu_key_build_us: ms_to_us(timings.key_build_ms),
-            gpu_keyed_sort_us: ms_to_us(timings.keyed_sort_ms),
-            gpu_run_length_encode_us: ms_to_us(timings.run_length_encode_ms),
-            gpu_run_starts_scan_us: ms_to_us(timings.run_starts_scan_ms),
-            gpu_unique_count_sync_us: ms_to_us(timings.unique_count_sync_ms),
-            gpu_medoid_reduce_us: ms_to_us(timings.medoid_reduce_ms),
-            gpu_timestamp_key_build_us: ms_to_us(timings.timestamp_key_build_ms),
-            gpu_timestamp_sort_us: ms_to_us(timings.timestamp_sort_ms),
-            gpu_download_us: ms_to_us(timings.download_ms),
-            ..Default::default()
-        };
+        let timings = downsample_phase_timings!(timings);
         (downsampled, timings)
+    }))
+}
+#[cfg(feature = "rocm")]
+fn try_rocm_downsample_from_filtered(
+    filtered_cloud: &[PointXYZIT],
+    point_skip: usize,
+    voxel_size: f32,
+    sort_full: bool,
+) -> Option<NativeDownsample> {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*AVAILABLE.get_or_init(pelorus_rocm::is_available) {
+        return None;
+    }
+
+    Some(ROCM_DOWNSAMPLE_STREAM.with(|stream| {
+        let (downsampled, sorted_full, timings) = pelorus_rocm::downsample_and_sort_points_rocm(
+            stream,
+            filtered_cloud,
+            point_skip,
+            voxel_size,
+            sort_full,
+        );
+        let timings = DownsamplePhaseTimings {
+            gpu_bypass_sort_us: ms_to_us(timings.full_sort_ms),
+            gpu_bypass_download_us: ms_to_us(timings.full_download_ms),
+            ..downsample_phase_timings!(timings)
+        };
+        (downsampled, sorted_full, timings)
     }))
 }
 
@@ -2212,20 +2335,7 @@ fn try_metal_downsample_from_filtered(
     Some(METAL_DOWNSAMPLE_STREAM.with(|stream| {
         let (downsampled, timings) =
             pelorus_metal::downsample_points_metal(stream, filtered_cloud, point_skip, voxel_size);
-        let timings = DownsamplePhaseTimings {
-            gpu_downsample_us: ms_to_us(timings.total_ms),
-            gpu_upload_us: ms_to_us(timings.upload_ms),
-            gpu_key_build_us: ms_to_us(timings.key_build_ms),
-            gpu_keyed_sort_us: ms_to_us(timings.keyed_sort_ms),
-            gpu_run_length_encode_us: ms_to_us(timings.run_length_encode_ms),
-            gpu_run_starts_scan_us: ms_to_us(timings.run_starts_scan_ms),
-            gpu_unique_count_sync_us: ms_to_us(timings.unique_count_sync_ms),
-            gpu_medoid_reduce_us: ms_to_us(timings.medoid_reduce_ms),
-            gpu_timestamp_key_build_us: ms_to_us(timings.timestamp_key_build_ms),
-            gpu_timestamp_sort_us: ms_to_us(timings.timestamp_sort_ms),
-            gpu_download_us: ms_to_us(timings.download_ms),
-            ..Default::default()
-        };
+        let timings = downsample_phase_timings!(timings);
         (downsampled, timings)
     }))
 }
@@ -2257,19 +2367,9 @@ fn try_vulkan_downsample_from_filtered(
             sort_full,
         );
         let timings = DownsamplePhaseTimings {
-            gpu_downsample_us: ms_to_us(timings.total_ms),
-            gpu_upload_us: ms_to_us(timings.upload_ms),
-            gpu_key_build_us: ms_to_us(timings.key_build_ms),
-            gpu_keyed_sort_us: ms_to_us(timings.keyed_sort_ms),
-            gpu_run_length_encode_us: ms_to_us(timings.run_length_encode_ms),
-            gpu_run_starts_scan_us: ms_to_us(timings.run_starts_scan_ms),
-            gpu_unique_count_sync_us: ms_to_us(timings.unique_count_sync_ms),
-            gpu_medoid_reduce_us: ms_to_us(timings.medoid_reduce_ms),
-            gpu_timestamp_key_build_us: ms_to_us(timings.timestamp_key_build_ms),
-            gpu_timestamp_sort_us: ms_to_us(timings.timestamp_sort_ms),
-            gpu_download_us: ms_to_us(timings.download_ms),
             gpu_bypass_sort_us: ms_to_us(timings.full_sort_ms),
             gpu_bypass_download_us: ms_to_us(timings.full_download_ms),
+            ..downsample_phase_timings!(timings)
         };
         (downsampled, sorted_full, timings)
     }))
@@ -2295,10 +2395,7 @@ type NativeDownsample = (
 /// The downsampled scan of a device.
 enum DeviceDownsample {
     /// The native backends, which sort by time on the device.
-    #[cfg_attr(
-        not(any(feature = "cuda", feature = "metal", feature = "vulkan")),
-        expect(dead_code)
-    )]
+    #[cfg_attr(not(device_backend), expect(dead_code))]
     /// The second cloud is the whole filtered scan sorted by time, for the
     /// full-scan output, when the device sorted it.
     Native(NativeDownsample),
@@ -2536,7 +2633,10 @@ fn filter_projected(
 
 /// The native device downsampling of `filtered`, when the backend
 /// preprocesses.
-#[cfg_attr(not(feature = "vulkan"), expect(unused_variables))]
+#[cfg_attr(
+    not(any(feature = "vulkan", feature = "rocm")),
+    expect(unused_variables)
+)]
 /// With `sort_full`, the device may also sort the whole scan by time for the
 /// full-scan output.
 fn native_downsample(
@@ -2544,23 +2644,42 @@ fn native_downsample(
     sync_params: &SyncParameters,
     sort_full: bool,
 ) -> Option<DeviceDownsample> {
-    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+    #[cfg(device_backend)]
     if sync_params.preprocessing_backend == PreprocessingBackend::Backend {
         let point_skip = sync_params.downsample.point_skip.max(1);
         let voxel_size = sync_params.downsample.voxel_size;
-        #[cfg(feature = "cuda")]
-        let gpu_downsample = try_cuda_downsample_from_filtered(filtered, point_skip, voxel_size)
-            .map(|(points, timings)| (points, None, timings));
-        #[cfg(not(feature = "cuda"))]
+        use pelorus_core::ComputeBackend;
         let gpu_downsample: Option<NativeDownsample> = None;
+        #[cfg(feature = "cuda")]
+        let gpu_downsample = gpu_downsample.or_else(|| {
+            preprocesses_on(ComputeBackend::Cuda)
+                .then(|| try_cuda_downsample_from_filtered(filtered, point_skip, voxel_size))
+                .flatten()
+                .map(|(points, timings)| (points, None, timings))
+        });
         #[cfg(feature = "metal")]
         let gpu_downsample = gpu_downsample.or_else(|| {
-            try_metal_downsample_from_filtered(filtered, point_skip, voxel_size)
+            preprocesses_on(ComputeBackend::Metal)
+                .then(|| try_metal_downsample_from_filtered(filtered, point_skip, voxel_size))
+                .flatten()
                 .map(|(points, timings)| (points, None, timings))
         });
         #[cfg(feature = "vulkan")]
         let gpu_downsample = gpu_downsample.or_else(|| {
-            try_vulkan_downsample_from_filtered(filtered, point_skip, voxel_size, sort_full)
+            preprocesses_on(ComputeBackend::Vulkan)
+                .then(|| {
+                    try_vulkan_downsample_from_filtered(filtered, point_skip, voxel_size, sort_full)
+                })
+                .flatten()
+        });
+        // After Vulkan, as in `parallelism.backend = Auto`.
+        #[cfg(feature = "rocm")]
+        let gpu_downsample = gpu_downsample.or_else(|| {
+            preprocesses_on(ComputeBackend::Rocm)
+                .then(|| {
+                    try_rocm_downsample_from_filtered(filtered, point_skip, voxel_size, sort_full)
+                })
+                .flatten()
         });
         return gpu_downsample.map(DeviceDownsample::Native);
     }
@@ -3892,12 +4011,9 @@ impl Preprocessor {
     /// downsampling on the native backend when `preprocessing_backend` puts
     /// them there.
     pub fn process(&mut self, labeled: LabeledPointCloud2Msg) -> Option<FilteredCloudMsg> {
-        #[cfg_attr(
-            not(any(feature = "cuda", feature = "metal", feature = "vulkan")),
-            expect(unused_mut)
-        )]
+        #[cfg_attr(not(device_backend), expect(unused_mut))]
         let mut decoded = self.decode(labeled)?;
-        #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+        #[cfg(device_backend)]
         let device_ms = match (&self.params.photometric, decoded.photometric_points()) {
             (Some(config), Some(points))
                 if self.params.preprocessing_backend == PreprocessingBackend::Backend =>
@@ -3911,7 +4027,7 @@ impl Preprocessor {
             }
             _ => None,
         };
-        #[cfg(not(any(feature = "cuda", feature = "metal", feature = "vulkan")))]
+        #[cfg(not(device_backend))]
         let device_ms = None;
         let filtered = self.filter(decoded, device_ms)?;
         let sort_full = self.params.downsample.keep_full_scan

@@ -109,10 +109,12 @@ pub struct LioCore {
     origin: Origin,
     last_scan_time: Option<pelorus_core::Stamp>,
     eval: RuntimeEvaluator,
-    #[cfg(feature = "cuda")]
-    persistent_cuda_cloud_bufs: Option<[LocatedBufferView<PointXYZIT>; 2]>,
-    #[cfg(feature = "cuda")]
-    persistent_cuda_cloud_buf_idx: usize,
+    /// The device buffers CUDA and ROCm upload scans into in turn, so an upload
+    /// never waits for the registration of the scan before. None on the other
+    /// backends.
+    device_cloud_bufs: Option<[LocatedBufferView<PointXYZIT>; 2]>,
+    /// The slot of `device_cloud_bufs` the next upload takes.
+    device_cloud_buf_idx: usize,
     /// Reusable buffer for the point cloud on the GPU.
     persistent_cloud_buf: LocatedBufferView<PointXYZIT>,
     /// The deskewed cloud of the last step on the CPU. The CPU backend registers it.
@@ -140,6 +142,8 @@ impl LioCore {
             ActiveBackend::Cpu => {}
             #[cfg(feature = "cuda")]
             ActiveBackend::Cuda(_) if pelorus_cuda::get_map_size() > 0 => {}
+            #[cfg(feature = "rocm")]
+            ActiveBackend::Rocm(_) if pelorus_rocm::get_map_size() > 0 => {}
             #[cfg(feature = "cuda")]
             ActiveBackend::Cuda(stream) => {
                 pelorus_cuda::init_map_with_mode(
@@ -149,6 +153,18 @@ impl LioCore {
                     config.dist_update_sensitivity,
                     config.neighbor_max_range as f32,
                     pelorus_cuda::NeighborType::Neighbor26,
+                    config.map_multiresolution,
+                );
+            }
+            #[cfg(feature = "rocm")]
+            ActiveBackend::Rocm(stream) => {
+                pelorus_rocm::init_map_with_mode(
+                    stream,
+                    config.map_capacity,
+                    config.map_resolution as f32,
+                    config.dist_update_sensitivity,
+                    config.neighbor_max_range as f32,
+                    pelorus_rocm::NeighborType::Neighbor26,
                     config.map_multiresolution,
                 );
             }
@@ -178,25 +194,31 @@ impl LioCore {
             ),
         }
 
-        #[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+        #[cfg(device_backend)]
         {
             map.lock().device_intensity =
                 crate::device_intensity::DeviceIntensity::new(&active_backend, &config);
         }
+        let device_cloud_bufs = None;
         #[cfg(feature = "cuda")]
-        let persistent_cuda_cloud_bufs = if let ActiveBackend::Cuda(stream) = &active_backend {
-            Some([
-                LocatedBufferView::alloc_points_cuda(stream, 100_000),
-                LocatedBufferView::alloc_points_cuda(stream, 100_000),
-            ])
+        let device_cloud_bufs = if let ActiveBackend::Cuda(stream) = &active_backend {
+            Some([(); 2].map(|()| LocatedBufferView::alloc_points_cuda(stream, 100_000)))
         } else {
-            None
+            device_cloud_bufs
+        };
+        #[cfg(feature = "rocm")]
+        let device_cloud_bufs = if let ActiveBackend::Rocm(stream) = &active_backend {
+            Some([(); 2].map(|()| LocatedBufferView::alloc_points_rocm(stream, 100_000)))
+        } else {
+            device_cloud_bufs
         };
 
         let persistent_cloud_buf = match &active_backend {
             ActiveBackend::Cpu => LocatedBufferView::Ram(Vec::new()),
             #[cfg(feature = "cuda")]
             ActiveBackend::Cuda(_) => LocatedBufferView::Ram(Vec::new()),
+            #[cfg(feature = "rocm")]
+            ActiveBackend::Rocm(_) => LocatedBufferView::Ram(Vec::new()),
             #[cfg(feature = "metal")]
             ActiveBackend::Metal(stream) => LocatedBufferView::Metal {
                 buffer: pelorus_metal::MetalBuffer::new(stream, size_of::<PointXYZIT>(), 100_000),
@@ -219,10 +241,8 @@ impl LioCore {
             origin: Origin::default(),
             last_scan_time: None,
             eval: RuntimeEvaluator::new(),
-            #[cfg(feature = "cuda")]
-            persistent_cuda_cloud_bufs,
-            #[cfg(feature = "cuda")]
-            persistent_cuda_cloud_buf_idx: 0,
+            device_cloud_bufs,
+            device_cloud_buf_idx: 0,
             persistent_cloud_buf,
             ram_cloud: LocatedBufferView::Ram(Vec::new()),
             // Without an IMU no zero-velocity update holds the state.
@@ -274,21 +294,13 @@ impl LioCore {
 
     /// The cloud the last step registered, on the backend that registered it.
     pub fn registered_cloud(&self) -> &LocatedBufferView<PointXYZIT> {
-        match &self.active_backend {
-            ActiveBackend::Cpu => &self.ram_cloud,
-            #[cfg(feature = "cuda")]
-            ActiveBackend::Cuda(_) => {
-                let cuda_cloud_bufs = self
-                    .persistent_cuda_cloud_bufs
-                    .as_ref()
-                    .expect("missing persistent CUDA cloud buffers");
-                let last_slot = (self.persistent_cuda_cloud_buf_idx + cuda_cloud_bufs.len() - 1)
-                    % cuda_cloud_bufs.len();
-                &cuda_cloud_bufs[last_slot]
-            }
-            #[allow(unreachable_patterns)]
-            _ => &self.persistent_cloud_buf,
-        }
+        registered_cloud_of(
+            &self.active_backend,
+            &self.ram_cloud,
+            &self.device_cloud_bufs,
+            self.device_cloud_buf_idx,
+            &self.persistent_cloud_buf,
+        )
     }
 
     /// Predict, register and map one synchronized scan.
@@ -448,21 +460,25 @@ impl LioCore {
 
         match &self.active_backend {
             ActiveBackend::Cpu => {}
+            // Uploads and kernels are enqueued on the same stream, so the slots
+            // can be reused without a host sync here.
             #[cfg(feature = "cuda")]
             ActiveBackend::Cuda(stream) => {
-                let cuda_cloud_bufs = self
-                    .persistent_cuda_cloud_bufs
-                    .as_mut()
-                    .expect("missing persistent CUDA cloud buffers");
-                let current_slot = self.persistent_cuda_cloud_buf_idx;
-                self.persistent_cuda_cloud_buf_idx =
-                    (self.persistent_cuda_cloud_buf_idx + 1) % cuda_cloud_bufs.len();
-
-                // Uploads and kernels are enqueued on the same stream, so ping-pong slots
-                // can be reused without forcing a host sync here.
-                let cuda_cloud = &mut cuda_cloud_bufs[current_slot];
-                cuda_cloud.realloc_if_needed_cuda(stream, cloud.len());
-                cuda_cloud.upload_from_slice_cuda(stream, cloud.as_slice());
+                let buf = next_device_cloud_buf(
+                    &mut self.device_cloud_bufs,
+                    &mut self.device_cloud_buf_idx,
+                );
+                buf.realloc_if_needed_cuda(stream, cloud.len());
+                buf.upload_from_slice_cuda(stream, cloud.as_slice());
+            }
+            #[cfg(feature = "rocm")]
+            ActiveBackend::Rocm(stream) => {
+                let buf = next_device_cloud_buf(
+                    &mut self.device_cloud_bufs,
+                    &mut self.device_cloud_buf_idx,
+                );
+                buf.realloc_if_needed_rocm(stream, cloud.len());
+                buf.upload_from_slice_rocm(stream, cloud.as_slice());
             }
             #[cfg(feature = "metal")]
             ActiveBackend::Metal(stream) => {
@@ -512,22 +528,13 @@ impl LioCore {
 
         let registration_result = {
             let mut map = self.map.lock();
-            let cloud_for_reg = match &self.active_backend {
-                ActiveBackend::Cpu => &self.ram_cloud,
-                #[cfg(feature = "cuda")]
-                ActiveBackend::Cuda(_) => {
-                    let cuda_cloud_bufs = self
-                        .persistent_cuda_cloud_bufs
-                        .as_ref()
-                        .expect("missing persistent CUDA cloud buffers");
-                    let last_slot = (self.persistent_cuda_cloud_buf_idx + cuda_cloud_bufs.len()
-                        - 1)
-                        % cuda_cloud_bufs.len();
-                    &cuda_cloud_bufs[last_slot]
-                }
-                #[allow(unreachable_patterns)]
-                _ => &self.persistent_cloud_buf,
-            };
+            let cloud_for_reg = registered_cloud_of(
+                &self.active_backend,
+                &self.ram_cloud,
+                &self.device_cloud_bufs,
+                self.device_cloud_buf_idx,
+                &self.persistent_cloud_buf,
+            );
             match map
                 .register_and_map_with_full_cloud(
                     RegistrationScan {
@@ -713,7 +720,7 @@ impl LioCore {
         map.clear_localmap(&self.active_backend);
 
         info!("Resetting map");
-        #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+        #[cfg(device_backend)]
         let config = &self.config;
         match &self.active_backend {
             ActiveBackend::Cpu => {}
@@ -725,6 +732,16 @@ impl LioCore {
                 config.dist_update_sensitivity,
                 config.neighbor_max_range as f32,
                 pelorus_cuda::NeighborType::Neighbor26,
+                config.map_multiresolution,
+            ),
+            #[cfg(feature = "rocm")]
+            ActiveBackend::Rocm(stream) => pelorus_rocm::init_map_with_mode(
+                stream,
+                config.map_capacity,
+                config.map_resolution as f32,
+                config.dist_update_sensitivity,
+                config.neighbor_max_range as f32,
+                pelorus_rocm::NeighborType::Neighbor26,
                 config.map_multiresolution,
             ),
             #[cfg(feature = "metal")]
@@ -748,7 +765,7 @@ impl LioCore {
                 config.map_multiresolution,
             ),
         };
-        #[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+        #[cfg(device_backend)]
         {
             map.device_intensity =
                 crate::device_intensity::DeviceIntensity::new(&self.active_backend, &self.config);
@@ -776,6 +793,8 @@ impl LioCore {
             ActiveBackend::Cpu => {}
             #[cfg(feature = "cuda")]
             ActiveBackend::Cuda(_) => pelorus_cuda::cleanup_map(),
+            #[cfg(feature = "rocm")]
+            ActiveBackend::Rocm(_) => pelorus_rocm::cleanup_map(),
             #[cfg(feature = "metal")]
             ActiveBackend::Metal(_) => pelorus_metal::cleanup_map(),
             #[cfg(feature = "vulkan")]
@@ -801,8 +820,7 @@ impl LioCore {
                 LocatedBufferView::Ram(Vec::new()),
             ));
         }
-        #[cfg(feature = "cuda")]
-        drop(self.persistent_cuda_cloud_bufs.take());
+        drop(self.device_cloud_bufs.take());
         let Self { active_backend, .. } = self;
         active_backend
     }
@@ -837,4 +855,34 @@ fn lidar_motion(
 #[cfg(feature = "webgpu")]
 fn milliseconds_since(started: Instant) -> Real {
     started.elapsed().as_secs_f64() as Real * 1000.0
+}
+
+/// The cloud the last step registered: the CPU cloud on the CPU, the slot of
+/// the last upload on CUDA and ROCm, the one device buffer otherwise.
+fn registered_cloud_of<'a>(
+    backend: &ActiveBackend,
+    ram_cloud: &'a LocatedBufferView<PointXYZIT>,
+    device_bufs: &'a Option<[LocatedBufferView<PointXYZIT>; 2]>,
+    next_slot: usize,
+    persistent: &'a LocatedBufferView<PointXYZIT>,
+) -> &'a LocatedBufferView<PointXYZIT> {
+    if matches!(backend, ActiveBackend::Cpu) {
+        return ram_cloud;
+    }
+    match device_bufs {
+        Some(bufs) => &bufs[(next_slot + bufs.len() - 1) % bufs.len()],
+        None => persistent,
+    }
+}
+
+/// The slot of `bufs` the next upload takes, advancing `idx` past it.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+fn next_device_cloud_buf<'a>(
+    bufs: &'a mut Option<[LocatedBufferView<PointXYZIT>; 2]>,
+    idx: &mut usize,
+) -> &'a mut LocatedBufferView<PointXYZIT> {
+    let bufs = bufs.as_mut().expect("missing device cloud buffers");
+    let slot = *idx;
+    *idx = (slot + 1) % bufs.len();
+    &mut bufs[slot]
 }

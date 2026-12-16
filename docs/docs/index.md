@@ -30,7 +30,7 @@ From embedded robots to desktop systems, with optional GPU acceleration.</p>
 <div class="sk-highlights">
   <div><strong>Accurate odometry</strong><span>Lidar and IMU motion estimation.</span></div>
   <div><strong>Lightweight &amp; fast</strong><span>20+ Hz on Jetson Orin Nano with a 128-layer Ouster lidar.</span></div>
-  <div><strong>GPU accelerated</strong><span>CUDA, Vulkan and Metal, alongside the CPU pipeline.</span></div>
+  <div><strong>GPU accelerated</strong><span>CUDA, Vulkan, ROCm and Metal, alongside the CPU pipeline.</span></div>
 </div>
 
 <p class="sk-links">Runs as: <a href="ros/">ROS 2</a> · <a href="standalone/">Standalone CLI &amp; bag playback</a> · <a href="standalone/#c-and-c-library">C / C++</a> · <a href="standalone/#python">Python</a> · <a href="glim/">GLIM</a> · <a href="nostd/">Embedded</a></p>
@@ -114,7 +114,7 @@ flowchart TB
     class DS,NN,INS,MAP gpu
 ```
 
-Everything highlighted can run on the GPU. Each of those stages has a CUDA, a Vulkan and a Metal implementation next to its CPU one. A GPU binary runs the same pipeline at the same accuracy.
+Everything highlighted can run on the GPU. Each of those stages has a CUDA, a Vulkan, a ROCm and a Metal implementation next to its CPU one. A GPU binary runs the same pipeline at the same accuracy.
 
 The map holds a [fixed number of voxels](configuration/reference/registration.md#registration-map-capacity)
 and evicts using a least-relevance criterion. Memory is therefore bounded by configuration. That is what makes a long run on a Jetson predictable.

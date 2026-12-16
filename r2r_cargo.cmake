@@ -126,6 +126,14 @@ function(r2r_cargo)
          AND NOT "$ENV{PELORUS_VULKAN}" STREQUAL "OFF")
     list(APPEND FEATURES "vulkan")
   endif()
+  if(PELORUS_ROCM)
+    list(APPEND FEATURES "rocm")
+  elseif(DEFINED ENV{PELORUS_ROCM}
+         AND NOT "$ENV{PELORUS_ROCM}" STREQUAL ""
+         AND NOT "$ENV{PELORUS_ROCM}" STREQUAL "0"
+         AND NOT "$ENV{PELORUS_ROCM}" STREQUAL "OFF")
+    list(APPEND FEATURES "rocm")
+  endif()
   if(PELORUS_MIMALLOC)
     list(APPEND FEATURES "mimalloc")
   endif()

@@ -202,10 +202,12 @@ impl IntensityParameters {
 /// Where registration runs, see `parallelism.backend`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ComputeBackend {
-    /// The first available of CUDA, Vulkan and Metal, the CPU otherwise.
+    /// The first available of CUDA, Vulkan, ROCm and Metal, the CPU otherwise.
     Auto,
     Cuda,
     Vulkan,
+    /// AMD GPUs through HIP.
+    Rocm,
     Metal,
     Cpu,
 }
@@ -216,6 +218,7 @@ impl core::fmt::Display for ComputeBackend {
             Self::Auto => "Auto",
             Self::Cuda => "CUDA",
             Self::Vulkan => "Vulkan",
+            Self::Rocm => "ROCm",
             Self::Metal => "Metal",
             Self::Cpu => "CPU",
         })

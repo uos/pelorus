@@ -42,4 +42,13 @@ else
     echo "Vulkan backend not available or failed to compile, skipping."
 fi
 
+echo "================================================="
+echo "Testing ROCm Backend against CPU Ground Truth..."
+echo "================================================="
+if cargo check -p pelorus_rocm --features rocm_enable >/dev/null 2>&1; then
+    cargo test --test backend_compare -p pelorus_reg --features rocm || echo "ROCm tests failed or skipped."
+else
+    echo "ROCm backend not available or failed to compile, skipping."
+fi
+
 echo "Backend comparison tests completed successfully!"

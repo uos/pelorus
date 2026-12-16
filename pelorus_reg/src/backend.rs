@@ -14,6 +14,8 @@ pub enum ActiveBackend {
     Metal(pelorus_metal::Stream),
     #[cfg(feature = "vulkan")]
     Vulkan(pelorus_vulkan::Stream),
+    #[cfg(feature = "rocm")]
+    Rocm(pelorus_rocm::Stream),
 }
 
 impl ActiveBackend {
@@ -23,6 +25,7 @@ impl ActiveBackend {
             ComputeBackend::Cpu,
             ComputeBackend::Cuda,
             ComputeBackend::Vulkan,
+            ComputeBackend::Rocm,
             ComputeBackend::Metal,
         ]
         .into_iter()
@@ -69,13 +72,15 @@ impl ActiveBackend {
 
     fn first_available(config: &LioConfig) -> ComputeBackend {
         // Intensity images live in the cells of the multiresolution map, which
-        // CUDA, Vulkan and Metal hold on the device.
+        // CUDA, Vulkan, ROCm and Metal hold on the device.
         if config.intensity.enabled() && !config.map_multiresolution {
             return ComputeBackend::Cpu;
         }
+        // ROCm after Vulkan: AMD GPUs keep running on Vulkan unless ROCm is named.
         [
             ComputeBackend::Cuda,
             ComputeBackend::Vulkan,
+            ComputeBackend::Rocm,
             ComputeBackend::Metal,
         ]
         .into_iter()
@@ -87,6 +92,7 @@ impl ActiveBackend {
         match backend {
             ComputeBackend::Cuda => cfg!(feature = "cuda"),
             ComputeBackend::Vulkan => cfg!(feature = "vulkan"),
+            ComputeBackend::Rocm => cfg!(feature = "rocm"),
             ComputeBackend::Metal => cfg!(all(feature = "metal", target_os = "macos")),
             ComputeBackend::Auto | ComputeBackend::Cpu => true,
         }
@@ -97,6 +103,8 @@ impl ActiveBackend {
         match backend {
             #[cfg(feature = "cuda")]
             ComputeBackend::Cuda => pelorus_cuda::is_available(),
+            #[cfg(feature = "rocm")]
+            ComputeBackend::Rocm => pelorus_rocm::is_available(),
             #[cfg(feature = "vulkan")]
             ComputeBackend::Vulkan => {
                 if config.map_multiresolution {
@@ -115,11 +123,16 @@ impl ActiveBackend {
     }
 
     fn create(backend: ComputeBackend) -> Self {
+        // The preprocessing runs on the same device, so a build with several
+        // device backends never splits the scan across two GPUs or APIs.
+        pelorus_sync::set_preprocessing_device(backend);
         match backend {
             #[cfg(feature = "cuda")]
             ComputeBackend::Cuda => Self::Cuda(pelorus_cuda::Stream::new()),
             #[cfg(feature = "vulkan")]
             ComputeBackend::Vulkan => Self::Vulkan(pelorus_vulkan::Stream::new()),
+            #[cfg(feature = "rocm")]
+            ComputeBackend::Rocm => Self::Rocm(pelorus_rocm::Stream::new()),
             #[cfg(all(feature = "metal", target_os = "macos"))]
             ComputeBackend::Metal => Self::Metal(pelorus_metal::Stream::new()),
             _ => Self::Cpu,
@@ -135,6 +148,8 @@ impl ActiveBackend {
             Self::Metal(s) => s.sync(),
             #[cfg(feature = "vulkan")]
             Self::Vulkan(s) => s.sync(),
+            #[cfg(feature = "rocm")]
+            Self::Rocm(s) => s.sync(),
         }
     }
 }

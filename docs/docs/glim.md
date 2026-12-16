@@ -16,7 +16,7 @@ colcon build --packages-select pelorus --cmake-args -DPELORUS_BUILD_GLIM=ON
 source install/setup.bash
 ```
  
-Add `-DPELORUS_FEATURE_CUDA=ON`, `-DPELORUS_FEATURE_VULKAN=ON` or `-DPELORUS_FEATURE_METAL=ON` to that configure step for GPU acceleration. The [standalone page](standalone.md#c-and-c-library) lists the rest of the options.
+Add `-DPELORUS_FEATURE_CUDA=ON`, `-DPELORUS_FEATURE_VULKAN=ON`, `-DPELORUS_FEATURE_ROCM=ON` or `-DPELORUS_FEATURE_METAL=ON` to that configure step for GPU acceleration. The [standalone page](standalone.md#c-and-c-library) lists the rest of the options.
 
 We need to tell GLIM to use our plugin now. 
 

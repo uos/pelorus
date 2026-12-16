@@ -170,3 +170,61 @@ Building the GPU features needs the CUDA toolkit for `cuda` and the Vulkan heade
 ```sh
 sudo apt install build-essential pkg-config libshaderc-dev libvulkan-dev
 ```
+
+The `rocm` feature builds the ROCm backend for AMD GPUs. It needs the HIP
+compiler and runtime, hipCUB and rocPRIM of ROCm 7.2.4 or later. Install
+ROCm 10.2 from AMD's repository, here for Ubuntu 26.04 and a gfx1151 GPU:
+
+```sh
+sudo mkdir --parents --mode=0755 /etc/apt/keyrings
+wget -qO - https://stable.repo.amd.com/rocm/gpg/packages.gpg \
+  | gpg --dearmor | sudo tee /etc/apt/keyrings/amdrocm.gpg > /dev/null
+printf '%s\n' 'Types: deb' \
+  'URIs: https://stable.repo.amd.com/rocm/core/packages/ubuntu2604/' \
+  'Suites: stable' 'Components: main' 'Architectures: amd64' \
+  'Signed-By: /etc/apt/keyrings/amdrocm.gpg' \
+  | sudo tee /etc/apt/sources.list.d/amdrocm-stable.sources > /dev/null
+sudo apt update
+sudo apt install amdrocm-core-dev10.2-gfx1151
+echo /opt/rocm/core-10.2/lib | sudo tee /etc/ld.so.conf.d/rocm-10.2.conf
+sudo ldconfig
+```
+
+For Ubuntu 24.04 or 22.04, use `ubuntu2404` or `ubuntu2204` in the URI. The
+package name ends in your GPU target, for example `gfx1100` or `gfx1201`.
+AMD's [install guide](https://rocm.docs.amd.com/en/latest/install/rocm.html)
+lists the targets and the supported GPUs. ROCm installs to
+`/opt/rocm/core-10.2`, where the build finds it without further setup. The
+`ld.so.conf.d` entry lets Pelorus load the HIP runtime from there.
+
+Don't use the ROCm 7.1 packages in the Ubuntu 26.04 archive (`hipcc`,
+`libamdhip64-dev` and the rest). Their HIP runtime leaks host memory and HSA
+signals in long-running processes, so Pelorus on ROCm grows by a few megabytes
+per second. If they are installed, remove them. Their `libamdhip64.so.7` has
+the same name as the one of the AMD packages and can be loaded in its place.
+
+Without root, install AMD's self-contained tarball into any directory instead,
+and point the build and the runtime at it:
+
+```sh
+mkdir -p ~/opt/rocm-10.2.0
+curl -L https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-gfx1151-10.2.0.tar.gz \
+  | tar -xz -C ~/opt/rocm-10.2.0          # the tarball for your GPU target
+export ROCM_PATH=~/opt/rocm-10.2.0        # compiler and headers for the build
+export LD_LIBRARY_PATH=$ROCM_PATH/lib     # HIP runtime when Pelorus runs
+cargo build --release --features rocm
+```
+
+The build compiles the kernels for the GPU architectures in `PELORUS_ROCM_ARCHS`,
+a comma-separated list such as `gfx1151,gfx1100`. Without it, the build targets
+the GPU that `rocminfo` reports. To run it, your user needs access to
+`/dev/kfd` and `/dev/dri/renderD*`, which the `render` and `video` groups grant.
+Check that ROCm sees the GPU:
+
+```sh
+/opt/rocm/core-10.2/bin/rocminfo | grep gfx
+```
+
+A binary built with `rocm` links the HIP runtime, so it only starts where ROCm
+is installed. Select the backend with `parallelism.backend = ROCm`. `Auto`
+prefers Vulkan on AMD GPUs and takes ROCm only when Vulkan is not available.

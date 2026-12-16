@@ -17,8 +17,9 @@ use ros2_interfaces_jazzy_serde::sensor_msgs::msg::{PointCloud2, PointField};
 #[cfg(any(
     all(feature = "cuda", feature = "metal"),
     all(feature = "metal", feature = "vulkan"),
+    all(feature = "metal", feature = "rocm"),
 ))]
-compile_error!("Metal cannot be combined with CUDA or Vulkan");
+compile_error!("Metal cannot be combined with CUDA, Vulkan or ROCm");
 
 impl_pointcloud2_for_ros2_interfaces_jazzy_serde!();
 

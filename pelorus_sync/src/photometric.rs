@@ -156,10 +156,11 @@ pub fn device_params(points: usize, config: &PhotometricParameters) -> Vec<u32> 
     words
 }
 
-/// Normalizes on the first available GPU backend in the order CUDA, Metal,
-/// Vulkan, the order of the downsample. Returns false without a backend, then
-/// the points are unchanged.
-#[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+/// Normalizes on the device registration runs on, see
+/// [`crate::set_preprocessing_device`], else on the first available in the
+/// order CUDA, Metal, Vulkan, ROCm, the order of the downsample. Returns
+/// false without a backend, then the points are unchanged.
+#[cfg(device_backend)]
 pub(crate) fn normalize_on_backend(
     points: &mut [PointXYZIT],
     config: &PhotometricParameters,
@@ -174,7 +175,10 @@ pub(crate) fn normalize_on_backend(
     #[cfg(feature = "cuda")]
     {
         static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !done && *AVAILABLE.get_or_init(pelorus_cuda::is_available) {
+        if !done
+            && crate::preprocesses_on(pelorus_core::ComputeBackend::Cuda)
+            && *AVAILABLE.get_or_init(pelorus_cuda::is_available)
+        {
             done = crate::CUDA_DOWNSAMPLE_STREAM.with(|stream| {
                 pelorus_cuda::photometric_normalize_cuda(stream, points, &params, &mut intensities)
             });
@@ -183,7 +187,10 @@ pub(crate) fn normalize_on_backend(
     #[cfg(feature = "metal")]
     {
         static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !done && *AVAILABLE.get_or_init(pelorus_metal::is_available) {
+        if !done
+            && crate::preprocesses_on(pelorus_core::ComputeBackend::Metal)
+            && *AVAILABLE.get_or_init(pelorus_metal::is_available)
+        {
             done = crate::METAL_DOWNSAMPLE_STREAM.with(|stream| {
                 pelorus_metal::photometric_normalize_metal(
                     stream,
@@ -197,7 +204,10 @@ pub(crate) fn normalize_on_backend(
     #[cfg(feature = "vulkan")]
     {
         static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !done && *AVAILABLE.get_or_init(pelorus_vulkan::is_available) {
+        if !done
+            && crate::preprocesses_on(pelorus_core::ComputeBackend::Vulkan)
+            && *AVAILABLE.get_or_init(pelorus_vulkan::is_available)
+        {
             done = crate::VULKAN_DOWNSAMPLE_STREAM.with(|stream| {
                 pelorus_vulkan::photometric_normalize_vulkan(
                     stream,
@@ -205,6 +215,19 @@ pub(crate) fn normalize_on_backend(
                     &params,
                     &mut intensities,
                 )
+            });
+        }
+    }
+    // After Vulkan, as in `parallelism.backend = Auto`.
+    #[cfg(feature = "rocm")]
+    {
+        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !done
+            && crate::preprocesses_on(pelorus_core::ComputeBackend::Rocm)
+            && *AVAILABLE.get_or_init(pelorus_rocm::is_available)
+        {
+            done = crate::ROCM_DOWNSAMPLE_STREAM.with(|stream| {
+                pelorus_rocm::photometric_normalize_rocm(stream, points, &params, &mut intensities)
             });
         }
     }
@@ -350,7 +373,7 @@ mod tests {
     /// with one row per beam. Beams have their own gain, which the FIR filters
     /// remove. Some returns are missing and some point outside the field of
     /// view.
-    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+    #[cfg(device_backend)]
     fn synthetic_scan(columns: usize) -> Vec<PointXYZIT> {
         let mut points = Vec::with_capacity(64 * columns);
         for ring in 0..64 {
@@ -405,7 +428,7 @@ mod tests {
         parameters.window = [31, 7];
     }
 
-    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+    #[cfg(device_backend)]
     fn unorganized() -> PhotometricParameters {
         let mut parameters = config();
         parameters.organized = false;
@@ -445,7 +468,7 @@ mod tests {
     }
 
     /// Runs the backend and the CPU on the same scan. None without a device.
-    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+    #[cfg(device_backend)]
     fn backend_and_cpu(
         points: &[PointXYZIT],
         parameters: &PhotometricParameters,
@@ -465,7 +488,7 @@ mod tests {
 
     /// CUDA and Vulkan match the CPU bit for bit. Metal sums the box windows
     /// in a different order, so it matches within a tight tolerance.
-    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+    #[cfg(device_backend)]
     fn assert_backend_matches(points: &[PointXYZIT], parameters: &PhotometricParameters) {
         let Some((device, cpu)) = backend_and_cpu(points, parameters) else {
             return;
@@ -478,7 +501,7 @@ mod tests {
             .enumerate()
             .filter(|(_, (a, b))| a.to_bits() != b.to_bits())
             .collect();
-        if cfg!(any(feature = "cuda", feature = "vulkan")) {
+        if cfg!(any(feature = "cuda", feature = "rocm", feature = "vulkan")) {
             assert!(
                 differing.is_empty(),
                 "{} of {} intensities differ, first {:?}",
@@ -501,7 +524,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+    #[cfg(device_backend)]
     #[test]
     fn backend_matches_cpu_unorganized() {
         let mut parameters = unorganized();
@@ -511,7 +534,7 @@ mod tests {
         assert_backend_matches(&synthetic_scan(600), &parameters);
     }
 
-    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+    #[cfg(device_backend)]
     #[test]
     fn backend_matches_cpu_organized() {
         let mut parameters = organized();
@@ -521,7 +544,7 @@ mod tests {
         assert_backend_matches(&synthetic_scan(512), &parameters);
     }
 
-    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+    #[cfg(device_backend)]
     #[test]
     fn backend_rejects_organized_shape_mismatch() {
         assert!(normalize_on_backend(&mut synthetic_scan(100), &organized()).is_err());

@@ -482,7 +482,7 @@ impl SharedStats {
         stats.avg_cpu_percent = avg_cpu;
         stats.max_cpu_percent = max_cpu;
 
-        #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+        #[cfg(device_backend)]
         {
             let (gpu_used, gpu_total, gpu_util) = get_gpu_stats();
             stats.gpu_memory_used_mb = gpu_used;
@@ -602,7 +602,7 @@ fn get_cpu_usage_macos(last: Option<(u64, f64)>) -> (f64, (u64, f64)) {
     (-1.0, current)
 }
 
-#[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+#[cfg(device_backend)]
 fn get_gpu_stats() -> (f64, f64, f64) {
     #[cfg(feature = "metal")]
     {
@@ -631,6 +631,13 @@ fn get_gpu_stats() -> (f64, f64, f64) {
             return stats;
         }
     }
+    #[cfg(feature = "rocm")]
+    {
+        let stats = get_amdgpu_stats();
+        if stats != (0.0, 0.0, 0.0) {
+            return stats;
+        }
+    }
 
     #[cfg(feature = "vulkan")]
     {
@@ -653,7 +660,6 @@ fn get_jetson_gpu_stats() -> (f64, f64, f64) {
         .unwrap_or(0.0);
     (0.0, 0.0, gpu_util)
 }
-
 #[cfg(feature = "cuda")]
 fn get_nvidia_gpu_stats() -> (f64, f64, f64) {
     use std::process::Command;
@@ -677,6 +683,37 @@ fn get_nvidia_gpu_stats() -> (f64, f64, f64) {
                 parts[2].parse().unwrap_or(0.0),
             );
         }
+    }
+    (0.0, 0.0, 0.0)
+}
+/// The first AMD GPU as the amdgpu driver reports it, in (used MB, total MB,
+/// busy percent). VRAM and GTT count together, since an APU keeps most of its
+/// device memory in GTT.
+#[cfg(feature = "rocm")]
+fn get_amdgpu_stats() -> (f64, f64, f64) {
+    let Ok(cards) = std::fs::read_dir("/sys/class/drm") else {
+        return (0.0, 0.0, 0.0);
+    };
+    for card in cards.flatten() {
+        let device = card.path().join("device");
+        let read = |name: &str| {
+            std::fs::read_to_string(device.join(name))
+                .ok()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+        };
+        let is_amd = std::fs::read_to_string(device.join("vendor"))
+            .is_ok_and(|vendor| vendor.trim() == "0x1002");
+        let Some(busy) = read("gpu_busy_percent").filter(|_| is_amd) else {
+            continue;
+        };
+        let mb = |names: [&str; 2]| {
+            names.map(|n| read(n).unwrap_or(0.0)).iter().sum::<f64>() / (1024.0 * 1024.0)
+        };
+        return (
+            mb(["mem_info_vram_used", "mem_info_gtt_used"]),
+            mb(["mem_info_vram_total", "mem_info_gtt_total"]),
+            busy,
+        );
     }
     (0.0, 0.0, 0.0)
 }

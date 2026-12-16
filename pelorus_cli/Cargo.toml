@@ -17,6 +17,7 @@ semver = { version = "1", optional = true }
 pelorus_core = { workspace = true, features = ["std"] }
 pelorus_syncio = { workspace = true, default-features = false }
 pelorus_cuda = { optional = true, workspace = true }
+pelorus_rocm = { optional = true, workspace = true }
 pelorus_metal = { optional = true, workspace = true }
 pelorus_vulkan = { optional = true, workspace = true }
 pelorus_sync = { workspace = true, default-features = false, features = ["threads"] }
@@ -85,6 +86,7 @@ rayon = [
   "pelorus_reg/rayon",
   "ros_pointcloud2/rayon",
   "pelorus_cuda?/rayon",
+  "pelorus_rocm?/rayon",
   "pelorus_vulkan?/rayon",
 ]
 
@@ -154,6 +156,14 @@ cuda = [
   "dep:pelorus_cuda",
   "pelorus_reg/cuda",
   "pelorus_cuda/cuda_enable",
+]
+# AMD GPUs through HIP, needs ROCm to build, see docs/docs/install.md.
+rocm = [
+  "pelorus_syncio/rocm",
+  "dep:pelorus_rocm",
+  "pelorus_reg/rocm",
+  "pelorus_rocm/rocm_available",
+  "pelorus_rocm/rocm_enable",
 ]
 metal = [
   "pelorus_syncio/metal",
