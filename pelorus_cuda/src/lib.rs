@@ -1126,6 +1126,72 @@ impl CudaIntensity {
 mod tests {
     use super::*;
 
+    /// The bucket selection of the multiresolution eviction ranks the first
+    /// `excess` cells exactly like a full sort by the age/support ratio, as
+    /// pelorus_vulkan's `eviction_selection_matches_a_full_ranking`. Empty
+    /// cells never reach the eviction, the merge drops them first.
+    #[test]
+    fn eviction_selection_matches_a_full_ranking() {
+        static MAP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = MAP.lock().unwrap_or_else(|e| e.into_inner());
+        let stream = Stream::new();
+        cleanup_map();
+        init_multiresolution_map(&stream, 1000, 0.5, 1.0);
+        let scan = 5000u32;
+        for (n, spread) in [(1usize, 3u32), (300, 7), (5000, 50), (70_000, 2000)] {
+            // Few distinct ages and counts give many equal ratios, ties broken
+            // by key. Huge counts push the ratios to f32 rounding.
+            let keys: Vec<[i32; 3]> = (0..n as u64)
+                .map(|i| {
+                    [
+                        (i.wrapping_mul(2654435761) % 1031) as i32 - 515,
+                        (i % 13) as i32 - 6,
+                        (i % 5) as i32 - 2,
+                    ]
+                })
+                .collect();
+            let scans: Vec<u32> = (0..n as u64)
+                .map(|i| scan - (i.wrapping_mul(40503) % u64::from(spread)) as u32)
+                .collect();
+            let counts: Vec<u64> = (0..n as u64)
+                .map(|i| match i % 11 {
+                    0 => (1u64 << 60) + i,
+                    1 => (1u64 << 40) + i * 3,
+                    _ => 1 + i.wrapping_mul(7919) % 64,
+                })
+                .collect();
+            let mut expected: Vec<u32> = (0..n as u32).collect();
+            expected.sort_by(|&a, &b| {
+                let (a, b) = (a as usize, b as usize);
+                let pa = u128::from(scan - scans[a]) * u128::from(counts[b]);
+                let pb = u128::from(scan - scans[b]) * u128::from(counts[a]);
+                pb.cmp(&pa).then(keys[a].cmp(&keys[b]))
+            });
+            for excess in [1, n / 100 + 1, n / 3 + 1, n] {
+                let mut ranked = vec![0u32; n];
+                let candidates = unsafe {
+                    ffi::cuda_rank_eviction_for_test(
+                        stream.stream.raw,
+                        keys.as_ptr() as *const i32,
+                        scans.as_ptr(),
+                        counts.as_ptr(),
+                        n as u32,
+                        excess as u32,
+                        scan,
+                        ranked.as_mut_ptr(),
+                    )
+                } as usize;
+                assert!(candidates >= excess && candidates <= n);
+                assert_eq!(
+                    &ranked[..excess],
+                    &expected[..excess],
+                    "n={n} excess={excess} candidates={candidates}"
+                );
+            }
+        }
+        cleanup_map();
+    }
+
     #[test]
     fn cloud_gpu_roundtrip() {
         let stream = Stream::new();
