@@ -1,5 +1,5 @@
 #include <algorithm>
-#include "core/hip_wait.hpp"
+#include <core/cuda_wait.cuh>
 #include <array>
 #include <cassert>
 #include <chrono>
@@ -11,18 +11,18 @@
 #include <iostream>
 #include <mutex>
 
-#include <hipcub/hipcub.hpp>
-#include <hip/hip_runtime.h>
+#include <core/gpu_cub.cuh>
+#include <core/gpu_compat.cuh>
 
-#include <core/hip_stream.hpp>
-#include <rocm.h>
+#include <core/gpu_backend.cuh>
+#include <pelorus_gpu.h>
 
-#define HIP_CHECK(call)                                                       \
+#define CUDA_CHECK(call)                                                       \
     do {                                                                       \
-        hipError_t _e = (call);                                               \
-        if (_e != hipSuccess) {                                               \
-            fprintf(stderr, "HIP error %s:%d: %s\n", __FILE__, __LINE__,     \
-                    hipGetErrorString(_e));                                   \
+        cudaError_t _e = (call);                                               \
+        if (_e != cudaSuccess) {                                               \
+            fprintf(stderr, PELORUS_GPU_NAME " error %s:%d: %s\n", __FILE__, __LINE__,     \
+                    cudaGetErrorString(_e));                                   \
             exit(1);                                                           \
         }                                                                      \
     } while (0)
@@ -47,13 +47,13 @@ enum class DownsampleStage : size_t {
     Count
 };
 
-void destroy_event(hipEvent_t &event) {
+void destroy_event(cudaEvent_t &event) {
     if (event == nullptr) {
         return;
     }
-    const hipError_t err = hipEventDestroy(event);
-    if (err != hipSuccess && err != hipErrorDeinitialized) {
-        fprintf(stderr, "HIP event destroy failed: %s\n", hipGetErrorString(err));
+    const cudaError_t err = cudaEventDestroy(event);
+    if (err != cudaSuccess && err != cudaErrorCudartUnloading) {
+        fprintf(stderr, PELORUS_GPU_NAME " event destroy failed: %s\n", cudaGetErrorString(err));
     }
     event = nullptr;
 }
@@ -61,14 +61,14 @@ void destroy_event(hipEvent_t &event) {
 struct StageEventRecorder {
     static constexpr size_t kStageCount = static_cast<size_t>(DownsampleStage::Count);
 
-    std::array<hipEvent_t, kStageCount> starts{};
-    std::array<hipEvent_t, kStageCount> stops{};
+    std::array<cudaEvent_t, kStageCount> starts{};
+    std::array<cudaEvent_t, kStageCount> stops{};
     std::array<bool, kStageCount> recorded{};
 
     StageEventRecorder() {
         for (size_t i = 0; i < kStageCount; ++i) {
-            HIP_CHECK(hipEventCreateWithFlags(&starts[i], hipEventDefault));
-            HIP_CHECK(hipEventCreateWithFlags(&stops[i], hipEventDefault));
+            CUDA_CHECK(cudaEventCreateWithFlags(&starts[i], cudaEventDefault));
+            CUDA_CHECK(cudaEventCreateWithFlags(&stops[i], cudaEventDefault));
         }
     }
 
@@ -87,12 +87,12 @@ struct StageEventRecorder {
     void reset() { recorded.fill(false); }
 
     template <typename Fn>
-    void measure(DownsampleStage stage, hipStream_t stream, Fn &&enqueue) {
+    void measure(DownsampleStage stage, cudaStream_t stream, Fn &&enqueue) {
         const size_t i = index(stage);
         recorded[i] = true;
-        HIP_CHECK(hipEventRecord(starts[i], stream));
+        CUDA_CHECK(cudaEventRecord(starts[i], stream));
         enqueue();
-        HIP_CHECK(hipEventRecord(stops[i], stream));
+        CUDA_CHECK(cudaEventRecord(stops[i], stream));
     }
 
     double elapsed_ms(DownsampleStage stage) const {
@@ -102,7 +102,7 @@ struct StageEventRecorder {
         }
 
         float elapsed = 0.0f;
-        HIP_CHECK(hipEventElapsedTime(&elapsed, starts[i], stops[i]));
+        CUDA_CHECK(cudaEventElapsedTime(&elapsed, starts[i], stops[i]));
         return static_cast<double>(elapsed);
     }
 };
@@ -147,9 +147,9 @@ std::mutex g_scratch_mutex;
 template <typename T>
 void free_device(T *&ptr) {
     if (ptr != nullptr) {
-        hipError_t err = hipFree(ptr);
-        if (err != hipSuccess && err != hipErrorDeinitialized) {
-            fprintf(stderr, "HIP free failed: %s\n", hipGetErrorString(err));
+        cudaError_t err = cudaFree(ptr);
+        if (err != cudaSuccess && err != cudaErrorCudartUnloading) {
+            fprintf(stderr, PELORUS_GPU_NAME " free failed: %s\n", cudaGetErrorString(err));
         }
         ptr = nullptr;
     }
@@ -157,15 +157,15 @@ void free_device(T *&ptr) {
 
 template <typename T>
 void alloc_device(T *&ptr, size_t n) {
-    HIP_CHECK(hipMalloc(reinterpret_cast<void **>(&ptr), n * sizeof(T)));
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&ptr), n * sizeof(T)));
 }
 
 template <typename T>
 void free_host(T *&ptr) {
     if (ptr != nullptr) {
-        hipError_t err = hipHostFree(ptr);
-        if (err != hipSuccess && err != hipErrorDeinitialized) {
-            fprintf(stderr, "HIP host free failed: %s\n", hipGetErrorString(err));
+        cudaError_t err = cudaFreeHost(ptr);
+        if (err != cudaSuccess && err != cudaErrorCudartUnloading) {
+            fprintf(stderr, PELORUS_GPU_NAME " host free failed: %s\n", cudaGetErrorString(err));
         }
         ptr = nullptr;
     }
@@ -173,7 +173,7 @@ void free_host(T *&ptr) {
 
 template <typename T>
 void alloc_host(T *&ptr, size_t n) {
-    HIP_CHECK(hipHostMalloc(reinterpret_cast<void **>(&ptr), n * sizeof(T)));
+    CUDA_CHECK(cudaMallocHost(reinterpret_cast<void **>(&ptr), n * sizeof(T)));
 }
 
 void free_scratch() {
@@ -241,32 +241,32 @@ void ensure_temp_storage(uint32_t n) {
     size_t temp_bytes = 0;
     size_t max_temp_bytes = 0;
 
-    (void)hipcub::DeviceRadixSort::SortPairs(nullptr, temp_bytes, g_scratch.keys,
+    (void)cub::DeviceRadixSort::SortPairs(nullptr, temp_bytes, g_scratch.keys,
                                     g_scratch.keys_alt, g_scratch.order,
                                     g_scratch.order_alt, n);
     max_temp_bytes = std::max(max_temp_bytes, temp_bytes);
 
     temp_bytes = 0;
-    (void)hipcub::DeviceRunLengthEncode::Encode(nullptr, temp_bytes, g_scratch.keys_alt,
+    (void)cub::DeviceRunLengthEncode::Encode(nullptr, temp_bytes, g_scratch.keys_alt,
                                        g_scratch.unique_keys,
                                        g_scratch.run_counts,
                                        g_scratch.num_unique, n);
     max_temp_bytes = std::max(max_temp_bytes, temp_bytes);
 
     temp_bytes = 0;
-    (void)hipcub::DeviceScan::ExclusiveSum(nullptr, temp_bytes, g_scratch.run_counts,
+    (void)cub::DeviceScan::ExclusiveSum(nullptr, temp_bytes, g_scratch.run_counts,
                                   g_scratch.run_starts, n);
     max_temp_bytes = std::max(max_temp_bytes, temp_bytes);
 
     temp_bytes = 0;
-    (void)hipcub::DeviceRadixSort::SortPairs(nullptr, temp_bytes,
+    (void)cub::DeviceRadixSort::SortPairs(nullptr, temp_bytes,
                                     g_scratch.timestamp_keys,
                                     g_scratch.timestamp_keys_alt,
                                     g_scratch.order, g_scratch.order_alt, n);
     max_temp_bytes = std::max(max_temp_bytes, temp_bytes);
 
     temp_bytes = 0;
-    (void)hipcub::DeviceRadixSort::SortPairs(nullptr, temp_bytes,
+    (void)cub::DeviceRadixSort::SortPairs(nullptr, temp_bytes,
                                     g_scratch.pair_keys,
                                     g_scratch.pair_keys_alt,
                                     g_scratch.order, g_scratch.order_alt, n);
@@ -274,7 +274,7 @@ void ensure_temp_storage(uint32_t n) {
 
     if (g_scratch.cub_temp_bytes < max_temp_bytes) {
         free_device(g_scratch.cub_temp);
-        HIP_CHECK(hipMalloc(&g_scratch.cub_temp, max_temp_bytes));
+        CUDA_CHECK(cudaMalloc(&g_scratch.cub_temp, max_temp_bytes));
         g_scratch.cub_temp_bytes = max_temp_bytes;
     }
 }
@@ -412,7 +412,7 @@ uint32_t grid_dim(uint32_t n);
 // Stably sorts the order of `n` points by (timestamp, x, y, z, intensity) in
 // three passes over (z, intensity), (x, y) and the timestamp. Returns the
 // buffer holding the order, one of order and order_alt.
-uint32_t *sort_order_by_components(hipStream_t stream, const Point *points,
+uint32_t *sort_order_by_components(cudaStream_t stream, const Point *points,
                                    uint32_t n, bool numeric_order) {
     constexpr PointComponent pairs[][2] = {
         {PointComponent::Z, PointComponent::Intensity},
@@ -425,7 +425,7 @@ uint32_t *sort_order_by_components(hipStream_t stream, const Point *points,
             points, order, n, pair[0], pair[1], numeric_order,
             g_scratch.pair_keys);
         size_t temp_bytes = g_scratch.cub_temp_bytes;
-        (void)hipcub::DeviceRadixSort::SortPairs(
+        (void)cub::DeviceRadixSort::SortPairs(
             g_scratch.cub_temp, temp_bytes, g_scratch.pair_keys,
             g_scratch.pair_keys_alt, order, order_alt, n, 0, 64, stream);
         std::swap(order, order_alt);
@@ -434,7 +434,7 @@ uint32_t *sort_order_by_components(hipStream_t stream, const Point *points,
         points, order, n, PointComponent::Timestamp, numeric_order,
         g_scratch.timestamp_keys);
     size_t temp_bytes = g_scratch.cub_temp_bytes;
-    (void)hipcub::DeviceRadixSort::SortPairs(
+    (void)cub::DeviceRadixSort::SortPairs(
         g_scratch.cub_temp, temp_bytes, g_scratch.timestamp_keys,
         g_scratch.timestamp_keys_alt, order, order_alt, n, 0, 32, stream);
     return order_alt;
@@ -527,9 +527,9 @@ uint32_t downsample_points_impl(void *stream, const Point *points_cpu,
                                 uint32_t cloud_size, uint32_t point_skip,
                                 float voxel_size, Point *out_points,
                                 uint32_t out_capacity, Point *full_out,
-                                RocmDownsampleTimings *timings_out,
+                                GpuDownsampleTimings *timings_out,
                                 DownsampleOutputMode output_mode) {
-    RocmDownsampleTimings timings{};
+    GpuDownsampleTimings timings{};
     if (timings_out != nullptr) {
         *timings_out = timings;
     }
@@ -548,9 +548,9 @@ uint32_t downsample_points_impl(void *stream, const Point *points_cpu,
         return 0;
     }
 
-    rm::HipStream *stream_ = reinterpret_cast<rm::HipStream *>(stream);
+    rm::CudaStream *stream_ = reinterpret_cast<rm::CudaStream *>(stream);
     stream_->context().get()->use();
-    hipStream_t hip_stream = stream_->handle();
+    cudaStream_t cuda_stream = stream_->handle();
 
     std::lock_guard<std::mutex> lock(g_scratch_mutex);
     ensure_capacity(std::max(cloud_size, selected_size));
@@ -593,70 +593,70 @@ uint32_t downsample_points_impl(void *stream, const Point *points_cpu,
     };
 
     std::memcpy(g_scratch.host_input, points_cpu, cloud_size * sizeof(Point));
-    stage_timers.measure(DownsampleStage::Upload, hip_stream, [&]() {
-        HIP_CHECK(hipMemcpyAsync(g_scratch.input, g_scratch.host_input,
+    stage_timers.measure(DownsampleStage::Upload, cuda_stream, [&]() {
+        CUDA_CHECK(cudaMemcpyAsync(g_scratch.input, g_scratch.host_input,
                                    cloud_size * sizeof(Point),
-                                   hipMemcpyHostToDevice, hip_stream));
+                                   cudaMemcpyHostToDevice, cuda_stream));
     });
 
-    stage_timers.measure(DownsampleStage::KeyBuild, hip_stream, [&]() {
+    stage_timers.measure(DownsampleStage::KeyBuild, cuda_stream, [&]() {
         select_downsample_points_kernel<<<grid_dim(selected_size), THREADS, 0,
-                                          hip_stream>>>(
+                                          cuda_stream>>>(
             g_scratch.input, cloud_size, point_skip, g_scratch.selected,
             selected_size);
     });
 
     size_t temp_bytes = g_scratch.cub_temp_bytes;
     Point *sorted_points = nullptr;
-    stage_timers.measure(DownsampleStage::KeyedSort, hip_stream, [&]() {
+    stage_timers.measure(DownsampleStage::KeyedSort, cuda_stream, [&]() {
         // CPU preprocessing uses a full deterministic tuple key:
         // (voxel_hash, timestamp_bits, x_bits, y_bits, z_bits,
         // intensity_bits). CUB radix sort is stable, so sorting the secondary
         // fields from least to most significant before the voxel hash exactly
         // reproduces that lexicographic order.
         uint32_t *order = sort_order_by_components(
-            hip_stream, g_scratch.selected, selected_size, false);
+            cuda_stream, g_scratch.selected, selected_size, false);
         uint32_t *voxel_order =
             order == g_scratch.order ? g_scratch.order_alt : g_scratch.order;
         build_voxel_keys_kernel<<<grid_dim(selected_size), THREADS, 0,
-                                  hip_stream>>>(
+                                  cuda_stream>>>(
             g_scratch.selected, order, selected_size, voxel_size,
             g_scratch.keys);
         temp_bytes = g_scratch.cub_temp_bytes;
-        (void)hipcub::DeviceRadixSort::SortPairs(
+        (void)cub::DeviceRadixSort::SortPairs(
             g_scratch.cub_temp, temp_bytes, g_scratch.keys, g_scratch.keys_alt,
-            order, voxel_order, selected_size, 0, 32, hip_stream);
+            order, voxel_order, selected_size, 0, 32, cuda_stream);
         gather_points_kernel<<<grid_dim(selected_size), THREADS, 0,
-                               hip_stream>>>(g_scratch.selected, voxel_order,
+                               cuda_stream>>>(g_scratch.selected, voxel_order,
                                              selected_size,
                                              g_scratch.selected_alt);
         sorted_points = g_scratch.selected_alt;
     });
 
-    stage_timers.measure(DownsampleStage::RunLengthEncode, hip_stream, [&]() {
-        HIP_CHECK(hipMemsetAsync(g_scratch.run_counts, 0,
+    stage_timers.measure(DownsampleStage::RunLengthEncode, cuda_stream, [&]() {
+        CUDA_CHECK(cudaMemsetAsync(g_scratch.run_counts, 0,
                                    selected_size * sizeof(uint32_t),
-                                   hip_stream));
+                                   cuda_stream));
         temp_bytes = g_scratch.cub_temp_bytes;
-        (void)hipcub::DeviceRunLengthEncode::Encode(
+        (void)cub::DeviceRunLengthEncode::Encode(
             g_scratch.cub_temp, temp_bytes, g_scratch.keys_alt,
             g_scratch.unique_keys, g_scratch.run_counts, g_scratch.num_unique,
-            selected_size, hip_stream);
+            selected_size, cuda_stream);
     });
 
-    stage_timers.measure(DownsampleStage::RunStartsScan, hip_stream, [&]() {
+    stage_timers.measure(DownsampleStage::RunStartsScan, cuda_stream, [&]() {
         temp_bytes = g_scratch.cub_temp_bytes;
-        (void)hipcub::DeviceScan::ExclusiveSum(g_scratch.cub_temp, temp_bytes,
+        (void)cub::DeviceScan::ExclusiveSum(g_scratch.cub_temp, temp_bytes,
                                       g_scratch.run_counts,
                                       g_scratch.run_starts, selected_size,
-                                      hip_stream);
+                                      cuda_stream);
     });
 
     const auto unique_sync_start = std::chrono::steady_clock::now();
-    HIP_CHECK(hipMemcpyAsync(g_scratch.host_unique, g_scratch.num_unique,
-                               sizeof(uint32_t), hipMemcpyDeviceToHost,
-                               hip_stream));
-    HIP_CHECK(pelorus_wait_stream(hip_stream));
+    CUDA_CHECK(cudaMemcpyAsync(g_scratch.host_unique, g_scratch.num_unique,
+                               sizeof(uint32_t), cudaMemcpyDeviceToHost,
+                               cuda_stream));
+    CUDA_CHECK(pelorus_wait_stream(cuda_stream));
     uint32_t unique_count = *g_scratch.host_unique;
     timings.unique_count_sync_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
@@ -668,25 +668,25 @@ uint32_t downsample_points_impl(void *stream, const Point *points_cpu,
         return 0;
     }
 
-    stage_timers.measure(DownsampleStage::MedoidReduce, hip_stream, [&]() {
-        medoid_runs_kernel<<<grid_dim(unique_count), THREADS, 0, hip_stream>>>(
+    stage_timers.measure(DownsampleStage::MedoidReduce, cuda_stream, [&]() {
+        medoid_runs_kernel<<<grid_dim(unique_count), THREADS, 0, cuda_stream>>>(
             sorted_points, g_scratch.run_starts, g_scratch.run_counts,
             g_scratch.num_unique, g_scratch.medoids);
     });
 
-    stage_timers.measure(DownsampleStage::TimestampKeyBuild, hip_stream, [&]() {
+    stage_timers.measure(DownsampleStage::TimestampKeyBuild, cuda_stream, [&]() {
         // The actual key construction is included in the stable multi-pass
         // output sort below.
     });
 
     Point *ordered_medoids = nullptr;
-    stage_timers.measure(DownsampleStage::TimestampSort, hip_stream, [&]() {
+    stage_timers.measure(DownsampleStage::TimestampSort, cuda_stream, [&]() {
         // Match compare_point_timestamp:
         // (timestamp, x, y, z, intensity), all in numeric f32 order.
         uint32_t *order = sort_order_by_components(
-            hip_stream, g_scratch.medoids, unique_count, true);
+            cuda_stream, g_scratch.medoids, unique_count, true);
         gather_points_kernel<<<grid_dim(unique_count), THREADS, 0,
-                               hip_stream>>>(g_scratch.medoids, order,
+                               cuda_stream>>>(g_scratch.medoids, order,
                                              unique_count,
                                              g_scratch.medoids_alt);
         ordered_medoids = g_scratch.medoids_alt;
@@ -697,27 +697,27 @@ uint32_t downsample_points_impl(void *stream, const Point *points_cpu,
     // selected buffers are free after the medoid kernel.
     if (full_out != nullptr) {
         Point *full_sorted = nullptr;
-        stage_timers.measure(DownsampleStage::FullSort, hip_stream, [&]() {
+        stage_timers.measure(DownsampleStage::FullSort, cuda_stream, [&]() {
             uint32_t *order = sort_order_by_components(
-                hip_stream, g_scratch.input, cloud_size, true);
+                cuda_stream, g_scratch.input, cloud_size, true);
             gather_points_kernel<<<grid_dim(cloud_size), THREADS, 0,
-                                   hip_stream>>>(g_scratch.input, order,
+                                   cuda_stream>>>(g_scratch.input, order,
                                                  cloud_size, g_scratch.selected);
             full_sorted = g_scratch.selected;
         });
-        stage_timers.measure(DownsampleStage::FullDownload, hip_stream, [&]() {
-            HIP_CHECK(hipMemcpyAsync(g_scratch.host_full, full_sorted,
+        stage_timers.measure(DownsampleStage::FullDownload, cuda_stream, [&]() {
+            CUDA_CHECK(cudaMemcpyAsync(g_scratch.host_full, full_sorted,
                                      cloud_size * sizeof(Point),
-                                     hipMemcpyDeviceToHost, hip_stream));
+                                     cudaMemcpyDeviceToHost, cuda_stream));
         });
     }
 
     if (output_mode == DownsampleOutputMode::Host) {
         const auto download_start = std::chrono::steady_clock::now();
-        HIP_CHECK(hipMemcpyAsync(g_scratch.host_output, ordered_medoids,
+        CUDA_CHECK(cudaMemcpyAsync(g_scratch.host_output, ordered_medoids,
                                    unique_count * sizeof(Point),
-                                   hipMemcpyDeviceToHost, hip_stream));
-        HIP_CHECK(pelorus_wait_stream(hip_stream));
+                                   cudaMemcpyDeviceToHost, cuda_stream));
+        CUDA_CHECK(pelorus_wait_stream(cuda_stream));
         std::memcpy(out_points, g_scratch.host_output, unique_count * sizeof(Point));
         if (full_out != nullptr) {
             std::memcpy(full_out, g_scratch.host_full, cloud_size * sizeof(Point));
@@ -732,11 +732,11 @@ uint32_t downsample_points_impl(void *stream, const Point *points_cpu,
                      stage_timers.elapsed_ms(DownsampleStage::FullDownload));
     } else {
         if (out_points != ordered_medoids) {
-            HIP_CHECK(hipMemcpyAsync(out_points, ordered_medoids,
+            CUDA_CHECK(cudaMemcpyAsync(out_points, ordered_medoids,
                                        unique_count * sizeof(Point),
-                                       hipMemcpyDeviceToDevice, hip_stream));
+                                       cudaMemcpyDeviceToDevice, cuda_stream));
         }
-        HIP_CHECK(pelorus_wait_stream(hip_stream));
+        CUDA_CHECK(pelorus_wait_stream(cuda_stream));
         if (full_out != nullptr) {
             std::memcpy(full_out, g_scratch.host_full, cloud_size * sizeof(Point));
         }
@@ -749,12 +749,12 @@ uint32_t downsample_points_impl(void *stream, const Point *points_cpu,
 
 } // namespace
 
-extern "C" uint32_t rocm_downsample_points(void *stream, const Point *points_cpu,
+extern "C" uint32_t PELORUS_GPU_FN(downsample_points)(void *stream, const Point *points_cpu,
                                       uint32_t cloud_size,
                                       uint32_t point_skip,
                                       float voxel_size, Point *out_cpu,
                                       uint32_t out_capacity,
-                                      RocmDownsampleTimings *timings_out) {
+                                      GpuDownsampleTimings *timings_out) {
     try {
         return downsample_points_impl(stream, points_cpu, cloud_size, point_skip,
                                       voxel_size, out_cpu, out_capacity, nullptr,
@@ -768,10 +768,10 @@ extern "C" uint32_t rocm_downsample_points(void *stream, const Point *points_cpu
     }
 }
 
-extern "C" uint32_t rocm_downsample_points_device(
+extern "C" uint32_t PELORUS_GPU_FN(downsample_points_device)(
     void *stream, const Point *points_cpu, uint32_t cloud_size,
     uint32_t point_skip, float voxel_size, Point *out_gpu,
-    uint32_t out_capacity, RocmDownsampleTimings *timings_out) {
+    uint32_t out_capacity, GpuDownsampleTimings *timings_out) {
     try {
         return downsample_points_impl(stream, points_cpu, cloud_size, point_skip,
                                       voxel_size, out_gpu, out_capacity, nullptr,
@@ -785,10 +785,10 @@ extern "C" uint32_t rocm_downsample_points_device(
     }
 }
 
-extern "C" uint32_t rocm_downsample_and_sort_points(
+extern "C" uint32_t PELORUS_GPU_FN(downsample_and_sort_points)(
     void *stream, const Point *points_cpu, uint32_t cloud_size,
     uint32_t point_skip, float voxel_size, Point *out_cpu, uint32_t out_capacity,
-    Point *full_cpu, RocmDownsampleTimings *timings_out) {
+    Point *full_cpu, GpuDownsampleTimings *timings_out) {
     try {
         return downsample_points_impl(stream, points_cpu, cloud_size, point_skip,
                                       voxel_size, out_cpu, out_capacity, full_cpu,

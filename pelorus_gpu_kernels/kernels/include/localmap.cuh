@@ -1,8 +1,8 @@
 #pragma once
 
-#include <hip/hip_runtime.h>
+#include <core/gpu_compat.cuh>
 #include <cstdint>
-#include <rocm.h>
+#include <pelorus_gpu.h>
 
 struct GpuVoxelDist {
     int      lock_flag;      //  4 bytes, offset  0
@@ -46,10 +46,10 @@ struct PlanesParams {
 extern "C++" {
 #endif
 
-void     init_map_impl(hipStream_t stream, uint32_t capacity, float voxel_size,
+void     init_map_impl(cudaStream_t stream, uint32_t capacity, float voxel_size,
                        float sensitivity, float min_dist, uint32_t nbtype);
-void     add_to_map_impl(hipStream_t stream, Point* points, uint32_t n_points, Pose pose, uint32_t scan_id);
-uint32_t planes_impl(hipStream_t stream, Point* cloud, uint32_t cloud_size,
+void     add_to_map_impl(cudaStream_t stream, Point* points, uint32_t n_points, Pose pose, uint32_t scan_id);
+uint32_t planes_impl(cudaStream_t stream, Point* cloud, uint32_t cloud_size,
                      Pose lidar_to_imu, Pose pose, PointNormal* out_buff);
 void     get_map_impl(Point* points, uint32_t* size);
 uint32_t get_map_capacity_impl();
@@ -63,39 +63,39 @@ void     cleanup_map_impl();
 // Multiresolution GPU map (exact total capacity, no power-of-two rounding).
 bool multiresolution_active_impl();
 void init_multiresolution_impl(uint32_t capacity, float base, float sensitivity);
-void add_multiresolution_impl(hipStream_t, Point*, uint32_t, Pose, uint32_t);
-uint32_t planes_multiresolution_impl(hipStream_t, Point*, uint32_t, Pose, Pose, PointNormal*);
+void add_multiresolution_impl(cudaStream_t, Point*, uint32_t, Pose, uint32_t);
+uint32_t planes_multiresolution_impl(cudaStream_t, Point*, uint32_t, Pose, Pose, PointNormal*);
 uint32_t multiresolution_capacity_impl();
 uint32_t multiresolution_size_impl();
 void get_multiresolution_impl(Point*, uint32_t*);
 void cleanup_multiresolution_impl();
-uint32_t rank_eviction_for_test_impl(hipStream_t, const int32_t*, const uint32_t*,
+uint32_t rank_eviction_for_test_impl(cudaStream_t, const int32_t*, const uint32_t*,
                                      const uint64_t*, uint32_t, uint32_t, uint32_t,
                                      uint32_t*);
 bool intensity_active_impl();
 void intensity_init_impl(uint32_t max_images, uint32_t side, double pixel_size,
                          double tolerance);
-uint32_t intensity_upload_impl(hipStream_t stream, const Point *points,
+uint32_t intensity_upload_impl(cudaStream_t stream, const Point *points,
                                uint32_t n, ScanNormalization normalization);
-uint32_t intensity_scan_impl(hipStream_t stream, Point *out,
+uint32_t intensity_scan_impl(cudaStream_t stream, Point *out,
                              uint32_t capacity);
-uint32_t intensity_downsample_impl(hipStream_t stream, double step,
+uint32_t intensity_downsample_impl(cudaStream_t stream, double step,
                                    Pose pose, double inverse,
                                    IntensityDown *out, uint32_t capacity);
 // Normalize the intensities of the n device points in place, see
 // photometric.cu. Enqueued on stream without waiting.
-void scan_normalize_impl(hipStream_t stream, Point *points, uint32_t n,
+void scan_normalize_impl(cudaStream_t stream, Point *points, uint32_t n,
                          ScanNormalization normalization);
-uint32_t intensity_groups_impl(hipStream_t stream, Pose pose,
+uint32_t intensity_groups_impl(cudaStream_t stream, Pose pose,
                                IntensityGroup *out, uint32_t capacity);
-void intensity_apply_impl(hipStream_t stream, const uint32_t *evicted,
+void intensity_apply_impl(cudaStream_t stream, const uint32_t *evicted,
                           uint32_t n_evicted, const IntensityAssign *assigned,
                           uint32_t n_assigned);
-uint32_t intensity_take_views_impl(hipStream_t stream, IntensityView *out,
+uint32_t intensity_take_views_impl(cudaStream_t stream, IntensityView *out,
                                    uint32_t capacity);
 uint32_t intensity_take_freed_impl(uint32_t *out, uint32_t capacity);
-void intensity_samples_impl(hipStream_t stream,
+void intensity_samples_impl(cudaStream_t stream,
                             const IntensitySample *samples, uint32_t n);
-void intensity_rows_impl(hipStream_t stream, uint32_t n, Pose pose,
+void intensity_rows_impl(cudaStream_t stream, uint32_t n, Pose pose,
                          double weight, double huber, IntensityRow *out);
 void intensity_cleanup_impl();

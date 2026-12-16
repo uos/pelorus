@@ -6,8 +6,8 @@
 // normalization, which add in any order. build.rs compiles this file without
 // fused multiply-add, and the arc tangent is the libm (musl) algorithm, so the
 // image normalization matches the CPU bit for bit.
-#include <core/cuda_wait.cuh>
 #include <algorithm>
+#include <core/cuda_wait.cuh>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -15,17 +15,22 @@
 #include <iostream>
 #include <mutex>
 
-#include <cuda_runtime.h>
+#include <core/gpu_compat.cuh>
 
-#include <core/cuda_stream.cuh>
-#include <lib.h>
+// sqrtf and float division round correctly by default on both backends, with
+// nvcc's -prec-sqrt and -prec-div and with hipcc's
+// -fhip-fp32-correctly-rounded-divide-sqrt. HIP defines __fsqrt_rn as an
+// approximate square root, so the kernels use sqrtf.
+
+#include <core/gpu_backend.cuh>
+#include <pelorus_gpu.h>
 #include <localmap.cuh>
 
 #define PM_CHECK(call)                                                         \
     do {                                                                       \
         cudaError_t _e = (call);                                               \
         if (_e != cudaSuccess) {                                               \
-            fprintf(stderr, "CUDA error %s:%d: %s\n", __FILE__, __LINE__,     \
+            fprintf(stderr, PELORUS_GPU_NAME " error %s:%d: %s\n", __FILE__, __LINE__,     \
                     cudaGetErrorString(_e));                                   \
             exit(1);                                                           \
         }                                                                      \
@@ -264,7 +269,7 @@ __global__ void k_project(const uint32_t *p, const Point *points, int *pixel_of,
         pixel = int(row * width + col);
     } else {
         const Point pt = points[i];
-        const float horizontal = __fsqrt_rn(pt.x * pt.x + pt.y * pt.y);
+        const float horizontal = sqrtf(pt.x * pt.x + pt.y * pt.y);
         const float elevation =
             pm_atan2f(pt.z, horizontal) * __uint_as_float(0x42652ee1u);
         const float azimuth = pm_atan2f(pt.y, pt.x);
@@ -457,14 +462,14 @@ std::mutex g_pm_mutex;
 
 template <typename T> void pm_free(T *&ptr) {
     if (ptr != nullptr) {
-        cudaFree(ptr);
+        (void)cudaFree(ptr);
         ptr = nullptr;
     }
 }
 
 template <typename T> void pm_free_host(T *&ptr) {
     if (ptr != nullptr) {
-        cudaFreeHost(ptr);
+        (void)cudaFreeHost(ptr);
         ptr = nullptr;
     }
 }
@@ -578,7 +583,7 @@ __device__ uint32_t sn_cell(const Point &p) {
     const float tau = __uint_as_float(0x40c90fdbu);
     const float pi = __uint_as_float(0x40490fdbu);
     const float az = __fdiv_rn(pm_atan2f(p.y, p.x), tau) + 0.5f;
-    const float radius = __fsqrt_rn(p.x * p.x + p.y * p.y);
+    const float radius = sqrtf(p.x * p.x + p.y * p.y);
     const float el = __fdiv_rn(pm_atan2f(p.z, radius), pi) + 0.5f;
     const uint32_t col = pm_to_index(az * float(SN_COLS)) % SN_COLS;
     const uint32_t row = min(pm_to_index(el * float(SN_ROWS)), SN_ROWS - 1);
@@ -630,8 +635,8 @@ __global__ void k_sn_cells(const Point *points, uint32_t n, float scale, uint16_
         }
     }
     for (int offset = 16; offset > 0; offset >>= 1) {
-        low = min(low, __shfl_xor_sync(0xffffffffu, low, offset));
-        high = max(high, __shfl_xor_sync(0xffffffffu, high, offset));
+        low = min(low, pelorus_shfl_xor(low, offset));
+        high = max(high, pelorus_shfl_xor(high, offset));
     }
     if ((threadIdx.x & 31) == 0) {
         if (low != 0x7f800000u) {
@@ -734,7 +739,7 @@ void scan_normalize(cudaStream_t s, Point *points, uint32_t n, ScanNormalization
 
 } // namespace
 
-extern "C" bool photometric_normalize(void *stream, const Point *points, uint32_t n_points,
+extern "C" bool PELORUS_GPU_FN(photometric_normalize)(void *stream, const Point *points, uint32_t n_points,
                                       const uint32_t *params, uint32_t params_len,
                                       float *intensities_out) {
     try {

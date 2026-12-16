@@ -1,5 +1,5 @@
 //! Brightness normalization of the raw scan intensity on the device. See
-//! src/hip/photometric.hip.
+//! photometric.cu of pelorus_gpu_kernels.
 use crate::{Stream, ffi};
 use pelorus_core::PointXYZIT;
 

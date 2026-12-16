@@ -4,6 +4,7 @@
 #include <cstring>
 #include <iostream>
 #include <mutex>
+#include <pelorus_gpu.h>
 
 namespace rmagine {
 
@@ -34,6 +35,11 @@ extern "C" bool rocm_get_device_name(char *out, size_t out_len) {
   std::strncpy(out, prop.name, out_len - 1);
   out[out_len - 1] = '\0';
   return true;
+}
+
+extern "C" bool rocm_is_available() {
+  int count = 0;
+  return hipGetDeviceCount(&count) == hipSuccess && count > 0;
 }
 
 HipContext::HipContext(int device_id) : m_device(device_id) {

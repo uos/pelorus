@@ -1,24 +1,23 @@
+// CUB in its own namespace on CUDA, apart from the CUB of the other sources.
+#define CUB_WRAPPED_NAMESPACE pelorus_multires_cccl
 #include <algorithm>
-#include "core/hip_wait.hpp"
+#include <core/cuda_wait.cuh>
 #include <cassert>
 #include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <hip/hip_runtime.h>
-#include <hipcub/hipcub.hpp>
-#include <localmap.hpp>
+#include <core/gpu_cub.cuh>
+#include <localmap.cuh>
 #include <vector>
-
-namespace cub = hipcub;
 
 #define MR_CHECK(expr)                                                         \
   do {                                                                         \
     auto e = (expr);                                                           \
-    if (e != hipSuccess) {                                                    \
-      fprintf(stderr, "HIP multiresolution %s:%d: %s\n", __FILE__, __LINE__,  \
-              hipGetErrorString(e));                                          \
+    if (e != cudaSuccess) {                                                    \
+      fprintf(stderr, PELORUS_GPU_NAME " multiresolution %s:%d: %s\n",        \
+              __FILE__, __LINE__, cudaGetErrorString(e));                      \
       std::abort();                                                            \
     }                                                                          \
   } while (0)
@@ -32,15 +31,15 @@ template <class T> struct Buffer {
   Buffer &operator=(const Buffer &) = delete;
   ~Buffer() {
     if (p)
-      (void)hipFree(p);
+      (void)cudaFree(p);
   }
   void reserve(size_t n) {
     if (n <= capacity)
       return;
     if (p)
-      MR_CHECK(hipFree(p));
+      MR_CHECK(cudaFree(p));
     capacity = n + n / 2 + 1;
-    MR_CHECK(hipMalloc(&p, capacity * sizeof(T)));
+    MR_CHECK(cudaMalloc(&p, capacity * sizeof(T)));
   }
   void swap(Buffer &other) {
     std::swap(p, other.p);
@@ -131,7 +130,7 @@ struct State {
   uint32_t *selected_host = nullptr;
   ~State() {
     if (selected_host)
-      (void)hipHostFree(selected_host);
+      (void)cudaFreeHost(selected_host);
   }
 };
 static State *state = nullptr;
@@ -147,7 +146,7 @@ struct CellLess {
   }
 };
 // Invalid samples sort after all valid ones, so the valid ones need no
-// compaction before the sort: a stable sort leaves them in the order a sort of
+// compaction before the sort. A stable sort leaves them in the order a sort of
 // the compacted samples gives.
 struct SampleLess {
   __host__ __device__ bool operator()(const Sample &a, const Sample &b) const {
@@ -411,7 +410,7 @@ struct EvictKeyLess {
                                       const EvictKey &b) const {
     uint64_t age_a = a.age, age_b = b.age;
     uint64_t lo_a = age_a * b.count, lo_b = age_b * a.count, hi_a, hi_b;
-#ifdef __HIP_DEVICE_COMPILE__
+#ifdef PELORUS_GPU_DEVICE_COMPILE
     hi_a = __umul64hi(age_a, b.count);
     hi_b = __umul64hi(age_b, a.count);
 #else
@@ -778,75 +777,76 @@ template <class F> static void cub_call(F f) {
   s.temp.reserve(bytes);
   MR_CHECK(f(s.temp.p, bytes));
 }
-static uint32_t selected_count(hipStream_t stream) {
+static uint32_t selected_count(cudaStream_t stream) {
   auto &s = *state;
-  MR_CHECK(hipMemcpyAsync(s.selected_host, s.selected.p, sizeof(uint32_t),
-                           hipMemcpyDeviceToHost, stream));
+  MR_CHECK(cudaMemcpyAsync(s.selected_host, s.selected.p, sizeof(uint32_t),
+                           cudaMemcpyDeviceToHost, stream));
   MR_CHECK(pelorus_wait_stream(stream));
   return *s.selected_host;
 }
 // Order-preserving compaction of the items `op` keeps. Returns their count.
 template <class In, class Out, class Op>
-static uint32_t select_if(hipStream_t stream, In in, Out out, uint32_t n,
+static uint32_t select_if(cudaStream_t stream, In in, Out out, uint32_t n,
                           Op op) {
   if (!n)
     return 0;
   uint32_t *selected = state->selected.p;
   cub_call([&](void *temp, size_t &bytes) {
-    return hipcub::DeviceSelect::If(temp, bytes, in, out, selected, n, op, stream);
+    return cub::DeviceSelect::If(temp, bytes, in, out, selected, n, op, stream);
   });
   return selected_count(stream);
 }
 // Order-preserving compaction of the items whose flag `op` keeps.
 template <class In, class Flags, class Out, class Op>
-static uint32_t select_flagged_if(hipStream_t stream, In in, Flags flags,
+static uint32_t select_flagged_if(cudaStream_t stream, In in, Flags flags,
                                   Out out, uint32_t n, Op op) {
   if (!n)
     return 0;
   uint32_t *selected = state->selected.p;
   cub_call([&](void *temp, size_t &bytes) {
-    return hipcub::DeviceSelect::FlaggedIf(temp, bytes, in, flags, out, selected,
+    return cub::DeviceSelect::FlaggedIf(temp, bytes, in, flags, out, selected,
                                         n, op, stream);
   });
   return selected_count(stream);
 }
 // select_flagged_if without reading the count back, for a count known ahead.
+// Builds with PELORUS_GPU_SYNC_CHECKS read it back and check it.
 template <class In, class Flags, class Out, class Op>
-static void compact_flagged_if(hipStream_t stream, In in, Flags flags, Out out,
+static void compact_flagged_if(cudaStream_t stream, In in, Flags flags, Out out,
                                uint32_t n, Op op, uint32_t expected) {
   if (!n)
     return;
   uint32_t *selected = state->selected.p;
   cub_call([&](void *temp, size_t &bytes) {
-    return hipcub::DeviceSelect::FlaggedIf(temp, bytes, in, flags, out, selected,
+    return cub::DeviceSelect::FlaggedIf(temp, bytes, in, flags, out, selected,
                                         n, op, stream);
   });
-#ifdef PELORUS_ROCM_SYNC_CHECKS
+#ifdef PELORUS_GPU_SYNC_CHECKS
   assert(selected_count(stream) == expected);
 #endif
   (void)expected;
 }
 // Stable in-place sort by `less`.
 template <class T, class Less>
-static void stable_sort(hipStream_t stream, T *items, uint32_t n, Less less) {
+static void stable_sort(cudaStream_t stream, T *items, uint32_t n, Less less) {
   if (n < 2)
     return;
   cub_call([&](void *temp, size_t &bytes) {
-    return hipcub::DeviceMergeSort::StableSortKeys(temp, bytes, items, n, less,
+    return cub::DeviceMergeSort::StableSortKeys(temp, bytes, items, n, less,
                                                 stream);
   });
 }
 // Ranks the cells to evict into state->evict: its first `excess` entries are
 // the first `excess` of a full sort by EvictKeyLess. Returns the candidate
 // count. The cells must all be valid (count > 0), as after ValidCell.
-static uint32_t rank_eviction_candidates(hipStream_t stream, const Cell *cells,
+static uint32_t rank_eviction_candidates(cudaStream_t stream, const Cell *cells,
                                          uint32_t count, uint32_t excess,
                                          uint32_t scan) {
   auto &s = *state;
   s.evict.reserve(count);
   s.evict_hist.reserve(kEvictBuckets);
   s.evict_bucket.reserve(1);
-  MR_CHECK(hipMemsetAsync(s.evict_hist.p, 0, kEvictBuckets * sizeof(uint32_t),
+  MR_CHECK(cudaMemsetAsync(s.evict_hist.p, 0, kEvictBuckets * sizeof(uint32_t),
                           stream));
   evict_histogram<<<blocks(count), 256, 0, stream>>>(cells, count, scan,
                                                      s.evict_hist.p);
@@ -961,18 +961,18 @@ template <class T> struct Pinned {
   Pinned &operator=(const Pinned &) = delete;
   ~Pinned() {
     if (p)
-      (void)hipHostFree(p);
+      (void)cudaFreeHost(p);
   }
   void reserve(size_t n) {
     if (n <= capacity)
       return;
     if (p) {
       // A copy may still read or write the old memory.
-      MR_CHECK(hipDeviceSynchronize());
-      MR_CHECK(hipHostFree(p));
+      MR_CHECK(cudaDeviceSynchronize());
+      MR_CHECK(cudaFreeHost(p));
     }
     capacity = n + n / 2 + 1;
-    MR_CHECK(hipHostMalloc(&p, capacity * sizeof(T)));
+    MR_CHECK(cudaMallocHost(&p, capacity * sizeof(T)));
   }
 };
 // Device counters of the intensity pipeline.
@@ -1794,7 +1794,7 @@ void init_multiresolution_impl(uint32_t capacity, float base,
   s.counters.reserve(1);
   s.refit_count.reserve(1);
   s.selected.reserve(1);
-  MR_CHECK(hipHostMalloc(&s.selected_host, sizeof(uint32_t)));
+  MR_CHECK(cudaMallocHost(&s.selected_host, sizeof(uint32_t)));
   for (int i = 0; i < 4; ++i) {
     auto &l = s.level[i];
     l.budget = capacity / 4 + uint32_t(i < int(capacity % 4));
@@ -1809,14 +1809,14 @@ void init_multiresolution_impl(uint32_t capacity, float base,
       l.table_n *= 2;
     l.table.reserve(l.table_n);
     l.table_next.reserve(l.table_n);
-    MR_CHECK(hipMemset(l.table.p, 255, size_t(l.table_n) * sizeof(int4)));
+    MR_CHECK(cudaMemset(l.table.p, 255, size_t(l.table_n) * sizeof(int4)));
     // State 0 belongs to version 0, which is never current: all slots empty.
     l.miss_n = l.table_n;
     l.miss.reserve(l.miss_n);
-    MR_CHECK(hipMemset(l.miss.p, 0, size_t(l.miss_n) * sizeof(mr::MissSlot)));
+    MR_CHECK(cudaMemset(l.miss.p, 0, size_t(l.miss_n) * sizeof(mr::MissSlot)));
   }
 }
-void add_multiresolution_impl(hipStream_t stream, Point *points, uint32_t n,
+void add_multiresolution_impl(cudaStream_t stream, Point *points, uint32_t n,
                               Pose pose, uint32_t scan) {
   if (!n)
     return;
@@ -1834,7 +1834,7 @@ void add_multiresolution_impl(hipStream_t stream, Point *points, uint32_t n,
                                             s.scratch.p);
   uint32_t batches =
       select_if(stream, s.scratch.p, s.batches.p, n, ValidCell{});
-  // No cells means no valid samples: the map stays as it is.
+  // No cells means no valid samples. The map stays as it is.
   if (!batches)
     return;
   for (int i = 0; i < 4; ++i) {
@@ -1870,14 +1870,14 @@ void add_multiresolution_impl(hipStream_t stream, Point *points, uint32_t n,
       s.evicted.reserve(count);
       s.evicted_cells.reserve(excess);
       rank_eviction_candidates(stream, l.cells_next.p, count, excess, scan);
-      MR_CHECK(hipMemsetAsync(s.evicted.p, 0, count, stream));
+      MR_CHECK(cudaMemsetAsync(s.evicted.p, 0, count, stream));
       flag_evicted<<<blocks(excess), 256, 0, stream>>>(
           s.evict.p, excess, l.cells_next.p, s.evicted.p, s.evicted_cells.p);
       if (i == 1 && mr::intensity != nullptr) {
         // Evicted cells free their images.
         std::vector<Cell> gone(excess);
-        MR_CHECK(hipMemcpyAsync(gone.data(), s.evicted_cells.p,
-                                 excess * sizeof(Cell), hipMemcpyDeviceToHost,
+        MR_CHECK(cudaMemcpyAsync(gone.data(), s.evicted_cells.p,
+                                 excess * sizeof(Cell), cudaMemcpyDeviceToHost,
                                  stream));
         MR_CHECK(pelorus_wait_stream(stream));
         for (auto &c : gone)
@@ -1889,12 +1889,12 @@ void add_multiresolution_impl(hipStream_t stream, Point *points, uint32_t n,
       l.cells_next.swap(s.scratch);
     }
     Level prev = view(i), next = view_next(i, n_next);
-    MR_CHECK(hipMemsetAsync(next.table, 255, next.table_n * sizeof(int4),
+    MR_CHECK(cudaMemsetAsync(next.table, 255, next.table_n * sizeof(int4),
                              stream));
     if (n_next)
       index_cells<<<blocks(n_next), 256, 0, stream>>>(next);
     // Only fits next to this scan's updates, insertions and evictions change.
-    MR_CHECK(hipMemsetAsync(l.dirty.p, 0, n_next, stream));
+    MR_CHECK(cudaMemsetAsync(l.dirty.p, 0, n_next, stream));
     if (batches && n_next)
       mark_dirty<<<blocks(batches), 256, 0, stream>>>(s.batches.p, batches,
                                                       next, l.dirty.p);
@@ -1903,7 +1903,7 @@ void add_multiresolution_impl(hipStream_t stream, Point *points, uint32_t n,
                                                      l.dirty.p);
     if (n_next) {
       s.refit.reserve(n_next);
-      MR_CHECK(hipMemsetAsync(s.refit_count.p, 0, sizeof(uint32_t), stream));
+      MR_CHECK(cudaMemsetAsync(s.refit_count.p, 0, sizeof(uint32_t), stream));
       carry_fits<<<blocks(n_next), 256, 0, stream>>>(
           prev, next, l.dirty.p, s.refit.p, s.refit_count.p);
       refit_cells<<<blocks(n_next), 256, 0, stream>>>(next, s.refit.p,
@@ -1914,12 +1914,12 @@ void add_multiresolution_impl(hipStream_t stream, Point *points, uint32_t n,
     l.table.swap(l.table_next);
     l.n = n_next;
   }
-  MR_CHECK(hipGetLastError());
+  MR_CHECK(cudaGetLastError());
   MR_CHECK(pelorus_wait_stream(stream));
   // The map changed, so cached fits of absent cells are stale.
   ++s.version;
 }
-uint32_t planes_multiresolution_impl(hipStream_t stream, Point *cloud,
+uint32_t planes_multiresolution_impl(cudaStream_t stream, Point *cloud,
                                      uint32_t n, Pose ext, Pose pose,
                                      PointNormal *out) {
   if (!n)
@@ -1930,7 +1930,7 @@ uint32_t planes_multiresolution_impl(hipStream_t stream, Point *cloud,
   s.flags.reserve(n);
   uint32_t work_cap = 4 * n;
   s.work.reserve(work_cap);
-  MR_CHECK(hipMemsetAsync(s.counters.p, 0, sizeof(uint32_t), stream));
+  MR_CHECK(cudaMemsetAsync(s.counters.p, 0, sizeof(uint32_t), stream));
   collect_misses<<<blocks(n), 256, 0, stream>>>(
       cloud, n, ext, pose, view(0), view(1), view(2), view(3), s.version,
       s.work.p, work_cap, s.counters.p);
@@ -1942,7 +1942,7 @@ uint32_t planes_multiresolution_impl(hipStream_t stream, Point *cloud,
                                        s.planes.p, s.flags.p);
   uint32_t count =
       select_flagged_if(stream, s.planes.p, s.flags.p, out, n, Flag{});
-  MR_CHECK(hipGetLastError());
+  MR_CHECK(cudaGetLastError());
   return count;
 }
 uint32_t multiresolution_capacity_impl() {
@@ -1963,8 +1963,8 @@ void get_multiresolution_impl(Point *points, uint32_t *size) {
     if (!l.n)
       continue;
     std::vector<mr::Cell> cells(l.n);
-    MR_CHECK(hipMemcpy(cells.data(), l.cells.p, l.n * sizeof(mr::Cell),
-                        hipMemcpyDeviceToHost));
+    MR_CHECK(cudaMemcpy(cells.data(), l.cells.p, l.n * sizeof(mr::Cell),
+                        cudaMemcpyDeviceToHost));
     for (uint32_t i = 0; i < l.n; ++i) {
       Point p{};
       p.x = cells[i].d.mean[0];
@@ -1980,7 +1980,7 @@ void get_multiresolution_impl(Point *points, uint32_t *size) {
   }
   *size = total;
 }
-uint32_t rank_eviction_for_test_impl(hipStream_t stream, const int32_t *keys,
+uint32_t rank_eviction_for_test_impl(cudaStream_t stream, const int32_t *keys,
                                      const uint32_t *scans,
                                      const uint64_t *counts, uint32_t n,
                                      uint32_t excess, uint32_t scan,
@@ -1998,13 +1998,13 @@ uint32_t rank_eviction_for_test_impl(hipStream_t stream, const int32_t *keys,
   }
   auto &s = *state;
   s.scratch.reserve(n);
-  MR_CHECK(hipMemcpyAsync(s.scratch.p, host.data(), n * sizeof(Cell),
-                          hipMemcpyHostToDevice, stream));
+  MR_CHECK(cudaMemcpyAsync(s.scratch.p, host.data(), n * sizeof(Cell),
+                          cudaMemcpyHostToDevice, stream));
   const uint32_t candidates =
       rank_eviction_candidates(stream, s.scratch.p, n, excess, scan);
   std::vector<EvictKey> ranked_keys(candidates);
-  MR_CHECK(hipMemcpyAsync(ranked_keys.data(), s.evict.p,
-                          candidates * sizeof(EvictKey), hipMemcpyDeviceToHost,
+  MR_CHECK(cudaMemcpyAsync(ranked_keys.data(), s.evict.p,
+                          candidates * sizeof(EvictKey), cudaMemcpyDeviceToHost,
                           stream));
   MR_CHECK(pelorus_wait_stream(stream));
   for (uint32_t i = 0; i < candidates; ++i)
@@ -2046,32 +2046,32 @@ namespace mr {
 // Order-preserving compaction of the items whose flag `op` keeps. The count
 // stays on the device, so nothing waits.
 template <class In, class Flags, class Out, class Op>
-static void select_flagged_async(hipStream_t stream, In in, Flags flags,
+static void select_flagged_async(cudaStream_t stream, In in, Flags flags,
                                  Out out, uint32_t *count, uint32_t n, Op op) {
   cub_call([&](void *temp, size_t &bytes) {
-    return hipcub::DeviceSelect::FlaggedIf(temp, bytes, in, flags, out, count, n,
+    return cub::DeviceSelect::FlaggedIf(temp, bytes, in, flags, out, count, n,
                                         op, stream);
   });
 }
 // Read a device count and the items it counts. One wait in the common case:
 // the first copy takes as many items as `hint` guesses from the last call.
 template <class T>
-static uint32_t read_counted(hipStream_t stream, const uint32_t *count,
+static uint32_t read_counted(cudaStream_t stream, const uint32_t *count,
                              const T *items, uint32_t limit, uint32_t &hint,
                              Pinned<T> &host, T *out, uint32_t capacity) {
   auto &t = *intensity;
   host.reserve(limit);
   uint32_t guess = hint < limit ? hint : limit;
-  MR_CHECK(hipMemcpyAsync(t.count_host.p, count, sizeof(uint32_t),
-                           hipMemcpyDeviceToHost, stream));
+  MR_CHECK(cudaMemcpyAsync(t.count_host.p, count, sizeof(uint32_t),
+                           cudaMemcpyDeviceToHost, stream));
   if (guess)
-    MR_CHECK(hipMemcpyAsync(host.p, items, guess * sizeof(T),
-                             hipMemcpyDeviceToHost, stream));
+    MR_CHECK(cudaMemcpyAsync(host.p, items, guess * sizeof(T),
+                             cudaMemcpyDeviceToHost, stream));
   MR_CHECK(pelorus_wait_stream(stream));
   uint32_t n = *t.count_host.p;
   if (n > guess) {
-    MR_CHECK(hipMemcpyAsync(host.p + guess, items + guess,
-                             (n - guess) * sizeof(T), hipMemcpyDeviceToHost,
+    MR_CHECK(cudaMemcpyAsync(host.p + guess, items + guess,
+                             (n - guess) * sizeof(T), cudaMemcpyDeviceToHost,
                              stream));
     MR_CHECK(pelorus_wait_stream(stream));
   }
@@ -2083,7 +2083,7 @@ static uint32_t read_counted(hipStream_t stream, const uint32_t *count,
 }
 } // namespace mr
 
-uint32_t intensity_upload_impl(hipStream_t stream, const Point *points,
+uint32_t intensity_upload_impl(cudaStream_t stream, const Point *points,
                                uint32_t n, ScanNormalization normalization) {
   using namespace mr;
   auto &t = *intensity;
@@ -2093,25 +2093,25 @@ uint32_t intensity_upload_impl(hipStream_t stream, const Point *points,
   t.staged.reserve(n);
   memcpy(t.staged.p, points, size_t(n) * sizeof(Point));
   t.points.reserve(n);
-  MR_CHECK(hipMemcpyAsync(t.points.p, t.staged.p, size_t(n) * sizeof(Point),
-                           hipMemcpyHostToDevice, stream));
+  MR_CHECK(cudaMemcpyAsync(t.points.p, t.staged.p, size_t(n) * sizeof(Point),
+                           cudaMemcpyHostToDevice, stream));
   if (normalization.mode != 0)
     scan_normalize_impl(stream, t.points.p, n, normalization);
   return 1;
 }
-uint32_t intensity_scan_impl(hipStream_t stream, Point *out,
+uint32_t intensity_scan_impl(cudaStream_t stream, Point *out,
                              uint32_t capacity) {
   using namespace mr;
   auto &t = *intensity;
   uint32_t n = t.n_points < capacity ? t.n_points : capacity;
   if (n) {
-    MR_CHECK(hipMemcpyAsync(out, t.points.p, size_t(n) * sizeof(Point),
-                             hipMemcpyDeviceToHost, stream));
+    MR_CHECK(cudaMemcpyAsync(out, t.points.p, size_t(n) * sizeof(Point),
+                             cudaMemcpyDeviceToHost, stream));
     MR_CHECK(pelorus_wait_stream(stream));
   }
   return t.n_points;
 }
-uint32_t intensity_downsample_impl(hipStream_t stream, double step,
+uint32_t intensity_downsample_impl(cudaStream_t stream, double step,
                                    Pose pose, double inverse,
                                    IntensityDown *out, uint32_t capacity) {
   using namespace mr;
@@ -2137,11 +2137,11 @@ uint32_t intensity_downsample_impl(hipStream_t stream, double step,
   stable_sort(stream, t.down.p, n, DownLess{});
   down_emit<<<blocks(n), 256, 0, stream>>>(t.down.p, t.points.p, n,
                                            t.down_out.p);
-  MR_CHECK(hipGetLastError());
+  MR_CHECK(cudaGetLastError());
   return read_counted(stream, t.counts.p + kDownsampled, t.down_out.p, n,
                       t.down_hint, t.down_out_host, out, capacity);
 }
-uint32_t intensity_groups_impl(hipStream_t stream, Pose pose,
+uint32_t intensity_groups_impl(cudaStream_t stream, Pose pose,
                                IntensityGroup *out, uint32_t capacity) {
   using namespace mr;
   auto &t = *intensity;
@@ -2157,7 +2157,7 @@ uint32_t intensity_groups_impl(hipStream_t stream, Pose pose,
   t.groups.reserve(n);
   t.kept_groups.reserve(n);
   t.group_summaries.reserve(n);
-  MR_CHECK(hipMemsetAsync(t.counts.p, 0, kCounts * sizeof(uint32_t), stream));
+  MR_CHECK(cudaMemsetAsync(t.counts.p, 0, kCounts * sizeof(uint32_t), stream));
   Level l = view(1);
   intensity_records<<<blocks(n), 256, 0, stream>>>(t.points.p, n, pose,
                                                    l.resolution, t.records.p);
@@ -2173,13 +2173,13 @@ uint32_t intensity_groups_impl(hipStream_t stream, Pose pose,
                        t.counts.p + kKeptGroups, n, Flag{});
   summarize_groups<<<blocks(n), 256, 0, stream>>>(t.kept_groups.p, t.counts.p,
                                                   n, t.group_summaries.p);
-  MR_CHECK(hipGetLastError());
+  MR_CHECK(cudaGetLastError());
   t.n_groups = read_counted(stream, t.counts.p + kKeptGroups,
                             t.group_summaries.p, n, t.groups_hint,
                             t.group_summaries_host, out, capacity);
   return t.n_groups;
 }
-void intensity_apply_impl(hipStream_t stream, const uint32_t *evicted,
+void intensity_apply_impl(cudaStream_t stream, const uint32_t *evicted,
                           uint32_t n_evicted, const IntensityAssign *assigned,
                           uint32_t n_assigned) {
   using namespace mr;
@@ -2192,10 +2192,10 @@ void intensity_apply_impl(hipStream_t stream, const uint32_t *evicted,
     t.evicted.reserve(n_evicted);
     t.evicted_host.reserve(n_evicted);
     memcpy(t.evicted_host.p, evicted, n_evicted * sizeof(uint32_t));
-    MR_CHECK(hipMemcpyAsync(t.evicted.p, t.evicted_host.p,
+    MR_CHECK(cudaMemcpyAsync(t.evicted.p, t.evicted_host.p,
                              n_evicted * sizeof(uint32_t),
-                             hipMemcpyHostToDevice, stream));
-    MR_CHECK(hipMemsetAsync(t.evicted_flags.p, 0, t.max_images, stream));
+                             cudaMemcpyHostToDevice, stream));
+    MR_CHECK(cudaMemsetAsync(t.evicted_flags.p, 0, t.max_images, stream));
     flag_slots<<<blocks(n_evicted), 256, 0, stream>>>(t.evicted.p, n_evicted,
                                                       t.evicted_flags.p);
     if (l.n)
@@ -2206,9 +2206,9 @@ void intensity_apply_impl(hipStream_t stream, const uint32_t *evicted,
     t.assigned.reserve(n_assigned);
     t.assigned_host.reserve(n_assigned);
     memcpy(t.assigned_host.p, assigned, n_assigned * sizeof(IntensityAssign));
-    MR_CHECK(hipMemcpyAsync(t.assigned.p, t.assigned_host.p,
+    MR_CHECK(cudaMemcpyAsync(t.assigned.p, t.assigned_host.p,
                              n_assigned * sizeof(IntensityAssign),
-                             hipMemcpyHostToDevice, stream));
+                             cudaMemcpyHostToDevice, stream));
     assign_images<<<n_assigned, 256, 0, stream>>>(
         l.cells, t.kept_groups.p, t.assigned.p, t.headers.p, px, pixels);
   }
@@ -2231,13 +2231,13 @@ void intensity_apply_impl(hipStream_t stream, const uint32_t *evicted,
     t.views_host.reserve(t.n_groups);
     group_views<<<blocks(t.n_groups), 256, 0, stream>>>(
         l.cells, t.kept_groups.p, t.n_groups, t.headers.p, t.views.p);
-    MR_CHECK(hipMemcpyAsync(t.views_host.p, t.views.p,
+    MR_CHECK(cudaMemcpyAsync(t.views_host.p, t.views.p,
                              t.n_groups * sizeof(IntensityView),
-                             hipMemcpyDeviceToHost, stream));
+                             cudaMemcpyDeviceToHost, stream));
   }
-  MR_CHECK(hipGetLastError());
+  MR_CHECK(cudaGetLastError());
 }
-uint32_t intensity_take_views_impl(hipStream_t stream, IntensityView *out,
+uint32_t intensity_take_views_impl(cudaStream_t stream, IntensityView *out,
                                    uint32_t capacity) {
   auto &t = *mr::intensity;
   uint32_t n = t.n_views;
@@ -2258,7 +2258,7 @@ uint32_t intensity_take_freed_impl(uint32_t *out, uint32_t capacity) {
   freed.erase(freed.begin(), freed.begin() + n);
   return n;
 }
-void intensity_samples_impl(hipStream_t stream,
+void intensity_samples_impl(cudaStream_t stream,
                             const IntensitySample *samples, uint32_t n) {
   using namespace mr;
   auto &t = *intensity;
@@ -2268,11 +2268,11 @@ void intensity_samples_impl(hipStream_t stream,
   t.samples.reserve(n);
   t.samples_host.reserve(n);
   memcpy(t.samples_host.p, samples, n * sizeof(IntensitySample));
-  MR_CHECK(hipMemcpyAsync(t.samples.p, t.samples_host.p,
-                           n * sizeof(IntensitySample), hipMemcpyHostToDevice,
+  MR_CHECK(cudaMemcpyAsync(t.samples.p, t.samples_host.p,
+                           n * sizeof(IntensitySample), cudaMemcpyHostToDevice,
                            stream));
 }
-void intensity_rows_impl(hipStream_t stream, uint32_t n, Pose pose,
+void intensity_rows_impl(cudaStream_t stream, uint32_t n, Pose pose,
                          double weight, double huber, IntensityRow *out) {
   using namespace mr;
   auto &t = *intensity;
@@ -2287,8 +2287,8 @@ void intensity_rows_impl(hipStream_t stream, uint32_t n, Pose pose,
   photometric_rows<<<blocks(n), 256, 0, stream>>>(
       l, t.samples.p, n, pose, double(l.resolution), t.headers.p, px, t.side,
       t.pixel_size, weight, huber, t.rows.p);
-  MR_CHECK(hipMemcpyAsync(t.rows_host.p, t.rows.p, n * sizeof(IntensityRow),
-                           hipMemcpyDeviceToHost, stream));
+  MR_CHECK(cudaMemcpyAsync(t.rows_host.p, t.rows.p, n * sizeof(IntensityRow),
+                           cudaMemcpyDeviceToHost, stream));
   MR_CHECK(pelorus_wait_stream(stream));
   memcpy(out, t.rows_host.p, n * sizeof(IntensityRow));
 }

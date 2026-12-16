@@ -1,5 +1,5 @@
-#ifndef PELORUS_ROCM_PHOTOMETRIC_H
-#define PELORUS_ROCM_PHOTOMETRIC_H
+#ifndef PELORUS_GPU_PHOTOMETRIC_H
+#define PELORUS_GPU_PHOTOMETRIC_H
 
 #include <stdint.h>
 
@@ -13,7 +13,7 @@ extern "C" {
 // block of pelorus_sync::photometric::device_params. Writes one normalized
 // intensity per point to `intensities_out`, -1 for points without a pixel.
 // Returns false when the block does not describe `n_points` points.
-bool rocm_photometric_normalize(void *stream, const Point *points, uint32_t n_points,
+bool PELORUS_GPU_FN(photometric_normalize)(void *stream, const Point *points, uint32_t n_points,
                            const uint32_t *params, uint32_t params_len,
                            float *intensities_out);
 
@@ -22,4 +22,4 @@ bool rocm_photometric_normalize(void *stream, const Point *points, uint32_t n_po
 }
 #endif
 
-#endif // PELORUS_ROCM_PHOTOMETRIC_H
+#endif // PELORUS_GPU_PHOTOMETRIC_H

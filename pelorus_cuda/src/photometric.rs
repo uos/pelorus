@@ -1,5 +1,5 @@
 //! Brightness normalization of the raw scan intensity on the device. See
-//! src/src/photometric.cu.
+//! photometric.cu of pelorus_gpu_kernels.
 use crate::{Stream, ffi};
 use pelorus_core::PointXYZIT;
 
@@ -18,7 +18,7 @@ pub fn photometric_normalize_cuda(
     };
     assert_eq!(points.len(), intensities.len(), "one intensity per point");
     unsafe {
-        ffi::photometric_normalize(
+        ffi::cuda_photometric_normalize(
             stream.stream.raw,
             points.as_ptr() as *const ffi::Point,
             points.len() as u32,

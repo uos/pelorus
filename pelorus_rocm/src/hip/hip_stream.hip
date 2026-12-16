@@ -1,5 +1,5 @@
 #include <core/hip_stream.hpp>
-#include "core/hip_wait.hpp"
+#include <core/cuda_wait.cuh>
 
 #include <core/hip_context.hpp>
 #include <core/hip_debug.hpp>

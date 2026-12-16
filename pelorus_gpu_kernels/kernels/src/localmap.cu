@@ -1,34 +1,34 @@
-// HIP voxel-map kernels.
+// CUDA voxel-map kernels.
 //
 // The map update, LRU ranking, and plane-selection stages mirror the Metal and
 // Vulkan backends while using CUB for sorting and scans.
 
 #include <algorithm>
-#include "core/hip_wait.hpp"
+#include <core/cuda_wait.cuh>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <hip/hip_runtime.h>
+#include <core/gpu_compat.cuh>
 #include <unordered_map>
 #include <vector>
 
-#include <hipcub/hipcub.hpp>
+#include <core/gpu_cub.cuh>
 
-#include <rocm.h>
-#include <localmap.hpp>
+#include <pelorus_gpu.h>
+#include <localmap.cuh>
 
 static constexpr int      EMPTY_KEY   = INT_MIN;
 static constexpr uint32_t INVALID_IDX = UINT32_MAX;
 
-#define HIP_CHECK(call)                                                       \
+#define CUDA_CHECK(call)                                                       \
     do {                                                                       \
-        hipError_t _e = (call);                                               \
-        if (_e != hipSuccess) {                                               \
-            fprintf(stderr, "HIP error %s:%d: %s\n", __FILE__, __LINE__,     \
-                    hipGetErrorString(_e));                                   \
+        cudaError_t _e = (call);                                               \
+        if (_e != cudaSuccess) {                                               \
+            fprintf(stderr, PELORUS_GPU_NAME " error %s:%d: %s\n", __FILE__, __LINE__,     \
+                    cudaGetErrorString(_e));                                   \
             exit(1);                                                           \
         }                                                                      \
     } while (0)
@@ -730,10 +730,10 @@ struct HipMapState {
     int*      table_keys;   // size: table_cap
     uint32_t* table_vals;   // size: table_cap
 
-    // Device buffers. Do not use hipMallocManaged here: on the Jetson HIP
+    // Device buffers. Do not use cudaMallocManaged here: on the Jetson CUDA
     // driver a host load from a newly allocated managed page can fault even
-    // though hipMallocManaged reported success. Host observations of these
-    // buffers are made explicitly with hipMemcpy below.
+    // though cudaMallocManaged reported success. Host observations of these
+    // buffers are made explicitly with cudaMemcpy below.
     GpuVoxelDist* dist_buf;     // size: dist_cap
     int*          dist_keys;    // size: dist_cap
     uint32_t*     counter;
@@ -796,31 +796,31 @@ struct HipMapState {
           scratch_cap(0), trace_map_debug(false) {}
 
     ~HipMapState() {
-        if (table_keys)             (void)hipFree(table_keys);
-        if (table_vals)             (void)hipFree(table_vals);
-        if (dist_buf)               (void)hipFree(dist_buf);
-        if (dist_keys)              (void)hipFree(dist_keys);
-        if (counter)                (void)hipFree(counter);
-        if (d_add_cursor)           (void)hipFree(d_add_cursor);
-        if (d_lru_cursor)           (void)hipFree(d_lru_cursor);
-        if (d_num_unique)           (void)hipFree(d_num_unique);
-        if (scratch_keys)           (void)hipFree(scratch_keys);
-        if (scratch_keys_alt)       (void)hipFree(scratch_keys_alt);
-        if (scratch_indices)        (void)hipFree(scratch_indices);
-        if (scratch_indices_alt)    (void)hipFree(scratch_indices_alt);
-        if (scratch_run_starts)     (void)hipFree(scratch_run_starts);
-        if (scratch_run_counts)     (void)hipFree(scratch_run_counts);
-        if (scratch_unique_keys)    (void)hipFree(scratch_unique_keys);
-        if (scratch_target_indices) (void)hipFree(scratch_target_indices);
-        if (scratch_update_flags)   (void)hipFree(scratch_update_flags);
-        if (scratch_is_new)         (void)hipFree(scratch_is_new);
-        if (scratch_new_offset)     (void)hipFree(scratch_new_offset);
-        if (scratch_sorted_points)  (void)hipFree(scratch_sorted_points);
-        if (scratch_plane_flags)    (void)hipFree(scratch_plane_flags);
-        if (scratch_compacted_planes) (void)hipFree(scratch_compacted_planes);
-        if (d_selected_planes)      (void)hipFree(d_selected_planes);
-        if (d_lru_mapping)          (void)hipFree(d_lru_mapping);
-        if (d_cub_temp_storage)     (void)hipFree(d_cub_temp_storage);
+        if (table_keys)             (void)cudaFree(table_keys);
+        if (table_vals)             (void)cudaFree(table_vals);
+        if (dist_buf)               (void)cudaFree(dist_buf);
+        if (dist_keys)              (void)cudaFree(dist_keys);
+        if (counter)                (void)cudaFree(counter);
+        if (d_add_cursor)           (void)cudaFree(d_add_cursor);
+        if (d_lru_cursor)           (void)cudaFree(d_lru_cursor);
+        if (d_num_unique)           (void)cudaFree(d_num_unique);
+        if (scratch_keys)           (void)cudaFree(scratch_keys);
+        if (scratch_keys_alt)       (void)cudaFree(scratch_keys_alt);
+        if (scratch_indices)        (void)cudaFree(scratch_indices);
+        if (scratch_indices_alt)    (void)cudaFree(scratch_indices_alt);
+        if (scratch_run_starts)     (void)cudaFree(scratch_run_starts);
+        if (scratch_run_counts)     (void)cudaFree(scratch_run_counts);
+        if (scratch_unique_keys)    (void)cudaFree(scratch_unique_keys);
+        if (scratch_target_indices) (void)cudaFree(scratch_target_indices);
+        if (scratch_update_flags)   (void)cudaFree(scratch_update_flags);
+        if (scratch_is_new)         (void)cudaFree(scratch_is_new);
+        if (scratch_new_offset)     (void)cudaFree(scratch_new_offset);
+        if (scratch_sorted_points)  (void)cudaFree(scratch_sorted_points);
+        if (scratch_plane_flags)    (void)cudaFree(scratch_plane_flags);
+        if (scratch_compacted_planes) (void)cudaFree(scratch_compacted_planes);
+        if (d_selected_planes)      (void)cudaFree(d_selected_planes);
+        if (d_lru_mapping)          (void)cudaFree(d_lru_mapping);
+        if (d_cub_temp_storage)     (void)cudaFree(d_cub_temp_storage);
     }
 };
 
@@ -831,48 +831,48 @@ static HipMapState* g_state = nullptr;
 static inline int grid_dim(uint32_t n) { return (n + 255) / 256; }
 
 static void alloc_scratch(HipMapState* s, size_t new_cap) {
-    if (s->scratch_keys)           HIP_CHECK(hipFree(s->scratch_keys));
-    if (s->scratch_keys_alt)       HIP_CHECK(hipFree(s->scratch_keys_alt));
-    if (s->scratch_indices)        HIP_CHECK(hipFree(s->scratch_indices));
-    if (s->scratch_indices_alt)    HIP_CHECK(hipFree(s->scratch_indices_alt));
-    if (s->scratch_run_starts)     HIP_CHECK(hipFree(s->scratch_run_starts));
-    if (s->scratch_run_counts)     HIP_CHECK(hipFree(s->scratch_run_counts));
-    if (s->scratch_unique_keys)    HIP_CHECK(hipFree(s->scratch_unique_keys));
-    if (s->scratch_target_indices) HIP_CHECK(hipFree(s->scratch_target_indices));
-    if (s->scratch_update_flags)   HIP_CHECK(hipFree(s->scratch_update_flags));
-    if (s->scratch_is_new)         HIP_CHECK(hipFree(s->scratch_is_new));
-    if (s->scratch_new_offset)     HIP_CHECK(hipFree(s->scratch_new_offset));
-    if (s->scratch_sorted_points)  HIP_CHECK(hipFree(s->scratch_sorted_points));
-    if (s->scratch_plane_flags)    HIP_CHECK(hipFree(s->scratch_plane_flags));
-    if (s->scratch_compacted_planes) HIP_CHECK(hipFree(s->scratch_compacted_planes));
+    if (s->scratch_keys)           CUDA_CHECK(cudaFree(s->scratch_keys));
+    if (s->scratch_keys_alt)       CUDA_CHECK(cudaFree(s->scratch_keys_alt));
+    if (s->scratch_indices)        CUDA_CHECK(cudaFree(s->scratch_indices));
+    if (s->scratch_indices_alt)    CUDA_CHECK(cudaFree(s->scratch_indices_alt));
+    if (s->scratch_run_starts)     CUDA_CHECK(cudaFree(s->scratch_run_starts));
+    if (s->scratch_run_counts)     CUDA_CHECK(cudaFree(s->scratch_run_counts));
+    if (s->scratch_unique_keys)    CUDA_CHECK(cudaFree(s->scratch_unique_keys));
+    if (s->scratch_target_indices) CUDA_CHECK(cudaFree(s->scratch_target_indices));
+    if (s->scratch_update_flags)   CUDA_CHECK(cudaFree(s->scratch_update_flags));
+    if (s->scratch_is_new)         CUDA_CHECK(cudaFree(s->scratch_is_new));
+    if (s->scratch_new_offset)     CUDA_CHECK(cudaFree(s->scratch_new_offset));
+    if (s->scratch_sorted_points)  CUDA_CHECK(cudaFree(s->scratch_sorted_points));
+    if (s->scratch_plane_flags)    CUDA_CHECK(cudaFree(s->scratch_plane_flags));
+    if (s->scratch_compacted_planes) CUDA_CHECK(cudaFree(s->scratch_compacted_planes));
 
-    HIP_CHECK(hipMalloc(&s->scratch_keys,           new_cap * sizeof(int)));
-    HIP_CHECK(hipMalloc(&s->scratch_keys_alt,       new_cap * sizeof(int)));
-    HIP_CHECK(hipMalloc(&s->scratch_indices,        new_cap * sizeof(uint32_t)));
-    HIP_CHECK(hipMalloc(&s->scratch_indices_alt,    new_cap * sizeof(uint32_t)));
-    HIP_CHECK(hipMalloc(&s->scratch_run_starts,     new_cap * sizeof(uint32_t)));
-    HIP_CHECK(hipMalloc(&s->scratch_run_counts,     new_cap * sizeof(uint32_t)));
-    HIP_CHECK(hipMalloc(&s->scratch_unique_keys,    new_cap * sizeof(int)));
-    HIP_CHECK(hipMalloc(&s->scratch_target_indices, new_cap * sizeof(uint32_t)));
-    HIP_CHECK(hipMalloc(&s->scratch_update_flags,   new_cap * sizeof(uint32_t)));
-    HIP_CHECK(hipMalloc(&s->scratch_is_new,         new_cap * sizeof(uint32_t)));
-    HIP_CHECK(hipMalloc(&s->scratch_new_offset,     new_cap * sizeof(uint32_t)));
-    HIP_CHECK(hipMalloc(&s->scratch_sorted_points,  new_cap * sizeof(Point)));
-    HIP_CHECK(hipMalloc(&s->scratch_plane_flags,    new_cap * sizeof(uint8_t)));
-    HIP_CHECK(hipMalloc(&s->scratch_compacted_planes, new_cap * sizeof(PointNormal)));
+    CUDA_CHECK(cudaMalloc(&s->scratch_keys,           new_cap * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&s->scratch_keys_alt,       new_cap * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&s->scratch_indices,        new_cap * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&s->scratch_indices_alt,    new_cap * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&s->scratch_run_starts,     new_cap * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&s->scratch_run_counts,     new_cap * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&s->scratch_unique_keys,    new_cap * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&s->scratch_target_indices, new_cap * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&s->scratch_update_flags,   new_cap * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&s->scratch_is_new,         new_cap * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&s->scratch_new_offset,     new_cap * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&s->scratch_sorted_points,  new_cap * sizeof(Point)));
+    CUDA_CHECK(cudaMalloc(&s->scratch_plane_flags,    new_cap * sizeof(uint8_t)));
+    CUDA_CHECK(cudaMalloc(&s->scratch_compacted_planes, new_cap * sizeof(PointNormal)));
 
     s->scratch_cap = new_cap;
 }
 
 static void ensure_cub_temp_storage(HipMapState* s, size_t required_bytes) {
     if (s->cub_temp_storage_bytes < required_bytes) {
-        if (s->d_cub_temp_storage) HIP_CHECK(hipFree(s->d_cub_temp_storage));
-        HIP_CHECK(hipMalloc(&s->d_cub_temp_storage, required_bytes));
+        if (s->d_cub_temp_storage) CUDA_CHECK(cudaFree(s->d_cub_temp_storage));
+        CUDA_CHECK(cudaMalloc(&s->d_cub_temp_storage, required_bytes));
         s->cub_temp_storage_bytes = required_bytes;
     }
 }
 
-void init_map_impl(hipStream_t stream, uint32_t capacity, float voxel_size,
+void init_map_impl(cudaStream_t stream, uint32_t capacity, float voxel_size,
                    float sensitivity, float min_dist, uint32_t nbtype) {
     assert(g_state == nullptr && "init_map_impl called twice");
 
@@ -883,34 +883,34 @@ void init_map_impl(hipStream_t stream, uint32_t capacity, float voxel_size,
     HipMapState* s = g_state;
 
     // GPU-only buffers
-    HIP_CHECK(hipMalloc(&s->table_keys, table_cap * sizeof(int)));
-    HIP_CHECK(hipMalloc(&s->table_vals, table_cap * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&s->table_keys, table_cap * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&s->table_vals, table_cap * sizeof(uint32_t)));
 
-    HIP_CHECK(hipMalloc(&s->dist_buf,     dist_cap * sizeof(GpuVoxelDist)));
-    HIP_CHECK(hipMalloc(&s->dist_keys,    dist_cap * sizeof(int)));
-    HIP_CHECK(hipMalloc(&s->counter,      sizeof(uint32_t)));
-    HIP_CHECK(hipMalloc(&s->d_add_cursor, sizeof(uint32_t)));
-    HIP_CHECK(hipMalloc(&s->d_lru_cursor, sizeof(uint32_t)));
-    HIP_CHECK(hipMalloc(&s->d_num_unique, sizeof(uint32_t)));
-    HIP_CHECK(hipMalloc(&s->d_selected_planes, sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&s->dist_buf,     dist_cap * sizeof(GpuVoxelDist)));
+    CUDA_CHECK(cudaMalloc(&s->dist_keys,    dist_cap * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&s->counter,      sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&s->d_add_cursor, sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&s->d_lru_cursor, sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&s->d_num_unique, sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&s->d_selected_planes, sizeof(uint32_t)));
 
     // LRU buffers
-    HIP_CHECK(hipMalloc(&s->d_lru_mapping,     dist_cap * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&s->d_lru_mapping,     dist_cap * sizeof(uint32_t)));
     // Zero dist_buf. Fill dist_keys with EMPTY_KEY.
-    HIP_CHECK(hipMemsetAsync(s->dist_buf, 0, dist_cap * sizeof(GpuVoxelDist), stream));
+    CUDA_CHECK(cudaMemsetAsync(s->dist_buf, 0, dist_cap * sizeof(GpuVoxelDist), stream));
     std::vector<int> h_keys(dist_cap, EMPTY_KEY);
-    HIP_CHECK(hipMemcpyAsync(s->dist_keys, h_keys.data(), dist_cap * sizeof(int), hipMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(s->dist_keys, h_keys.data(), dist_cap * sizeof(int), cudaMemcpyHostToDevice, stream));
 
     // Initial LRU mapping: 0, 1, 2, ...
     std::vector<uint32_t> h_lru(dist_cap);
     for (uint32_t i = 0; i < dist_cap; i++) h_lru[i] = i;
-    HIP_CHECK(hipMemcpyAsync(s->d_lru_mapping, h_lru.data(), dist_cap * sizeof(uint32_t), hipMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(s->d_lru_mapping, h_lru.data(), dist_cap * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
 
-    HIP_CHECK(hipMemsetAsync(s->counter, 0, sizeof(uint32_t), stream));
-    HIP_CHECK(hipMemsetAsync(s->d_add_cursor, 0, sizeof(uint32_t), stream));
-    HIP_CHECK(hipMemsetAsync(s->d_lru_cursor, 0, sizeof(uint32_t), stream));
-    HIP_CHECK(hipMemsetAsync(s->d_num_unique, 0, sizeof(uint32_t), stream));
-    HIP_CHECK(hipMemsetAsync(s->d_selected_planes, 0, sizeof(uint32_t), stream));
+    CUDA_CHECK(cudaMemsetAsync(s->counter, 0, sizeof(uint32_t), stream));
+    CUDA_CHECK(cudaMemsetAsync(s->d_add_cursor, 0, sizeof(uint32_t), stream));
+    CUDA_CHECK(cudaMemsetAsync(s->d_lru_cursor, 0, sizeof(uint32_t), stream));
+    CUDA_CHECK(cudaMemsetAsync(s->d_num_unique, 0, sizeof(uint32_t), stream));
+    CUDA_CHECK(cudaMemsetAsync(s->d_selected_planes, 0, sizeof(uint32_t), stream));
 
     // Scratch buffers start at minimum size and grow on first add_to_map_impl.
     alloc_scratch(s, 1);
@@ -922,14 +922,14 @@ void init_map_impl(hipStream_t stream, uint32_t capacity, float voxel_size,
     s->min_dist     = min_dist;
     s->scan_number  = 0;
     s->nbtype       = nbtype;
-    s->trace_map_debug = (std::getenv("PELORUS_ROCM_TRACE_MAP") != nullptr);
+    s->trace_map_debug = (std::getenv(PELORUS_GPU_TRACE_MAP_ENV) != nullptr);
 
     // Init hashmap
     hashmap_init_kernel<<<grid_dim(table_cap), 256, 0, stream>>>(s->table_keys, table_cap);
-    HIP_CHECK(pelorus_wait_stream(stream));
+    CUDA_CHECK(pelorus_wait_stream(stream));
 }
 
-void add_to_map_impl(hipStream_t stream, Point* points, uint32_t n_points, Pose pose, uint32_t scan_id) {
+void add_to_map_impl(cudaStream_t stream, Point* points, uint32_t n_points, Pose pose, uint32_t scan_id) {
     if (multiresolution_active_impl()) { add_multiresolution_impl(stream, points, n_points, pose, scan_id); return; }
     HipMapState* s = g_state;
     assert(s != nullptr);
@@ -946,24 +946,24 @@ void add_to_map_impl(hipStream_t stream, Point* points, uint32_t n_points, Pose 
 
     // ── 1. Calculate temp storage requirements for CUB ──
     size_t temp_storage_bytes = 0;
-    (void)hipcub::DeviceRadixSort::SortPairs(nullptr, temp_storage_bytes,
+    (void)cub::DeviceRadixSort::SortPairs(nullptr, temp_storage_bytes,
         s->scratch_keys, s->scratch_keys_alt, s->scratch_indices, s->scratch_indices_alt, n_points);
     size_t sort_bytes = temp_storage_bytes;
 
     temp_storage_bytes = 0;
-    (void)hipcub::DeviceRunLengthEncode::Encode(nullptr, temp_storage_bytes,
+    (void)cub::DeviceRunLengthEncode::Encode(nullptr, temp_storage_bytes,
         s->scratch_keys_alt, s->scratch_unique_keys, s->scratch_run_counts, s->d_num_unique, n_points);
     size_t encode_bytes = temp_storage_bytes;
 
     temp_storage_bytes = 0;
-    (void)hipcub::DeviceScan::ExclusiveSum(nullptr, temp_storage_bytes,
+    (void)cub::DeviceScan::ExclusiveSum(nullptr, temp_storage_bytes,
         s->scratch_run_counts, s->scratch_run_starts, n_points);
     size_t scan_bytes = temp_storage_bytes;
 
     temp_storage_bytes = 0;
     LruIndexLess lru_less{
         s->dist_buf, s->d_add_cursor, s->dist_cap, scan_number};
-    (void)hipcub::DeviceMergeSort::SortKeys(nullptr, temp_storage_bytes,
+    (void)cub::DeviceMergeSort::SortKeys(nullptr, temp_storage_bytes,
         s->d_lru_mapping, s->dist_cap, lru_less);
     size_t lru_bytes = temp_storage_bytes;
 
@@ -994,18 +994,18 @@ void add_to_map_impl(hipStream_t stream, Point* points, uint32_t n_points, Pose 
 
     // Sort (key, index) pairs
     temp_storage_bytes = s->cub_temp_storage_bytes;
-    (void)hipcub::DeviceRadixSort::SortPairs(s->d_cub_temp_storage, temp_storage_bytes,
+    (void)cub::DeviceRadixSort::SortPairs(s->d_cub_temp_storage, temp_storage_bytes,
         s->scratch_keys, s->scratch_keys_alt, s->scratch_indices, s->scratch_indices_alt, n_points, 0, 32, stream);
 
     // Run-length encode
-    HIP_CHECK(hipMemsetAsync(s->scratch_run_counts, 0, n_points * sizeof(uint32_t), stream));
+    CUDA_CHECK(cudaMemsetAsync(s->scratch_run_counts, 0, n_points * sizeof(uint32_t), stream));
     temp_storage_bytes = s->cub_temp_storage_bytes;
-    (void)hipcub::DeviceRunLengthEncode::Encode(s->d_cub_temp_storage, temp_storage_bytes,
+    (void)cub::DeviceRunLengthEncode::Encode(s->d_cub_temp_storage, temp_storage_bytes,
         s->scratch_keys_alt, s->scratch_unique_keys, s->scratch_run_counts, s->d_num_unique, n_points, stream);
 
     // Exclusive scan for run starts
     temp_storage_bytes = s->cub_temp_storage_bytes;
-    (void)hipcub::DeviceScan::ExclusiveSum(s->d_cub_temp_storage, temp_storage_bytes,
+    (void)cub::DeviceScan::ExclusiveSum(s->d_cub_temp_storage, temp_storage_bytes,
         s->scratch_run_counts, s->scratch_run_starts, n_points, stream);
 
     // Assign target indices (classify → scan → assign → finalize)
@@ -1014,7 +1014,7 @@ void add_to_map_impl(hipStream_t stream, Point* points, uint32_t n_points, Pose 
         s->scratch_target_indices, s->scratch_update_flags, s->scratch_is_new);
 
     temp_storage_bytes = s->cub_temp_storage_bytes;
-    (void)hipcub::DeviceScan::ExclusiveSum(s->d_cub_temp_storage, temp_storage_bytes,
+    (void)cub::DeviceScan::ExclusiveSum(s->d_cub_temp_storage, temp_storage_bytes,
         s->scratch_is_new, s->scratch_new_offset, n_points, stream);
 
     assign_new_targets_kernel<<<grid_dim(n_points), 256, 0, stream>>>(
@@ -1046,24 +1046,24 @@ void add_to_map_impl(hipStream_t stream, Point* points, uint32_t n_points, Pose 
     initialize_lru_mapping_kernel<<<grid_dim(s->dist_cap), 256, 0, stream>>>(
         s->d_lru_mapping, s->dist_cap);
     temp_storage_bytes = s->cub_temp_storage_bytes;
-    (void)hipcub::DeviceMergeSort::SortKeys(s->d_cub_temp_storage, temp_storage_bytes,
+    (void)cub::DeviceMergeSort::SortKeys(s->d_cub_temp_storage, temp_storage_bytes,
         s->d_lru_mapping, s->dist_cap, lru_less, stream);
 
     if (s->trace_map_debug && ((scan_number % 100u) == 0u)) {
-        HIP_CHECK(pelorus_wait_stream(stream));
+        CUDA_CHECK(pelorus_wait_stream(stream));
         uint32_t unique = 0;
         uint32_t add_cursor = 0;
         uint32_t lru_cursor = 0;
-        HIP_CHECK(hipMemcpy(&unique, s->d_num_unique, sizeof(unique), hipMemcpyDeviceToHost));
-        HIP_CHECK(hipMemcpy(&add_cursor, s->d_add_cursor, sizeof(add_cursor), hipMemcpyDeviceToHost));
-        HIP_CHECK(hipMemcpy(&lru_cursor, s->d_lru_cursor, sizeof(lru_cursor), hipMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&unique, s->d_num_unique, sizeof(unique), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&add_cursor, s->d_add_cursor, sizeof(add_cursor), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&lru_cursor, s->d_lru_cursor, sizeof(lru_cursor), cudaMemcpyDeviceToHost));
         fprintf(stderr,
-                "[HIP-MAP] scan=%u points=%u unique=%u add_cursor=%u lru_cursor=%u\n",
+                "[" PELORUS_GPU_NAME "-MAP] scan=%u points=%u unique=%u add_cursor=%u lru_cursor=%u\n",
                 scan_number, n_points, unique, add_cursor, lru_cursor);
     }
 }
 
-uint32_t planes_impl(hipStream_t stream, Point* cloud, uint32_t cloud_size,
+uint32_t planes_impl(cudaStream_t stream, Point* cloud, uint32_t cloud_size,
                      Pose lidar_to_imu, Pose pose, PointNormal* out_buff) {
     if (multiresolution_active_impl()) return planes_multiresolution_impl(stream, cloud, cloud_size, lidar_to_imu, pose, out_buff);
     HipMapState* s = g_state;
@@ -1103,25 +1103,25 @@ uint32_t planes_impl(hipStream_t stream, Point* cloud, uint32_t cloud_size,
         s->scratch_plane_flags, out_buff, params);
 
     size_t temp_storage_bytes = 0;
-    (void)hipcub::DeviceSelect::Flagged(nullptr, temp_storage_bytes,
+    (void)cub::DeviceSelect::Flagged(nullptr, temp_storage_bytes,
         out_buff, s->scratch_plane_flags, s->scratch_compacted_planes,
         s->d_selected_planes, cloud_size, stream);
     ensure_cub_temp_storage(s, temp_storage_bytes);
 
-    (void)hipcub::DeviceSelect::Flagged(s->d_cub_temp_storage, temp_storage_bytes,
+    (void)cub::DeviceSelect::Flagged(s->d_cub_temp_storage, temp_storage_bytes,
         out_buff, s->scratch_plane_flags, s->scratch_compacted_planes,
         s->d_selected_planes, cloud_size, stream);
 
-    HIP_CHECK(pelorus_wait_stream(stream));
+    CUDA_CHECK(pelorus_wait_stream(stream));
 
     uint32_t selected = 0;
-    HIP_CHECK(hipMemcpy(&selected, s->d_selected_planes, sizeof(selected),
-                          hipMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&selected, s->d_selected_planes, sizeof(selected),
+                          cudaMemcpyDeviceToHost));
     if (selected > 0) {
-        HIP_CHECK(hipMemcpyAsync(out_buff, s->scratch_compacted_planes,
+        CUDA_CHECK(cudaMemcpyAsync(out_buff, s->scratch_compacted_planes,
                                    selected * sizeof(PointNormal),
-                                   hipMemcpyDeviceToDevice, stream));
-        HIP_CHECK(pelorus_wait_stream(stream));
+                                   cudaMemcpyDeviceToDevice, stream));
+        CUDA_CHECK(pelorus_wait_stream(stream));
     }
 
     return selected;
@@ -1133,13 +1133,13 @@ void get_map_impl(Point* points, uint32_t* size) {
     HipMapState* s = g_state;
 
     uint32_t add_cursor = 0;
-    HIP_CHECK(hipMemcpy(&add_cursor, s->d_add_cursor, sizeof(add_cursor),
-                          hipMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&add_cursor, s->d_add_cursor, sizeof(add_cursor),
+                          cudaMemcpyDeviceToHost));
     uint32_t valid = (add_cursor < s->dist_cap) ? add_cursor : s->dist_cap;
     std::vector<GpuVoxelDist> dist_buf(valid);
     if (valid > 0) {
-        HIP_CHECK(hipMemcpy(dist_buf.data(), s->dist_buf,
-                              valid * sizeof(GpuVoxelDist), hipMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(dist_buf.data(), s->dist_buf,
+                              valid * sizeof(GpuVoxelDist), cudaMemcpyDeviceToHost));
     }
     uint32_t count = 0;
     for (uint32_t i = 0; i < valid; i++) {
@@ -1164,8 +1164,8 @@ uint32_t get_map_size_impl() {
     if (multiresolution_active_impl()) return multiresolution_size_impl();
     if (!g_state) return 0;
     uint32_t add_cursor = 0;
-    HIP_CHECK(hipMemcpy(&add_cursor, g_state->d_add_cursor, sizeof(add_cursor),
-                          hipMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&add_cursor, g_state->d_add_cursor, sizeof(add_cursor),
+                          cudaMemcpyDeviceToHost));
     return (add_cursor < g_state->dist_cap) ? add_cursor : g_state->dist_cap;
 }
 

@@ -1,12 +1,20 @@
-#ifndef PELORUS_ROCM_H
-#define PELORUS_ROCM_H
+#ifndef PELORUS_GPU_H
+#define PELORUS_GPU_H
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
 
-#if defined(__HIPCC__)
+// The C API of pelorus_cuda (cuda_<name>) and pelorus_rocm (rocm_<name>,
+// built with PELORUS_GPU_HIP), so a binary can link both.
+#ifdef PELORUS_GPU_HIP
+#define PELORUS_GPU_FN(name) rocm_##name
+#else
+#define PELORUS_GPU_FN(name) cuda_##name
+#endif
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #define MY_ALIGN(n) __align__(n)
 #elif defined(__GNUC__)
 #define MY_ALIGN(n) __attribute__((aligned(n)))
@@ -48,7 +56,7 @@ typedef struct {
   /* The full scan sorted by time, when asked for. */
   double full_sort_ms;
   double full_download_ms;
-} RocmDownsampleTimings;
+} GpuDownsampleTimings;
 
 typedef struct MY_ALIGN(16) {
   float x;
@@ -136,112 +144,112 @@ typedef struct {
   double gradient[3];
 } IntensityRow;
 
-void rocm_intensity_init(void *stream, uint32_t max_images, uint32_t side,
+void PELORUS_GPU_FN(intensity_init)(void *stream, uint32_t max_images, uint32_t side,
                          double pixel_size, double tolerance);
 // Upload a scan for the next downsampling and grouping and normalize its
 // intensities on the device. The host points stay as they are.
-uint32_t rocm_intensity_upload(void *stream, const Point *points, uint32_t n,
+uint32_t PELORUS_GPU_FN(intensity_upload)(void *stream, const Point *points, uint32_t n,
                                ScanNormalization normalization);
 // Copy the uploaded scan as the device holds it to out. Returns its size.
-uint32_t rocm_intensity_scan(void *stream, Point *out, uint32_t capacity);
+uint32_t PELORUS_GPU_FN(intensity_scan)(void *stream, Point *out, uint32_t capacity);
 // Index and device intensity of the point nearest the centre of each
 // downsampling voxel of edge step of the uploaded scan. Sorted by the
 // image-level cell each falls in at pose, with cells of edge 1 / inverse, then
 // by index. Returns their count.
-uint32_t rocm_intensity_downsample(void *stream, double step, Pose pose,
+uint32_t PELORUS_GPU_FN(intensity_downsample)(void *stream, double step, Pose pose,
                                    double inverse, IntensityDown *out,
                                    uint32_t capacity);
 // The image-level cells of the uploaded scan at pose that the map holds, in
 // cell order. Returns their count.
-uint32_t rocm_intensity_groups(void *stream, Pose pose, IntensityGroup *out,
+uint32_t PELORUS_GPU_FN(intensity_groups)(void *stream, Pose pose, IntensityGroup *out,
                                uint32_t capacity);
-void rocm_intensity_apply(void *stream, const uint32_t *evicted,
+void PELORUS_GPU_FN(intensity_apply)(void *stream, const uint32_t *evicted,
                           uint32_t n_evicted, const IntensityAssign *assigned,
                           uint32_t n_assigned);
 // The views after the last apply, one per group. Returns their count, 0 when
 // they were taken already.
-uint32_t rocm_intensity_take_views(void *stream, IntensityView *out,
+uint32_t PELORUS_GPU_FN(intensity_take_views)(void *stream, IntensityView *out,
                                    uint32_t capacity);
-uint32_t rocm_intensity_take_freed(uint32_t *out, uint32_t capacity);
+uint32_t PELORUS_GPU_FN(intensity_take_freed)(uint32_t *out, uint32_t capacity);
 // The samples of the next rows.
-void rocm_intensity_samples(void *stream, const IntensitySample *samples,
+void PELORUS_GPU_FN(intensity_samples)(void *stream, const IntensitySample *samples,
                             uint32_t n);
-// One row per sample of the last rocm_intensity_samples.
-void rocm_intensity_rows(void *stream, uint32_t n, Pose pose, double weight,
+// One row per sample of the last intensity_samples call.
+void PELORUS_GPU_FN(intensity_rows)(void *stream, uint32_t n, Pose pose, double weight,
                          double huber, IntensityRow *out);
-void rocm_intensity_cleanup();
+void PELORUS_GPU_FN(intensity_cleanup)();
 
-void *rocm_create_stream();
-float *rocm_create_pointcloud(void *stream, Point *point_buffer_cpu,
+void *PELORUS_GPU_FN(create_stream)();
+float *PELORUS_GPU_FN(create_pointcloud)(void *stream, Point *point_buffer_cpu,
                                unsigned int n_points);
-void *rocm_create_buffer(void *stream, void *buffer_cpu,
+void *PELORUS_GPU_FN(create_buffer)(void *stream, void *buffer_cpu,
                           unsigned int element_size, unsigned int n_points);
-void *rocm_create_empty_buffer(void *stream, unsigned int element_size,
+void *PELORUS_GPU_FN(create_empty_buffer)(void *stream, unsigned int element_size,
                                 unsigned int n);
-void rocm_upload_buffer(void *stream, void *gpu_buffer, void *cpu_buffer,
+void PELORUS_GPU_FN(upload_buffer)(void *stream, void *gpu_buffer, void *cpu_buffer,
                          unsigned int element_size, unsigned int n);
-void rocm_free_buffer(void *buffer);
-Point *rocm_create_empty_pointcloud(void *stream, unsigned int n_points);
-void rocm_free_pointcloud(Point *cloud);
-void rocm_sync_stream(void *stream);
-void rocm_destroy_stream(void *stream);
-void rocm_download_buffer(void *stream, void *cpu_buffer, void *gpu_buffer,
+void PELORUS_GPU_FN(free_buffer)(void *buffer);
+Point *PELORUS_GPU_FN(create_empty_pointcloud)(void *stream, unsigned int n_points);
+void PELORUS_GPU_FN(free_pointcloud)(Point *cloud);
+void PELORUS_GPU_FN(sync_stream)(void *stream);
+void PELORUS_GPU_FN(destroy_stream)(void *stream);
+void PELORUS_GPU_FN(download_buffer)(void *stream, void *cpu_buffer, void *gpu_buffer,
                            unsigned int element_size, unsigned int n);
-void rocm_copy_buffer(void *stream, void *src, void *target,
+void PELORUS_GPU_FN(copy_buffer)(void *stream, void *src, void *target,
                        unsigned int element_size, unsigned int n);
 
-u_int32_t rocm_planes(void *stream, Point *cloud, uint32_t cloud_size,
+u_int32_t PELORUS_GPU_FN(planes)(void *stream, Point *cloud, uint32_t cloud_size,
                  Pose ekf_lidar_to_imu, Pose ekf_pose, PointNormal *out_buff);
 
-uint32_t rocm_downsample_points(void *stream, const Point *points_cpu,
+uint32_t PELORUS_GPU_FN(downsample_points)(void *stream, const Point *points_cpu,
                            uint32_t cloud_size, uint32_t point_skip,
                            float voxel_size, Point *out_cpu,
                            uint32_t out_capacity,
-                           RocmDownsampleTimings *timings_out);
-/* As rocm_downsample_points, and with full_cpu not null also the whole
+                           GpuDownsampleTimings *timings_out);
+/* As downsample_points, and with full_cpu not null also the whole
  * cloud sorted by (t, x, y, z, i) in numeric order into full_cpu, which holds
  * cloud_size points. */
-uint32_t rocm_downsample_and_sort_points(void *stream, const Point *points_cpu,
+uint32_t PELORUS_GPU_FN(downsample_and_sort_points)(void *stream, const Point *points_cpu,
                                          uint32_t cloud_size, uint32_t point_skip,
                                          float voxel_size, Point *out_cpu,
                                          uint32_t out_capacity, Point *full_cpu,
-                                         RocmDownsampleTimings *timings_out);
-uint32_t rocm_downsample_points_device(void *stream, const Point *points_cpu,
+                                         GpuDownsampleTimings *timings_out);
+uint32_t PELORUS_GPU_FN(downsample_points_device)(void *stream, const Point *points_cpu,
                                   uint32_t cloud_size, uint32_t point_skip,
                                   float voxel_size, Point *out_gpu,
                                   uint32_t out_capacity,
-                                  RocmDownsampleTimings *timings_out);
+                                  GpuDownsampleTimings *timings_out);
 
-void rocm_add_to_map(void *stream, Point *points, u_int32_t size,
+void PELORUS_GPU_FN(add_to_map)(void *stream, Point *points, u_int32_t size,
                 Pose registered_pose, uint32_t scan_id);
 
-uint32_t rocm_get_map_capacity();
-void rocm_get_map(Point *points, uint32_t *points_size);
-uint32_t rocm_get_map_size();
+uint32_t PELORUS_GPU_FN(get_map_capacity)();
+void PELORUS_GPU_FN(get_map)(Point *points, uint32_t *points_size);
+uint32_t PELORUS_GPU_FN(get_map_size)();
 
-void rocm_init_map(void *stream, uint32_t map_capacity, float sensitivity,
+void PELORUS_GPU_FN(init_map)(void *stream, uint32_t map_capacity, float sensitivity,
               float min_dist, float map_resolution, NearbyType nbtype);
 
-void rocm_init_multiresolution_map(void *stream, uint32_t capacity, float resolution, float sensitivity);
+void PELORUS_GPU_FN(init_multiresolution_map)(void *stream, uint32_t capacity, float resolution, float sensitivity);
 /* Tests only: ranks n valid cells (keys as x,y,z triples) for eviction of
  * `excess` at `scan` with the map's selection. Writes the cell indices of the
  * candidates in rank order to `ranked` (n entries) and returns their count.
  * Needs an initialized multiresolution map. */
-uint32_t rocm_rank_eviction_for_test(void *stream, const int32_t *keys,
+uint32_t PELORUS_GPU_FN(rank_eviction_for_test)(void *stream, const int32_t *keys,
                                      const uint32_t *scans, const uint64_t *counts,
                                      uint32_t n, uint32_t excess, uint32_t scan,
                                      uint32_t *ranked);
 
-void rocm_cleanup_map();
+void PELORUS_GPU_FN(cleanup_map)();
 
-bool rocm_is_available(void);
+bool PELORUS_GPU_FN(is_available)(void);
 
-// HIP Event timing functions
-void *rocm_event_create();
-void rocm_event_destroy(void *event);
-void rocm_event_record(void *event, void *stream);
-float rocm_event_elapsed(void *start, void *stop);
-int rocm_event_query(void *event);
+// CUDA Event timing functions
+void *PELORUS_GPU_FN(event_create)();
+void PELORUS_GPU_FN(event_destroy)(void *event);
+void PELORUS_GPU_FN(event_record)(void *event, void *stream);
+float PELORUS_GPU_FN(event_elapsed)(void *start, void *stop);
+int PELORUS_GPU_FN(event_query)(void *event);
 
 #pragma GCC visibility pop
 #ifdef __cplusplus
@@ -250,4 +258,4 @@ int rocm_event_query(void *event);
 
 #include "photometric.h"
 
-#endif // PELORUS_ROCM_H
+#endif // PELORUS_GPU_H

@@ -1,7 +1,7 @@
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;
 use std::env;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 use walkdir::WalkDir;
@@ -40,20 +40,32 @@ fn main() {
         if let Some(cuda_path) = cuda_home() {
             println!("cargo:rustc-cfg=cuda_available");
 
-            let source_files = vec![
-                "src/src/lib.cu",
-                "src/src/cuda_context.cu",
-                "src/src/cuda_driver.cu",
-                "src/src/cuda_debug.cu",
-                "src/src/memory_cuda.cu",
-                "src/src/exceptions.cu",
-                "src/src/cuda_stream.cu",
-                "src/src/localmap.cu",
-                "src/src/multiresolution.cu",
-                "src/src/downsample.cu",
-                "src/src/photometric.cu",
-            ];
-            let include_paths = vec!["src/include"];
+            // The kernels shared with pelorus_rocm, and the CUDA runtime code of
+            // this crate.
+            let shared = PathBuf::from(
+                env::var("DEP_PELORUS_GPU_KERNELS_ROOT")
+                    .expect("pelorus_gpu_kernels sets its root"),
+            );
+            let shared_sources = env::var("DEP_PELORUS_GPU_KERNELS_SOURCES")
+                .expect("pelorus_gpu_kernels lists its sources");
+            let source_files: Vec<PathBuf> = shared_sources
+                .split(',')
+                .map(|name| shared.join("src").join(name))
+                .chain(
+                    [
+                        "cuda_context",
+                        "cuda_driver",
+                        "cuda_debug",
+                        "memory_cuda",
+                        "exceptions",
+                        "cuda_stream",
+                    ]
+                    .into_iter()
+                    .map(|stem| PathBuf::from(format!("src/src/{stem}.cu"))),
+                )
+                .collect();
+            // This crate's headers come first: they provide core/gpu_backend.cuh.
+            let include_paths = vec![PathBuf::from("src/include"), shared.join("include")];
 
             // orin: 87
             // rtx 40xx: 89
@@ -87,7 +99,7 @@ fn main() {
             };
 
             for path in source_files.iter() {
-                println!("cargo:rerun-if-changed={}", path);
+                println!("cargo:rerun-if-changed={}", path.display());
             }
 
             let header_extensions = ["h", "hh", "hpp", "cuh"];
@@ -114,8 +126,7 @@ fn main() {
 
             let object_files: Vec<PathBuf> = source_files_iter
                 .map(|source_file| {
-                    let path = Path::new(source_file);
-                    let filename = path.file_stem().unwrap().to_str().unwrap();
+                    let filename = source_file.file_stem().unwrap().to_str().unwrap();
                     let obj_path = out_dir.join(format!("{}.o", filename));
 
                     let mut nvcc_compile_cmd = Command::new(nvcc_bin.to_string_lossy().to_string());
@@ -124,11 +135,15 @@ fn main() {
                     if profile == "release" || profile == "dbg-release" {
                         nvcc_compile_cmd.arg("-O3");
                     } else {
-                        nvcc_compile_cmd.arg("-G").arg("-g");
+                        // Checks that cost a GPU sync run only in debug builds.
+                        nvcc_compile_cmd
+                            .arg("-G")
+                            .arg("-g")
+                            .arg("-DPELORUS_GPU_SYNC_CHECKS");
                     }
 
                     for path in &include_paths {
-                        nvcc_compile_cmd.arg(format!("-I{}", path));
+                        nvcc_compile_cmd.arg(format!("-I{}", path.display()));
                     }
 
                     let cmd = nvcc_compile_cmd
@@ -140,9 +155,7 @@ fn main() {
                         .arg(&obj_path)
                         .arg("-rdc=true"); // needed for device‑link later
 
-                    if source_file.ends_with("multiresolution.cu")
-                        || source_file.ends_with("photometric.cu")
-                    {
+                    if ["multiresolution", "photometric"].contains(&filename) {
                         // Preserve f32 expression rounding used by the CPU reference.
                         cmd.arg("--fmad=false");
                     }
@@ -157,7 +170,7 @@ fn main() {
                     if !output.status.success() {
                         return Err(format!(
                             "nvcc compilation for {} failed:\n{}",
-                            source_file,
+                            source_file.display(),
                             String::from_utf8_lossy(&output.stderr)
                         ));
                     }
@@ -219,7 +232,7 @@ fn main() {
             println!("cargo:rustc-link-lib=static=cudart_static");
 
             bindgen::Builder::default()
-                .header("src/include/lib.h")
+                .header(shared.join("include/pelorus_gpu.h").display().to_string())
                 .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
                 .generate()
                 .expect("Unable to generate bindings")

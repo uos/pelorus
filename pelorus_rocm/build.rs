@@ -130,25 +130,38 @@ fn main() {
     };
     println!("cargo:rustc-cfg=rocm_available");
 
-    let source_files = [
-        "src/hip/lib.hip",
-        "src/hip/hip_context.hip",
-        "src/hip/hip_debug.hip",
-        "src/hip/memory_hip.hip",
-        "src/hip/exceptions.hip",
-        "src/hip/hip_stream.hip",
-        "src/hip/localmap.hip",
-        "src/hip/multiresolution.hip",
-        "src/hip/downsample.hip",
-        "src/hip/photometric.hip",
-    ];
-    let include_dir = "src/include";
-    for path in source_files {
-        println!("cargo:rerun-if-changed={path}");
+    // The kernels shared with pelorus_cuda, and the HIP runtime code of this
+    // crate.
+    let shared = PathBuf::from(
+        env::var("DEP_PELORUS_GPU_KERNELS_ROOT").expect("pelorus_gpu_kernels sets its root"),
+    );
+    let shared_sources =
+        env::var("DEP_PELORUS_GPU_KERNELS_SOURCES").expect("pelorus_gpu_kernels lists its sources");
+    let source_files: Vec<PathBuf> = shared_sources
+        .split(',')
+        .map(|name| shared.join("src").join(name))
+        .chain(
+            [
+                "hip_context",
+                "hip_debug",
+                "memory_hip",
+                "exceptions",
+                "hip_stream",
+            ]
+            .into_iter()
+            .map(|stem| PathBuf::from(format!("src/hip/{stem}.hip"))),
+        )
+        .collect();
+    // This crate's headers come first: they provide core/gpu_backend.cuh.
+    let include_dirs = [PathBuf::from("src/include"), shared.join("include")];
+    for path in &source_files {
+        println!("cargo:rerun-if-changed={}", path.display());
     }
-    for entry in WalkDir::new(include_dir).into_iter().filter_map(Result::ok) {
-        if entry.file_type().is_file() {
-            println!("cargo:rerun-if-changed={}", entry.path().display());
+    for dir in &include_dirs {
+        for entry in WalkDir::new(dir).into_iter().filter_map(Result::ok) {
+            if entry.file_type().is_file() {
+                println!("cargo:rerun-if-changed={}", entry.path().display());
+            }
         }
     }
 
@@ -174,29 +187,37 @@ fn main() {
         .filter(|dir| dir.join("hip").is_dir());
     let objects: Vec<PathBuf> = sources
         .map(|source| {
-            let stem = Path::new(source).file_stem().unwrap().to_str().unwrap();
+            let stem = source.file_stem().unwrap().to_str().unwrap();
             let object = out_dir.join(format!("{stem}.o"));
             let mut cmd = Command::new(&hipcc);
-            cmd.args(["-x", "hip", "-c", "-fPIC", "-fvisibility=hidden"])
-                .arg(format!("-I{include_dir}"))
-                .args(
-                    rocm_include
-                        .iter()
-                        .map(|dir| format!("-isystem{}", dir.display())),
-                )
-                .args(if optimize {
-                    &["-O3"][..]
-                } else {
-                    // Checks that cost a GPU sync run only in debug builds.
-                    &["-O1", "-g", "-DPELORUS_ROCM_SYNC_CHECKS"][..]
-                })
-                .args(&arch_args);
-            if source.ends_with("multiresolution.hip")
-                || source.ends_with("photometric.hip")
-                || source.ends_with("downsample.hip")
-            {
+            cmd.args([
+                "-x",
+                "hip",
+                "-c",
+                "-fPIC",
+                "-fvisibility=hidden",
+                "-DPELORUS_GPU_HIP",
+            ])
+            .args(
+                include_dirs
+                    .iter()
+                    .map(|dir| format!("-I{}", dir.display())),
+            )
+            .args(
+                rocm_include
+                    .iter()
+                    .map(|dir| format!("-isystem{}", dir.display())),
+            )
+            .args(if optimize {
+                &["-O3"][..]
+            } else {
+                // Checks that cost a GPU sync run only in debug builds.
+                &["-O1", "-g", "-DPELORUS_GPU_SYNC_CHECKS"][..]
+            })
+            .args(&arch_args);
+            if ["multiresolution", "photometric", "downsample"].contains(&stem) {
                 // Preserve the f32 expression rounding of the CPU reference, as
-                // --fmad=false does for CUDA. downsample.hip needs it too: HIP
+                // --fmad=false does for CUDA. downsample.cu needs it too: HIP
                 // defines __fadd_rn and __fmul_rn as plain operators, which
                 // clang would contract into an FMA, where CUDA keeps them apart.
                 cmd.arg("-ffp-contract=off");
@@ -211,7 +232,8 @@ fn main() {
                 Ok(object)
             } else {
                 Err(format!(
-                    "hipcc failed for {source}:\n{}",
+                    "hipcc failed for {}:\n{}",
+                    source.display(),
                     String::from_utf8_lossy(&output.stderr)
                 ))
             }
@@ -257,10 +279,10 @@ fn main() {
     println!("cargo:rustc-link-lib=stdc++");
 
     bindgen::Builder::default()
-        .header(format!("{include_dir}/rocm.h"))
-        .clang_arg(format!("-I{include_dir}"))
+        .header(shared.join("include/pelorus_gpu.h").display().to_string())
+        .clang_arg("-DPELORUS_GPU_HIP")
         .allowlist_function("rocm_.*")
-        .allowlist_type("Point|PointNormal|Pose|Vector3|Quaternion|Matrix3|NearbyType|RocmDownsampleTimings|Intensity.*|ScanNormalization")
+        .allowlist_type("Point|PointNormal|Pose|Vector3|Quaternion|Matrix3|NearbyType|GpuDownsampleTimings|Intensity.*|ScanNormalization")
         .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
         .generate()
         .expect("Unable to generate bindings")

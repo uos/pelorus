@@ -1,6 +1,6 @@
 #pragma once
 
-#include <cuda_runtime.h>
+#include <core/gpu_compat.cuh>
 #include <sys/prctl.h>
 #include <time.h>
 

@@ -5355,6 +5355,7 @@ dependencies = [
  "log",
  "nalgebra 0.35.0",
  "pelorus_core",
+ "pelorus_gpu_kernels",
  "pelorus_localmap",
  "rayon",
  "ros_pointcloud2",
@@ -5386,6 +5387,10 @@ dependencies = [
 
 [[package]]
 name = "pelorus_glim_odometry"
+version = "0.3.0"
+
+[[package]]
+name = "pelorus_gpu_kernels"
 version = "0.3.0"
 
 [[package]]
@@ -5517,6 +5522,7 @@ dependencies = [
  "log",
  "nalgebra 0.35.0",
  "pelorus_core",
+ "pelorus_gpu_kernels",
  "pelorus_localmap",
  "rayon",
  "ros_pointcloud2",

@@ -1,15 +1,10 @@
 #include <cassert>
-#include <core/cuda_debug.cuh>
-#include <core/cuda_driver.cuh>
-#include <core/cuda_stream.cuh>
-#include <core/stream_context_guard.cuh>
-#include <core/memory.cuh>
-#include <core/memory_cuda.cuh>
+#include <core/gpu_backend.cuh>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cuda_runtime.h>
-#include <lib.h>
+#include <core/gpu_compat.cuh>
+#include <pelorus_gpu.h>
 #include <localmap.cuh>
 #include <memory>
 
@@ -29,14 +24,7 @@ static uint32_t nbtype_to_count(NearbyType t) {
 
 extern "C" {
 
-bool cupcl_is_available() {
-  const auto *driver = rm::try_cuda_driver();
-  CUdevice device;
-  return driver && driver->init(0) == CUDA_SUCCESS &&
-         driver->device_get(&device, 0) == CUDA_SUCCESS;
-}
-
-void *cupcl_create_empty_buffer(void *stream, unsigned int element_size,
+void *PELORUS_GPU_FN(create_empty_buffer)(void *stream, unsigned int element_size,
                                 unsigned int n) {
   try {
     rm::CudaStream *stream_ = (rm::CudaStream *)stream;
@@ -55,7 +43,7 @@ void *cupcl_create_empty_buffer(void *stream, unsigned int element_size,
   }
 }
 
-void cupcl_upload_buffer(void *stream, void *gpu_buffer, void *cpu_buffer,
+void PELORUS_GPU_FN(upload_buffer)(void *stream, void *gpu_buffer, void *cpu_buffer,
                          unsigned int element_size, unsigned int n) {
   try {
     rm::CudaStream *stream_ = (rm::CudaStream *)stream;
@@ -71,7 +59,7 @@ void cupcl_upload_buffer(void *stream, void *gpu_buffer, void *cpu_buffer,
   }
 }
 
-void cupcl_download_buffer(void *stream, void *cpu_buffer, void *gpu_buffer,
+void PELORUS_GPU_FN(download_buffer)(void *stream, void *cpu_buffer, void *gpu_buffer,
                            unsigned int element_size, unsigned int n) {
   try {
     rm::CudaStream *stream_ = (rm::CudaStream *)stream;
@@ -87,7 +75,7 @@ void cupcl_download_buffer(void *stream, void *cpu_buffer, void *gpu_buffer,
   }
 }
 
-void cupcl_copy_buffer(void *stream, void *src, void *target,
+void PELORUS_GPU_FN(copy_buffer)(void *stream, void *src, void *target,
                        unsigned int element_size, unsigned int n) {
   try {
     rm::CudaStream *stream_ = (rm::CudaStream *)stream;
@@ -103,7 +91,7 @@ void cupcl_copy_buffer(void *stream, void *src, void *target,
   }
 }
 
-void *cupcl_create_buffer(void *stream, void *buffer_cpu,
+void *PELORUS_GPU_FN(create_buffer)(void *stream, void *buffer_cpu,
                           unsigned int element_size, unsigned int n) {
   try {
     rm::CudaStream *stream_ = (rm::CudaStream *)stream;
@@ -122,12 +110,12 @@ void *cupcl_create_buffer(void *stream, void *buffer_cpu,
   }
 }
 
-void cupcl_free_buffer(void *buffer) {
+void PELORUS_GPU_FN(free_buffer)(void *buffer) {
   try {
     if (buffer != NULL) {
       cudaError_t err = cudaFree(buffer);
       if (err != cudaSuccess && err != cudaErrorCudartUnloading) {
-        std::cerr << "CUDA free failed: " << cudaGetErrorString(err) << std::endl;
+        std::cerr << PELORUS_GPU_NAME " free failed: " << cudaGetErrorString(err) << std::endl;
       }
       buffer = NULL;
     }
@@ -140,7 +128,7 @@ void cupcl_free_buffer(void *buffer) {
   }
 }
 
-void cupcl_sync_stream(void *stream) {
+void PELORUS_GPU_FN(sync_stream)(void *stream) {
   try {
     rm::CudaStream *stream_ = (rm::CudaStream *)stream;
     StreamContextGuard context_guard(stream_);
@@ -154,7 +142,7 @@ void cupcl_sync_stream(void *stream) {
   }
 }
 
-void *cupcl_create_stream() {
+void *PELORUS_GPU_FN(create_stream)() {
   try {
     rm::CudaStream *stream = new rm::CudaStream();
     return (void *)stream;
@@ -167,19 +155,19 @@ void *cupcl_create_stream() {
   }
 }
 
-float *cupcl_create_pointcloud(void *stream, Point *point_buffer_cpu,
+float *PELORUS_GPU_FN(create_pointcloud)(void *stream, Point *point_buffer_cpu,
                                unsigned int n_points) {
-  return (float *)cupcl_create_buffer(stream, point_buffer_cpu, sizeof(Point),
+  return (float *)PELORUS_GPU_FN(create_buffer)(stream, point_buffer_cpu, sizeof(Point),
                                       n_points);
 }
 
-Point *cupcl_create_empty_pointcloud(void *stream, unsigned int n_points) {
-  return (Point *)cupcl_create_empty_buffer(stream, sizeof(Point), n_points);
+Point *PELORUS_GPU_FN(create_empty_pointcloud)(void *stream, unsigned int n_points) {
+  return (Point *)PELORUS_GPU_FN(create_empty_buffer)(stream, sizeof(Point), n_points);
 }
 
-void cupcl_free_pointcloud(Point *cloud) { cupcl_free_buffer(cloud); }
+void PELORUS_GPU_FN(free_pointcloud)(Point *cloud) { PELORUS_GPU_FN(free_buffer)(cloud); }
 
-void cupcl_destroy_stream(void *stream) {
+void PELORUS_GPU_FN(destroy_stream)(void *stream) {
   if (stream != NULL) {
     rm::CudaStream *stream_ = static_cast<rm::CudaStream *>(stream);
     StreamContextGuard context_guard(stream_);
@@ -189,7 +177,7 @@ void cupcl_destroy_stream(void *stream) {
   }
 }
 
-void add_to_map(void *stream, Point *points, u_int32_t size,
+void PELORUS_GPU_FN(add_to_map)(void *stream, Point *points, u_int32_t size,
                 Pose registered_pose, uint32_t scan_id) {
   try {
     assert(stream != NULL);
@@ -205,7 +193,7 @@ void add_to_map(void *stream, Point *points, u_int32_t size,
   }
 }
 
-void init_map(void *stream, u_int32_t map_capacity, float sensitivity,
+void PELORUS_GPU_FN(init_map)(void *stream, u_int32_t map_capacity, float sensitivity,
               float min_dist, float map_resolution, NearbyType nbtype) {
   try {
     assert(stream != NULL);
@@ -222,14 +210,30 @@ void init_map(void *stream, u_int32_t map_capacity, float sensitivity,
   }
 }
 
-void init_multiresolution_map(void *stream, uint32_t capacity, float resolution, float sensitivity) {
+void PELORUS_GPU_FN(init_multiresolution_map)(void *stream, uint32_t capacity, float resolution, float sensitivity) {
   try {
     assert(stream != NULL);
     auto* stream_ = static_cast<rm::CudaStream*>(stream);
     StreamContextGuard context_guard(stream_);
     init_multiresolution_impl(capacity, resolution, sensitivity);
   } catch (const std::exception& e) {
-    std::cerr << "CUDA multiresolution init: " << e.what() << std::endl;
+    std::cerr << PELORUS_GPU_NAME " multiresolution init: " << e.what() << std::endl;
+    std::exit(1);
+  }
+}
+
+uint32_t PELORUS_GPU_FN(rank_eviction_for_test)(void *stream, const int32_t *keys,
+                                     const uint32_t *scans, const uint64_t *counts,
+                                     uint32_t n, uint32_t excess, uint32_t scan,
+                                     uint32_t *ranked) {
+  try {
+    assert(stream != NULL);
+    auto* stream_ = static_cast<rm::CudaStream*>(stream);
+    StreamContextGuard context_guard(stream_);
+    return rank_eviction_for_test_impl(stream_->handle(), keys, scans, counts, n,
+                                       excess, scan, ranked);
+  } catch (const std::exception& e) {
+    std::cerr << PELORUS_GPU_NAME " eviction test: " << e.what() << std::endl;
     std::exit(1);
   }
 }
@@ -238,11 +242,11 @@ void init_multiresolution_map(void *stream, uint32_t capacity, float resolution,
   try {                                                                        \
     body                                                                       \
   } catch (const std::exception &e) {                                          \
-    std::cerr << "CUDA intensity: " << e.what() << std::endl;                  \
+    std::cerr << PELORUS_GPU_NAME " intensity: " << e.what() << std::endl;                  \
     std::exit(1);                                                              \
   }
 
-void cuda_intensity_init(void *stream, uint32_t max_images, uint32_t side,
+void PELORUS_GPU_FN(intensity_init)(void *stream, uint32_t max_images, uint32_t side,
                          double pixel_size, double tolerance) {
   INTENSITY_CALL({
     auto *stream_ = static_cast<rm::CudaStream *>(stream);
@@ -250,7 +254,7 @@ void cuda_intensity_init(void *stream, uint32_t max_images, uint32_t side,
     intensity_init_impl(max_images, side, pixel_size, tolerance);
   })
 }
-uint32_t cuda_intensity_upload(void *stream, const Point *points, uint32_t n,
+uint32_t PELORUS_GPU_FN(intensity_upload)(void *stream, const Point *points, uint32_t n,
                                ScanNormalization normalization) {
   INTENSITY_CALL({
     auto *stream_ = static_cast<rm::CudaStream *>(stream);
@@ -259,7 +263,7 @@ uint32_t cuda_intensity_upload(void *stream, const Point *points, uint32_t n,
   })
   return 0;
 }
-uint32_t cuda_intensity_scan(void *stream, Point *out, uint32_t capacity) {
+uint32_t PELORUS_GPU_FN(intensity_scan)(void *stream, Point *out, uint32_t capacity) {
   INTENSITY_CALL({
     auto *stream_ = static_cast<rm::CudaStream *>(stream);
     StreamContextGuard context_guard(stream_);
@@ -267,7 +271,7 @@ uint32_t cuda_intensity_scan(void *stream, Point *out, uint32_t capacity) {
   })
   return 0;
 }
-uint32_t cuda_intensity_downsample(void *stream, double step, Pose pose,
+uint32_t PELORUS_GPU_FN(intensity_downsample)(void *stream, double step, Pose pose,
                                    double inverse, IntensityDown *out,
                                    uint32_t capacity) {
   INTENSITY_CALL({
@@ -278,7 +282,7 @@ uint32_t cuda_intensity_downsample(void *stream, double step, Pose pose,
   })
   return 0;
 }
-uint32_t cuda_intensity_groups(void *stream, Pose pose, IntensityGroup *out,
+uint32_t PELORUS_GPU_FN(intensity_groups)(void *stream, Pose pose, IntensityGroup *out,
                                uint32_t capacity) {
   INTENSITY_CALL({
     auto *stream_ = static_cast<rm::CudaStream *>(stream);
@@ -287,7 +291,7 @@ uint32_t cuda_intensity_groups(void *stream, Pose pose, IntensityGroup *out,
   })
   return 0;
 }
-void cuda_intensity_apply(void *stream, const uint32_t *evicted,
+void PELORUS_GPU_FN(intensity_apply)(void *stream, const uint32_t *evicted,
                           uint32_t n_evicted, const IntensityAssign *assigned,
                           uint32_t n_assigned) {
   INTENSITY_CALL({
@@ -297,7 +301,7 @@ void cuda_intensity_apply(void *stream, const uint32_t *evicted,
                          n_assigned);
   })
 }
-uint32_t cuda_intensity_take_views(void *stream, IntensityView *out,
+uint32_t PELORUS_GPU_FN(intensity_take_views)(void *stream, IntensityView *out,
                                    uint32_t capacity) {
   INTENSITY_CALL({
     auto *stream_ = static_cast<rm::CudaStream *>(stream);
@@ -306,11 +310,11 @@ uint32_t cuda_intensity_take_views(void *stream, IntensityView *out,
   })
   return 0;
 }
-uint32_t cuda_intensity_take_freed(uint32_t *out, uint32_t capacity) {
+uint32_t PELORUS_GPU_FN(intensity_take_freed)(uint32_t *out, uint32_t capacity) {
   INTENSITY_CALL({ return intensity_take_freed_impl(out, capacity); })
   return 0;
 }
-void cuda_intensity_samples(void *stream, const IntensitySample *samples,
+void PELORUS_GPU_FN(intensity_samples)(void *stream, const IntensitySample *samples,
                             uint32_t n) {
   INTENSITY_CALL({
     auto *stream_ = static_cast<rm::CudaStream *>(stream);
@@ -318,7 +322,7 @@ void cuda_intensity_samples(void *stream, const IntensitySample *samples,
     intensity_samples_impl(stream_->handle(), samples, n);
   })
 }
-void cuda_intensity_rows(void *stream, uint32_t n, Pose pose, double weight,
+void PELORUS_GPU_FN(intensity_rows)(void *stream, uint32_t n, Pose pose, double weight,
                          double huber, IntensityRow *out) {
   INTENSITY_CALL({
     auto *stream_ = static_cast<rm::CudaStream *>(stream);
@@ -326,9 +330,9 @@ void cuda_intensity_rows(void *stream, uint32_t n, Pose pose, double weight,
     intensity_rows_impl(stream_->handle(), n, pose, weight, huber, out);
   })
 }
-void cuda_intensity_cleanup() { INTENSITY_CALL({ intensity_cleanup_impl(); }) }
+void PELORUS_GPU_FN(intensity_cleanup)() { INTENSITY_CALL({ intensity_cleanup_impl(); }) }
 
-void get_map(Point *points, uint32_t *points_size) {
+void PELORUS_GPU_FN(get_map)(Point *points, uint32_t *points_size) {
   try {
     rm::cuda_current_context()->use();
     get_map_impl(points, points_size);
@@ -341,7 +345,7 @@ void get_map(Point *points, uint32_t *points_size) {
   }
 }
 
-uint32_t get_map_capacity() {
+uint32_t PELORUS_GPU_FN(get_map_capacity)() {
   try {
     return get_map_capacity_impl();
   } catch (const std::exception &e) {
@@ -353,7 +357,7 @@ uint32_t get_map_capacity() {
   }
 }
 
-uint32_t get_map_size() {
+uint32_t PELORUS_GPU_FN(get_map_size)() {
   try {
     rm::cuda_current_context()->use();
     return get_map_size_impl();
@@ -366,7 +370,7 @@ uint32_t get_map_size() {
   }
 }
 
-void cleanup_map() {
+void PELORUS_GPU_FN(cleanup_map)() {
   try {
     cleanup_map_impl();
   } catch (const std::exception &e) {
@@ -378,7 +382,7 @@ void cleanup_map() {
   }
 }
 
-u_int32_t planes(void *stream, Point *cloud, uint32_t cloud_size,
+u_int32_t PELORUS_GPU_FN(planes)(void *stream, Point *cloud, uint32_t cloud_size,
                  Pose ekf_lidar_to_imu, Pose ekf_pose, PointNormal *out_buff) {
   try {
     rm::CudaStream *stream_ = (rm::CudaStream *)stream;
@@ -395,7 +399,7 @@ u_int32_t planes(void *stream, Point *cloud, uint32_t cloud_size,
 }
 
 // CUDA Event timing functions
-void *cupcl_event_create() {
+void *PELORUS_GPU_FN(event_create)() {
   try {
     cudaEvent_t *event = new cudaEvent_t;
     RM_CUDA_CHECK(cudaEventCreate(event));
@@ -409,11 +413,11 @@ void *cupcl_event_create() {
   }
 }
 
-void cupcl_event_destroy(void *event) {
+void PELORUS_GPU_FN(event_destroy)(void *event) {
   try {
     if (event != NULL) {
       cudaEvent_t *evt = (cudaEvent_t *)event;
-      cudaEventDestroy(*evt);
+      (void)cudaEventDestroy(*evt);
       delete evt;
     }
   } catch (const std::exception &e) {
@@ -425,7 +429,7 @@ void cupcl_event_destroy(void *event) {
   }
 }
 
-void cupcl_event_record(void *event, void *stream) {
+void PELORUS_GPU_FN(event_record)(void *event, void *stream) {
   try {
     rm::CudaStream *stream_ = (rm::CudaStream *)stream;
     StreamContextGuard context_guard(stream_);
@@ -440,7 +444,7 @@ void cupcl_event_record(void *event, void *stream) {
   }
 }
 
-float cupcl_event_elapsed(void *start, void *stop) {
+float PELORUS_GPU_FN(event_elapsed)(void *start, void *stop) {
   try {
     cudaEvent_t *start_evt = (cudaEvent_t *)start;
     cudaEvent_t *stop_evt = (cudaEvent_t *)stop;
@@ -456,7 +460,7 @@ float cupcl_event_elapsed(void *start, void *stop) {
   }
 }
 
-int cupcl_event_query(void *event) {
+int PELORUS_GPU_FN(event_query)(void *event) {
   try {
     cudaEvent_t *evt = (cudaEvent_t *)event;
     cudaError_t err = cudaEventQuery(*evt);

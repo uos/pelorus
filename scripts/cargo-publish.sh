@@ -28,6 +28,7 @@ PACKAGES=(
     "pelorus_protocol"
     "pelorus_drivers"
     "pelorus_localmap"
+    "pelorus_gpu_kernels"
     "pelorus_cuda"
     "pelorus_metal"
     "pelorus_vulkan"

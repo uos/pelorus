@@ -1,5 +1,9 @@
 #![cfg(feature = "cuda_available")]
 
+// Only the build script reads the kernel sources of this dependency.
+#[cfg(feature = "cuda_enable")]
+use pelorus_gpu_kernels as _;
+
 use std::{fmt::Debug, sync::Arc};
 
 use ffi::Point;
@@ -22,7 +26,7 @@ impl Drop for Inner {
     fn drop(&mut self) {
         // This runs exactly once when the last Arc is dropped.
         unsafe {
-            ffi::cupcl_destroy_stream(self.raw);
+            ffi::cuda_destroy_stream(self.raw);
         }
     }
 }
@@ -42,7 +46,7 @@ impl Default for Stream {
 
 impl Stream {
     pub fn new() -> Self {
-        let raw = unsafe { ffi::cupcl_create_stream() };
+        let raw = unsafe { ffi::cuda_create_stream() };
         Self {
             stream: Arc::new(Inner { raw }),
         }
@@ -50,13 +54,13 @@ impl Stream {
 
     pub fn sync(&self) {
         unsafe {
-            ffi::cupcl_sync_stream(self.stream.raw);
+            ffi::cuda_sync_stream(self.stream.raw);
         }
     }
 }
 
 pub fn is_available() -> bool {
-    unsafe { ffi::cupcl_is_available() }
+    unsafe { ffi::cuda_is_available() }
 }
 
 pub fn get_cuda_versions() -> ffi::CudaVersion {
@@ -138,16 +142,16 @@ impl Drop for CudaTimingState {
     fn drop(&mut self) {
         unsafe {
             if !self.planes_start.is_null() {
-                ffi::cupcl_event_destroy(self.planes_start);
+                ffi::cuda_event_destroy(self.planes_start);
             }
             if !self.planes_stop.is_null() {
-                ffi::cupcl_event_destroy(self.planes_stop);
+                ffi::cuda_event_destroy(self.planes_stop);
             }
             if !self.add_to_map_start.is_null() {
-                ffi::cupcl_event_destroy(self.add_to_map_start);
+                ffi::cuda_event_destroy(self.add_to_map_start);
             }
             if !self.add_to_map_stop.is_null() {
-                ffi::cupcl_event_destroy(self.add_to_map_stop);
+                ffi::cuda_event_destroy(self.add_to_map_stop);
             }
         }
     }
@@ -173,7 +177,7 @@ pub struct CudaBuffer {
 impl Drop for CudaBuffer {
     fn drop(&mut self) {
         unsafe {
-            ffi::cupcl_free_buffer(self.gpu_ptr);
+            ffi::cuda_free_buffer(self.gpu_ptr);
         }
     }
 }
@@ -184,7 +188,7 @@ impl CudaBuffer {
     pub fn new(stream: &Stream, element_size: usize, n: usize) -> Self {
         let my_stream = stream.stream.raw;
         let gpu_ptr =
-            unsafe { ffi::cupcl_create_empty_buffer(my_stream, element_size as u32, n as u32) };
+            unsafe { ffi::cuda_create_empty_buffer(my_stream, element_size as u32, n as u32) };
         Self {
             gpu_ptr,
             element_size,
@@ -196,7 +200,7 @@ impl CudaBuffer {
         let new = Self::new(stream, self.element_size, self.n);
         let my_stream = stream.stream.raw;
         unsafe {
-            ffi::cupcl_copy_buffer(
+            ffi::cuda_copy_buffer(
                 my_stream,
                 self.gpu_ptr as *mut ::std::os::raw::c_void,
                 new.gpu_ptr as *mut ::std::os::raw::c_void,
@@ -215,7 +219,7 @@ impl CudaBuffer {
         );
         let my_stream = stream.stream.raw;
         unsafe {
-            ffi::cupcl_upload_buffer(
+            ffi::cuda_upload_buffer(
                 my_stream,
                 self.gpu_ptr,
                 buffer.as_ptr() as *mut ::std::os::raw::c_void,
@@ -231,7 +235,7 @@ impl CudaBuffer {
         let mut v = vec![T::default(); self.n];
         let my_stream = stream.stream.raw;
         unsafe {
-            ffi::cupcl_download_buffer(
+            ffi::cuda_download_buffer(
                 my_stream,
                 v.as_mut_ptr() as *mut ::std::os::raw::c_void,
                 self.gpu_ptr,
@@ -251,7 +255,7 @@ impl CudaBuffer {
         );
         let my_stream = stream.stream.raw;
         unsafe {
-            ffi::cupcl_download_buffer(
+            ffi::cuda_download_buffer(
                 my_stream,
                 dst.as_mut_ptr() as *mut ::std::os::raw::c_void,
                 self.gpu_ptr,
@@ -264,7 +268,7 @@ impl CudaBuffer {
     pub fn from_vec<T>(stream: &Stream, vec: Vec<T>, element_size: usize) -> Self {
         let my_stream = stream.stream.raw;
         let gpu_ptr = unsafe {
-            ffi::cupcl_create_buffer(
+            ffi::cuda_create_buffer(
                 my_stream,
                 vec.as_ptr() as *mut ::std::os::raw::c_void,
                 element_size as u32,
@@ -282,7 +286,7 @@ impl CudaBuffer {
         let element_size = size_of::<PointXYZIT>();
         let my_stream = stream.stream.raw;
         let gpu_ptr = unsafe {
-            ffi::cupcl_create_buffer(
+            ffi::cuda_create_buffer(
                 my_stream,
                 vec.as_ptr() as *mut ::std::os::raw::c_void,
                 element_size as u32,
@@ -304,11 +308,11 @@ impl CudaBuffer {
 }
 
 pub fn get_map() -> Vec<nalgebra::Point3<f32>> {
-    let mut out = vec![PointXYZIT::default(); unsafe { ffi::get_map_capacity() as usize }];
+    let mut out = vec![PointXYZIT::default(); unsafe { ffi::cuda_get_map_capacity() as usize }];
     let mut actual_size: u32 = 0;
 
     unsafe {
-        ffi::get_map(out.as_mut_ptr() as *mut Point, &mut actual_size as *mut u32);
+        ffi::cuda_get_map(out.as_mut_ptr() as *mut Point, &mut actual_size as *mut u32);
         out.set_len(actual_size as usize);
     };
 
@@ -321,11 +325,11 @@ pub fn get_map() -> Vec<nalgebra::Point3<f32>> {
 /// level it lives at (0 = finest) and the scan number it was last touched
 /// on. Single-resolution maps report level 0 and scan 0 for every point.
 pub fn get_map_with_recency() -> Vec<(nalgebra::Point3<f32>, u8, u32)> {
-    let mut out = vec![PointXYZIT::default(); unsafe { ffi::get_map_capacity() as usize }];
+    let mut out = vec![PointXYZIT::default(); unsafe { ffi::cuda_get_map_capacity() as usize }];
     let mut actual_size: u32 = 0;
 
     unsafe {
-        ffi::get_map(out.as_mut_ptr() as *mut Point, &mut actual_size as *mut u32);
+        ffi::cuda_get_map(out.as_mut_ptr() as *mut Point, &mut actual_size as *mut u32);
         out.set_len(actual_size as usize);
     };
 
@@ -360,7 +364,7 @@ pub fn init_map(
 
     let my_stream = stream.stream.raw;
     unsafe {
-        ffi::init_map(
+        ffi::cuda_init_map(
             my_stream,
             capacity as u32,
             sensitivity,
@@ -382,7 +386,12 @@ pub fn init_multiresolution_map(
     assert!(resolution.is_finite() && resolution > 0.0);
     ensure_cleanup_registered();
     unsafe {
-        ffi::init_multiresolution_map(stream.stream.raw, capacity as u32, resolution, sensitivity)
+        ffi::cuda_init_multiresolution_map(
+            stream.stream.raw,
+            capacity as u32,
+            resolution,
+            sensitivity,
+        )
     };
 }
 
@@ -416,7 +425,7 @@ pub fn add_to_map(
     };
     let my_stream = stream.stream.raw;
     unsafe {
-        ffi::add_to_map(
+        ffi::cuda_add_to_map(
             my_stream,
             cloud.gpu_ptr as *mut ffi::Point,
             cloud.n as u32,
@@ -426,33 +435,33 @@ pub fn add_to_map(
     }
 }
 pub fn get_map_capacity() -> u32 {
-    unsafe { ffi::get_map_capacity() }
+    unsafe { ffi::cuda_get_map_capacity() }
 }
 
 pub fn get_map_size() -> u32 {
-    unsafe { ffi::get_map_size() }
+    unsafe { ffi::cuda_get_map_size() }
 }
 
 pub fn cleanup_map() {
-    unsafe { ffi::cleanup_map() }
+    unsafe { ffi::cuda_cleanup_map() }
     // Clean up timing events
     if let Some(state) = TIMING_STATE.get() {
         let mut timing = state.lock().unwrap();
         unsafe {
             if !timing.planes_start.is_null() {
-                ffi::cupcl_event_destroy(timing.planes_start);
+                ffi::cuda_event_destroy(timing.planes_start);
                 timing.planes_start = std::ptr::null_mut();
             }
             if !timing.planes_stop.is_null() {
-                ffi::cupcl_event_destroy(timing.planes_stop);
+                ffi::cuda_event_destroy(timing.planes_stop);
                 timing.planes_stop = std::ptr::null_mut();
             }
             if !timing.add_to_map_start.is_null() {
-                ffi::cupcl_event_destroy(timing.add_to_map_start);
+                ffi::cuda_event_destroy(timing.add_to_map_start);
                 timing.add_to_map_start = std::ptr::null_mut();
             }
             if !timing.add_to_map_stop.is_null() {
-                ffi::cupcl_event_destroy(timing.add_to_map_stop);
+                ffi::cuda_event_destroy(timing.add_to_map_stop);
                 timing.add_to_map_stop = std::ptr::null_mut();
             }
         }
@@ -466,7 +475,7 @@ fn ensure_cleanup_registered() {
     CLEANUP_GUARD.call_once(|| {
         // Register cleanup to run at program exit, before global destructors
         extern "C" fn cleanup_at_exit() {
-            unsafe { ffi::cleanup_map() }
+            unsafe { ffi::cuda_cleanup_map() }
         }
         unsafe {
             libc::atexit(cleanup_at_exit);
@@ -490,7 +499,7 @@ pub struct CudaDownsampleTimings {
 }
 
 fn downsample_timings_from_ffi(
-    ffi_timings: ffi::CudaDownsampleTimings,
+    ffi_timings: ffi::GpuDownsampleTimings,
     total_ms: f64,
 ) -> CudaDownsampleTimings {
     CudaDownsampleTimings {
@@ -525,11 +534,11 @@ pub fn downsample_points_cuda(
     let point_skip = point_skip.max(1);
     let out_capacity = filtered_cloud.len().div_ceil(point_skip);
     let mut out = vec![PointXYZIT::default(); out_capacity];
-    let mut ffi_timings = std::mem::MaybeUninit::<ffi::CudaDownsampleTimings>::zeroed();
+    let mut ffi_timings = std::mem::MaybeUninit::<ffi::GpuDownsampleTimings>::zeroed();
 
     let start = std::time::Instant::now();
     let size = unsafe {
-        ffi::downsample_points(
+        ffi::cuda_downsample_points(
             stream.stream.raw,
             filtered_cloud.as_ptr() as *const ffi::Point,
             filtered_cloud.len() as u32,
@@ -582,10 +591,10 @@ pub fn downsample_points_cuda_device(
         required_capacity
     );
 
-    let mut ffi_timings = std::mem::MaybeUninit::<ffi::CudaDownsampleTimings>::zeroed();
+    let mut ffi_timings = std::mem::MaybeUninit::<ffi::GpuDownsampleTimings>::zeroed();
     let start = std::time::Instant::now();
     let produced = unsafe {
-        ffi::downsample_points_device(
+        ffi::cuda_downsample_points_device(
             stream.stream.raw,
             filtered_cloud.as_ptr() as *const ffi::Point,
             filtered_cloud.len() as u32,
@@ -633,7 +642,7 @@ pub fn planes_cuda(
     let size = {
         let my_stream = stream.stream.raw;
         unsafe {
-            ffi::planes(
+            ffi::cuda_planes(
                 my_stream,
                 cloud.gpu_ptr as *mut ffi::Point,
                 cloud.n as u32,

@@ -12,6 +12,7 @@ version.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+pelorus_gpu_kernels = { workspace = true, optional = true }
 nalgebra = { workspace = true, optional = true }
 ros_pointcloud2 = { workspace = true, optional = true }
 pelorus_core = { workspace = true, features = ["std"], optional = true }
@@ -37,4 +38,4 @@ rocm_available = [
     "dep:ros_pointcloud2",
     "dep:rustc-hash",
 ]
-rocm_enable = []
+rocm_enable = ["dep:pelorus_gpu_kernels"]

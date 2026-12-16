@@ -5,12 +5,20 @@
 #include <iostream>
 
 #include <core/cuda_stream.cuh>
+#include <pelorus_gpu.h>
 
 namespace rmagine {
 
 static bool cuda_initialize() {
   const auto *driver = try_cuda_driver();
   return driver && driver->init(0) == CUDA_SUCCESS;
+}
+
+extern "C" bool cuda_is_available() {
+  const auto *driver = try_cuda_driver();
+  CUdevice device;
+  return driver && driver->init(0) == CUDA_SUCCESS &&
+         driver->device_get(&device, 0) == CUDA_SUCCESS;
 }
 
 extern "C" CudaVersion get_cuda_versions() {

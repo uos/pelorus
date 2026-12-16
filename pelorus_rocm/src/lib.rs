@@ -1,5 +1,9 @@
 #![cfg(feature = "rocm_available")]
 
+// Only the build script reads the kernel sources of this dependency.
+#[cfg(feature = "rocm_enable")]
+use pelorus_gpu_kernels as _;
+
 use std::{fmt::Debug, sync::Arc};
 
 use ffi::Point;
@@ -500,7 +504,7 @@ pub struct RocmDownsampleTimings {
 }
 
 fn downsample_timings_from_ffi(
-    ffi_timings: ffi::RocmDownsampleTimings,
+    ffi_timings: ffi::GpuDownsampleTimings,
     total_ms: f64,
 ) -> RocmDownsampleTimings {
     RocmDownsampleTimings {
@@ -565,7 +569,7 @@ pub fn downsample_and_sort_points_rocm(
     let full_ptr = full.as_mut().map_or(std::ptr::null_mut(), |full| {
         full.as_mut_ptr() as *mut ffi::Point
     });
-    let mut ffi_timings = std::mem::MaybeUninit::<ffi::RocmDownsampleTimings>::zeroed();
+    let mut ffi_timings = std::mem::MaybeUninit::<ffi::GpuDownsampleTimings>::zeroed();
 
     let start = std::time::Instant::now();
     let size = unsafe {
@@ -627,7 +631,7 @@ pub fn downsample_points_rocm_device(
         required_capacity
     );
 
-    let mut ffi_timings = std::mem::MaybeUninit::<ffi::RocmDownsampleTimings>::zeroed();
+    let mut ffi_timings = std::mem::MaybeUninit::<ffi::GpuDownsampleTimings>::zeroed();
     let start = std::time::Instant::now();
     let produced = unsafe {
         ffi::rocm_downsample_points_device(
