@@ -2,7 +2,7 @@
 
 use clap::ValueEnum;
 
-/// How Pelorus pub/sub nodes find the nodes they exchange data with.
+/// Pub/sub peer discovery mode.
 ///
 /// Coordinated and peer topics are separate networks, so this must match the
 /// mode of the publishers and subscribers Pelorus talks to. Rat sync always

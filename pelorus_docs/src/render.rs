@@ -94,14 +94,10 @@ fn render_index_page(parsed: &Parsed) -> String {
 /// level never overflows.
 const MAX_HEADING: usize = 6;
 
-/// Heading level for a block whose dotted path has `depth` segments. The
-/// top-level block is the page title, so its children start at `h2`.
 fn block_heading(depth: usize) -> usize {
     depth.clamp(2, MAX_HEADING)
 }
 
-/// Heading level for an option that sits directly in a block of that depth, one
-/// below the block itself.
 fn setting_heading(depth: usize) -> usize {
     (depth + 1).clamp(2, MAX_HEADING)
 }
@@ -465,7 +461,6 @@ mod tests {
         assert!(spliced.starts_with("nav = [\n  { \"Reference\" = [\n      # pelorus_docs:begin"));
         assert!(spliced.ends_with("]\n"));
 
-        // Running it again changes nothing, which is what lets --check compare.
         assert_eq!(splice_nav(&spliced, &two_blocks()).unwrap(), spliced);
     }
 

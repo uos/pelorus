@@ -92,7 +92,6 @@ fn main() {
                 arches
                     .iter()
                     .map(|arch| {
-                        // Include native code for deployed devices and PTX for newer GPUs.
                         format!("-gencode=arch=compute_{arch},code=[sm_{arch},compute_{arch}]")
                     })
                     .collect()
@@ -179,7 +178,6 @@ fn main() {
                 .collect::<Result<Vec<_>, String>>()
                 .unwrap_or_else(|err| panic!("{}", err));
 
-            // Device link all generated object files
             let dlink_obj_path = out_dir.join("kernel.dlink.o");
             let mut dlink_cmd = Command::new(nvcc_bin.to_string_lossy().to_string());
             dlink_cmd
@@ -208,7 +206,6 @@ fn main() {
                 panic!("nvcc device link (Stage 2) failed");
             }
 
-            // Archive all object files into a single static library
             let lib_path = out_dir.join("libkernel.a");
             let mut ar_cmd = Command::new("ar");
             ar_cmd.arg("crus").arg(&lib_path).arg(&dlink_obj_path);

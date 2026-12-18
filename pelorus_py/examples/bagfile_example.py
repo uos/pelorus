@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 Example using Pelorus Python bindings with MCAP bagfile data.
 
@@ -17,6 +16,7 @@ from pathlib import Path
 
 import pelorus
 from mcap_ros2.reader import read_ros2_messages
+
 
 def main():
     if len(sys.argv) < 2:
@@ -46,7 +46,7 @@ def main():
 
     imu_topic = "/imu/data"
     lidar_topic = "/velodyne_points"
-    
+
     imu_count = 0
     lidar_count = 0
     odom_count = 0
@@ -66,7 +66,7 @@ def main():
         )
         print(f"  Point cloud: {len(odom['points'])} points")
         print()
-    
+
     print(f"Processing messages from topics: {imu_topic}, {lidar_topic}")
     print()
 
@@ -77,19 +77,19 @@ def main():
     with open(bagfile_path, "rb") as f:
         for msg in read_ros2_messages(f):
             topic = msg.channel.topic
-            
+
             if topic == imu_topic:
                 imu = msg.ros_msg
                 lio.add_imu_ros(imu)
                 imu_count += 1
-            
+
             elif topic == lidar_topic:
                 cloud = msg.ros_msg
                 scan_id = lio.add_pointcloud2_ros(cloud)
                 target_scan_id = previous_scan_id
                 previous_scan_id = scan_id
                 lidar_count += 1
-                
+
                 # Drain odometry as we go so we don't let the internal queue grow unbounded.
                 while True:
                     odom = lio.try_recv()
@@ -117,6 +117,7 @@ def main():
     print(f"  IMU messages processed: {imu_count}")
     print(f"  Lidar scans processed: {lidar_count}")
     print(f"  Odometry results received: {odom_count}")
+
 
 if __name__ == "__main__":
     main()

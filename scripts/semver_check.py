@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Find the smallest version the next release may have.
 
 Usage: scripts/semver_check.py [<version>]
@@ -121,8 +120,16 @@ def check(root, name, baseline, version):
     nothing to compare with, and the check warns and passes."""
     for features in ([], ["--default-features"]):
         output = run(
-            "cargo", "semver-checks", "check-release", "--package", name,
-            "--release-type", "patch", *features, *baseline, cwd=root,
+            "cargo",
+            "semver-checks",
+            "check-release",
+            "--package",
+            name,
+            "--release-type",
+            "patch",
+            *features,
+            *baseline,
+            cwd=root,
         )
         text = output.stdout + output.stderr
         summary = re.search(r"Summary\s+(.*)", text)
@@ -162,7 +169,9 @@ def main():
     if wanted and not parse(wanted):
         sys.exit(f"not a semver version: {wanted}")
     if not shutil.which("cargo-semver-checks"):
-        sys.exit("cargo-semver-checks is missing. Install it with: cargo install --locked cargo-semver-checks")
+        sys.exit(
+            "cargo-semver-checks is missing. Install it with: cargo install --locked cargo-semver-checks"
+        )
 
     root = Path(run("git", "rev-parse", "--show-toplevel").stdout.strip())
     tag = latest_tag(root, wanted)
@@ -197,7 +206,9 @@ def main():
     base = max(releases, key=parse)
     minimum = bump(base, level)
     log("")
-    log(f"Latest release {base}, the API change is {level} level, the next version is at least {minimum}.")
+    log(
+        f"Latest release {base}, the API change is {level} level, the next version is at least {minimum}."
+    )
 
     if not wanted:
         print(minimum)

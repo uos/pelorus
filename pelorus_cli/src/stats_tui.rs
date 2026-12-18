@@ -20,10 +20,9 @@ use pelorus_tui::{GAP_BUCKETS, Key, KeyAction, KeyPress, StatsView};
 const MAX_TRAJECTORY_POINTS: usize = 10000;
 /// Seconds of registration rate history the scan rate view can show.
 const RATE_HISTORY_SECONDS: usize = 600;
-/// Weight of a new scan period in the running period estimate.
 const SCAN_PERIOD_WEIGHT: f64 = 0.1;
 
-/// What the odometry did with a scan.
+/// Scan processing result.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ScanFate {
     Registered,
@@ -34,12 +33,11 @@ pub enum ScanFate {
 /// The state of the odometry's scan selection when a scan was handled.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ScanRateState {
-    /// How long the current standstill lasts, in seconds.
+    /// Current standstill duration, in seconds.
     pub standstill_s: Option<f64>,
     pub standstill_enabled: bool,
 }
 
-/// Running bookkeeping behind [`pelorus_tui::ScanRateStats`].
 #[derive(Default)]
 struct ScanRateTracker {
     last_scan: Option<f64>,
@@ -51,11 +49,9 @@ struct ScanRateTracker {
     current_second: Option<i64>,
 }
 
-/// The log buffer the pane draws, filled by the logger installed below.
 static LOG_BUFFER: std::sync::OnceLock<Arc<LogBuffer>> = std::sync::OnceLock::new();
 /// Routes log records to the pane while the TUI owns the terminal.
 static TUI_ACTIVE: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
-/// Kept so the filter can be replaced once the config has been read.
 static LOGGER: std::sync::OnceLock<&'static Logger> = std::sync::OnceLock::new();
 
 /// Get or initialize the global log buffer.
@@ -71,7 +67,6 @@ fn tui_active() -> Arc<AtomicBool> {
         .clone()
 }
 
-/// Chatter from the Hiroz backend that no reader has ever wanted.
 fn is_noisy(level: LogLevel, _target: &str, message: &str) -> bool {
     level == LogLevel::Info
         && (message.starts_with("pub_build;")
@@ -110,12 +105,7 @@ pub fn update_log_level() {
     }
 }
 
-/// What to filter by, with the transport held out of it.
-///
-/// The configured level arrives here through `RUST_LOG` as a bare level, which
-/// on its own lets Zenoh narrate every expired query at warn -- and a
-/// best-effort peer walking away makes every publisher a source of that at
-/// once. Whatever the spec says otherwise is left alone.
+/// Apply transport log filters to RUST_LOG without changing explicit overrides.
 fn log_spec() -> String {
     mt_log::quieted(&std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_owned()))
 }
@@ -368,7 +358,6 @@ impl SharedStats {
                 stats.distance_traveled += dist;
                 *last_pos = Some(position);
 
-                // Add to trajectory
                 trajectory.push(position);
                 if trajectory.len() > MAX_TRAJECTORY_POINTS {
                     trajectory.remove(0);
@@ -491,10 +480,6 @@ impl SharedStats {
         }
     }
 }
-
-// ============================================================================
-// System stats helpers
-// ============================================================================
 
 fn get_ram_usage_mb() -> f64 {
     #[cfg(target_os = "linux")]
@@ -686,9 +671,6 @@ fn get_nvidia_gpu_stats() -> (f64, f64, f64) {
     }
     (0.0, 0.0, 0.0)
 }
-/// The first AMD GPU as the amdgpu driver reports it, in (used MB, total MB,
-/// busy percent). VRAM and GTT count together, since an APU keeps most of its
-/// device memory in GTT.
 #[cfg(feature = "rocm")]
 fn get_amdgpu_stats() -> (f64, f64, f64) {
     let Ok(cards) = std::fs::read_dir("/sys/class/drm") else {

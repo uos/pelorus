@@ -36,12 +36,10 @@ use std::sync::{Arc, Mutex};
 const HEADER: usize = 48;
 /// Doubles per image view in the readback.
 const VIEW: usize = 16;
-/// Integers per scan group in the readback.
 const GROUP: usize = 7;
 /// Threads the compute session counts per workgroup, so a dispatch of
 /// `n * THREADS` threads runs `n` workgroups.
 const THREADS: u32 = 256;
-/// Points per chunk of the workgroup integration.
 const CHUNK: usize = 64;
 /// A cleared scan table counts from zero or takes minima from the largest value.
 const CLEAR_COUNT: u32 = 0;
@@ -121,7 +119,6 @@ impl Kernel {
     }
 }
 
-/// The images and their table.
 struct ImageBuffers {
     slot_keys: VulkanBuffer,
     headers: VulkanBuffer,
@@ -132,7 +129,6 @@ struct ImageBuffers {
     image_table: VulkanBuffer,
 }
 
-/// What the host writes or reads.
 struct HostBuffers {
     params: VulkanBuffer,
     groups: VulkanBuffer,
@@ -346,7 +342,6 @@ struct Batch {
     pending: bool,
 }
 
-/// Dispatches of one batch at most.
 const BATCH_DISPATCHES: u32 = 8;
 
 impl Record for Batch {
@@ -415,7 +410,6 @@ impl Batch {
         }
     }
 
-    /// Record the batch and submit it without waiting.
     fn submit(&mut self, compute: &VulkanComputePipelines) {
         assert!(!self.pending, "a batch is still on the device");
         let device = &self.context.device;
@@ -529,7 +523,6 @@ impl Batch {
         self.pending = true;
     }
 
-    /// Wait for the submitted batch. True when there was one.
     fn wait(&mut self) -> bool {
         if !self.pending {
             return false;
@@ -940,7 +933,6 @@ impl VulkanIntensity {
         out
     }
 
-    /// The device holds `points` for the selection and the integration.
     fn expect_scan(&self, points: &[PointXYZIT]) {
         assert_eq!(
             self.loaded,
@@ -976,8 +968,6 @@ impl VulkanIntensity {
         );
     }
 
-    /// Clear the two counters of the integer readback and make room for `n`
-    /// integers.
     fn reset_out_i(&mut self, stream: &Stream, n: usize) {
         grow(&mut self.host.out_i, stream, 4, n, true);
         self.host.out_i.upload(stream, &[0i32, 0]);
@@ -1147,7 +1137,6 @@ impl VulkanIntensity {
         self.pending_views = work.chunks(6).map(|item| item[3] as u32).collect();
     }
 
-    /// Wait for the deferred image update and take the views it read back.
     fn finish(&mut self, stream: &Stream) {
         if !self.batch.as_mut().expect("intensity batch").wait() || self.pending_views.is_empty() {
             return;

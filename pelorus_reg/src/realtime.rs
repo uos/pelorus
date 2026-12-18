@@ -318,7 +318,6 @@ fn worker(
                     for imu in replay {
                         latest = state.predict(&imu).or(latest);
                     }
-                    // Suppress replay bursts. Publish only the newest caught-up state.
                     if let Some(prediction) = latest {
                         let _ = output_tx.try_send(prediction);
                     }

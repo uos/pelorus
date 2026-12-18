@@ -60,7 +60,6 @@ pub fn parse_overrides(overrides: &[String]) -> anyhow::Result<Vec<ConfigOverrid
                 return Err(anyhow!("override '{raw}' has an empty value"));
             }
             let statement = format!("{key} = {value}");
-            // Compile separately so syntax errors identify the override.
             let mut syntax_check = ratslang::compile_code(&statement)
                 .map_err(|error| anyhow!("override '{raw}' is not valid Ratslang: {error}"))?;
             // Only checks syntax here. The value is used later, so silence the drop warning.
@@ -892,7 +891,6 @@ fn ast_to_config_inner(
                 voxel_size: (preprocessing.downsample.query_resolution_factor
                     * map.resolution.value) as f32,
                 bypass_output_downsample: preprocessing.downsample.bypass_output_downsample,
-                // Intensity images take the full deskewed scan.
                 keep_full_scan: preprocessing.downsample.bypass_output_downsample
                     || intensity.enabled(),
                 point_skip: preprocessing.downsample.point_skip,
@@ -933,9 +931,6 @@ fn ast_to_config_inner(
     Ok((final_config, default_usage_info, user_usage_info))
 }
 
-/// Settings that moved, as `(old, new)`. An old name is an error rather than
-/// the usual unknown-variable warning: a config still using one would quietly
-/// stop writing its files.
 const RENAMED_KEYS: &[(&str, &str)] = &[
     ("output.export.trajectory", "output.trajectory"),
     ("output.export.latency", "output.latency"),

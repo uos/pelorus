@@ -1,6 +1,4 @@
-# How each new scan is aligned to the map. This covers the voxel grid the map is
-# stored in and the iterated extended Kalman filter update that matches a scan
-# against it.
+# Scan registration, local map and filter correction.
 registration {
   map {
 
@@ -19,16 +17,14 @@ registration {
     resolution.type = Multi
 
     # @recommended
-    # How many voxels of the resolution above the map holds at any time. Once it
-    # is full, older voxels are dropped, so memory stays bounded on a long run.
+    # Maximum voxel count. Eviction keeps map memory bounded.
     # With CUDA enabled and Single resolution this is rounded up to the next
     # power of two. The multiresolution map keeps the exact total instead.
     # @type integer
     # @min 0
     capacity = 262144
 
-    # How strongly a new scan moves the distribution stored in a voxel. Higher
-    # values track changes in the environment faster and keep less history.
+    # Voxel update sensitivity. Higher values track changes faster and retain less history.
     # @type number
     distribution_update_sensitivity = 10.0
   }
@@ -76,13 +72,10 @@ registration {
   neighbors_max_range = 5m
 }
 
-# What happens to a scan between arriving and being registered. Filters drop
-# points before they cost anything downstream, so anything excluded here is work
-# the registration never has to do.
+# Scan filtering, normalization and downsampling before registration.
 preprocessing {
-  # Where all preprocessing runs, from the brightness normalization to the
-  # downsampling. Backend uses the backend of `parallelism.backend`, CPU always
-  # uses the CPU. Registration keeps its backend either way.
+  # Preprocessing backend. Backend uses `parallelism.backend`, CPU forces CPU
+  # preprocessing. This does not change the registration backend.
   # CPU | Backend
   # @enum cpu, backend
   # @enum_case insensitive
@@ -144,10 +137,8 @@ preprocessing {
     query_resolution_factor = 0.5
   }
 
-  # How many scans at the very start are merged into one before registration
-  # begins. A single scan from a non-repetitive scan pattern covers too little of
-  # the surroundings to build a map from, so the platform has to stand still
-  # until this many scans have arrived.
+  # Initial scans merged before registration. Keep the platform still during
+  # accumulation. Non-repetitive lidars may need several scans for map coverage.
   # @type integer
   # @min 0
   initial_scan_accumulate = 3
@@ -295,8 +286,7 @@ sensor_drivers {
       # @min_exclusive 0s
       max_host_skew = 20ms
 
-      # How long to wait for usable packets before giving up. If the clock mode
-      # above cannot be satisfied, Pelorus fails startup and says so.
+      # Startup timeout for packets satisfying the configured clock mode.
       # @type time
       # @min_exclusive 0s
       startup_timeout = 15s
@@ -304,7 +294,7 @@ sensor_drivers {
   }
 }
 
-# Where point clouds come from and what Pelorus may assume about them.
+# Lidar input and scan measurement settings.
 lidar {
   # Keep every Nth eligible cloud after the first scan_warmup clouds.
   # Skipped callbacks do not pause IMU prediction or run preprocessing.
@@ -501,8 +491,7 @@ lidar {
   # @enum_case insensitive
   qos.reliability = Reliable
 
-  # How far the filter trusts the scan match against the map. Lower values pull
-  # the estimate harder towards the registration result.
+  # Scan measurement covariance. Lower values give registration more weight.
   # @type number
   covariance = 0.001
 
@@ -513,10 +502,7 @@ lidar {
 }
 
 
-# Where IMU measurements come from and how far they can be trusted. This also
-# holds the transform to the lidar. Both that transform and the noise figures
-# are measurements, and the calibration section of the documentation covers how
-# to take them.
+# IMU input, noise and lidar-to-IMU calibration.
 imu {
   driver {
     # Disabled | Xsens | Ouster
@@ -603,7 +589,7 @@ imu {
   # @enum_case insensitive
   qos.reliability = Reliable
 
-  # How long to collect IMU measurements before the first scan is processed.
+  # IMU initialization duration.
   # These samples give the filter its initial gravity direction, so the platform
   # has to stand still for at least this long after start-up.
   # The gyro-bias mean is accepted only for a plausibly quiet window (all gyro
@@ -628,10 +614,8 @@ imu {
 
   # @recommended
   from_lidar_transform {
-    # Where the IMU sits relative to the lidar. Measure this. A value taken from
-    # a drawing is often a few millimetres out, and a wrong lever arm shows up as
-    # drift that scales with how hard the platform turns. See the calibration
-    # section of the documentation.
+    # Lidar-to-IMU extrinsics. Measure these using the calibration guide.
+    # Lever-arm errors cause drift during turns.
 
     # Look the transform up in the TF tree instead of using the values below.
     # The lookup happens once, when the first IMU message arrives.
@@ -731,8 +715,7 @@ imu {
   # @type number
   gravity = 9.81
 
-  # How far the filter trusts the IMU between lidar corrections. Larger values
-  # mean less trust, so the scan match pulls the estimate further on each update.
+  # IMU process noise. Larger values give lidar corrections more weight.
   #
   # The defaults are the FAST-LIO tuning values and are not a noise model of any
   # particular sensor. `dedrunk imu noise` prints values measured from your own IMU.
@@ -744,7 +727,7 @@ imu {
   # @type number
   covariance_gyroscope_bias = 0.0001
 
-  # How far the filter trusts the accelerometer between lidar corrections.
+  # Accelerometer process noise between lidar corrections.
   # @type number
   covariance_acceleration = 0.1
 
@@ -761,7 +744,7 @@ imu {
     # @type boolean
     gyroscope = true
 
-    # How many measurements the start-up bias estimate averages over.
+    # Sample count for the startup bias estimate.
     # @type integer
     # @min 0
     gyroscope.samples = 100
@@ -819,8 +802,7 @@ wheel {
                  [0.0, 0.0, 1.0] ]
   }
 
-  # How far the filter trusts the wheel odometry. Left unset, the covariance
-  # carried in the Odometry message is used instead.
+  # Wheel odometry covariance override. If unset, use the message covariance.
   # covariance = 0.001
 
   # Standard deviation, in m/s, of the sideways and vertical speed the platform
@@ -832,8 +814,7 @@ wheel {
 
   # @recommended
   # Full3D | Differential | Holonomic2D | Ackermann
-  # Which directions of motion the platform is capable of. Anything other than
-  # Full3D constrains the IEKF accordingly.
+  # Platform motion constraints. Full3D leaves motion unconstrained.
   # @enum Full3D, Differential, DifferentialDrive, Wheeled2D, Holonomic2D, Holonomic, Ackermann
   # @enum_case insensitive
   kinematic_model = Full3D
@@ -845,15 +826,12 @@ wheel {
   ackermann.imu_to_rear_axle = [0.0m, 0.0m, 0.0m]
 }
 
-# What Pelorus publishes and where it publishes it. This covers the topics and
-# their QoS, the frames poses are expressed in, the terminal interface and the
-# Rerun visualization.
+# Output topics, QoS, coordinate frames and visualization.
 output {
 
   # @recommended
   # Lidar | ImuAndLidar
-  # How often odometry is published. ImuAndLidar adds low-latency IMU predictions
-  # between the lidar corrections, published at the IMU rate.
+  # Odometry publication rate. ImuAndLidar adds IMU-rate predictions between scans.
   # @enum lidar, imuandlidar, imu_and_lidar
   # @enum_case insensitive
   odometry_rate = Lidar
@@ -866,7 +844,7 @@ output {
   # @enum_case insensitive
   publisher_mode = PointCloud2
 
-  # What Pelorus prints while it runs.
+  # Terminal display and logging.
   terminal {
     # @recommended
     # Show the interactive TUI with position, velocity, and performance metrics.
@@ -1015,7 +993,7 @@ output {
     tf_topic = "/tf"
   }
 
-  # Text files written while Pelorus runs. Empty writes nothing; "auto" names
+  # Text files written while Pelorus runs. Empty writes nothing. "auto" names
   # the file after the current time, in the working directory.
   # TUM trajectory of the base link, one pose per scan (and per IMU sample
   # with odometry_rate = ImuAndLidar).
@@ -1031,7 +1009,7 @@ output {
   processing_time = ""
 }
 
-# How `pelorus offline` runs.
+# Offline replay settings.
 offline {
   # Stay up after the bag is processed, still publishing and serving, so a
   # viewer can keep showing the result. Exit with Ctrl-C.
@@ -1049,19 +1027,15 @@ offline {
   cache_stream = true
 }
 
-# How much of the machine Pelorus is allowed to use. It also decides between the
-# single-core and the multi-core implementation of each pipeline stage.
+# Backend selection, CPU limits and pipeline execution.
 parallelism {
   # @recommended
-  # Upper bound on the CPU threads used for parallel processing. `all` uses every
-  # available core. Pelorus is meant to leave room for whatever else runs on the
-  # machine, so raising this trades headroom for latency.
+  # CPU thread limit. `all` uses every available core.
   num_threads = 3
 
-  # Where registration runs. Auto takes the first available of CUDA, Vulkan,
-  # ROCm and Metal and the CPU otherwise, so AMD GPUs run on Vulkan unless ROCm
-  # is named. A named backend that is not available on the machine stops
-  # Pelorus with an error instead of falling back.
+  # Registration backend. Auto tries CUDA, Vulkan, ROCm and Metal, then CPU.
+  # Select ROCm explicitly to prefer it over Vulkan on AMD GPUs.
+  # An unavailable named backend is an error.
   # Auto | CUDA | Vulkan | ROCm | Metal | CPU
   # @enum auto, cuda, vulkan, rocm, metal, cpu
   # @enum_case insensitive
@@ -1069,13 +1043,10 @@ parallelism {
 
   # @recommended
   # Auto | SingleCore | Rayon
-  # How each pipeline stage picks between the single-core and the rayon
-  # implementation. Auto measures both at runtime and keeps whichever wins. Pick
-  # one of the other two when the execution path has to stay fixed, for example
-  # when reporting runtime figures in a paper.
+  # CPU execution mode per pipeline stage. Auto benchmarks SingleCore and Rayon.
+  # Select either mode explicitly for a fixed execution path.
   #
-  # num_threads = 1 still runs the rayon implementation with one thread. Setting
-  # this to SingleCore is what actually takes rayon out of the path.
+  # SingleCore bypasses Rayon. num_threads = 1 still uses Rayon with one thread.
   # @enum auto, singlecore, rayon, single_core, single-core
   # @enum_case insensitive
   execution_mode = Auto

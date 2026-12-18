@@ -43,16 +43,14 @@
 
 #include <stdexcept>
 
-#define RM_THROW(Type, arg)                                                    \
-  throw Type(arg, __FILE__, __PRETTY_FUNCTION__, __LINE__)
+#define RM_THROW(Type, arg) throw Type(arg, __FILE__, __PRETTY_FUNCTION__, __LINE__)
 
 namespace rmagine {
 
 class Exception : public std::runtime_error {
 public:
   Exception(const std::string &msg);
-  Exception(const std::string &msg, const char *file, const char *func,
-            int line);
+  Exception(const std::string &msg, const char *file, const char *func, int line);
   const char *what() const throw();
   ~Exception() throw();
 
@@ -63,8 +61,7 @@ private:
 class CudaException : public Exception {
 public:
   CudaException(const std::string &msg);
-  CudaException(const std::string &msg, const char *file, const char *func,
-                int line);
+  CudaException(const std::string &msg, const char *file, const char *func, int line);
   ~CudaException() throw();
 };
 

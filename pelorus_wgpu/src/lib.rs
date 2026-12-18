@@ -476,7 +476,6 @@ impl Correspondence {
                 distributions.map(|(key, d)| ([key, 0, 0], *d)),
             )?;
         }
-        // Bind a complete Cell even for an empty map.
         if self.host_cells.is_empty() {
             self.host_cells.push(Cell::zeroed());
         }
@@ -640,7 +639,7 @@ pub struct RowsRequest<'a> {
     pub out: &'a mut Vec<Option<PhotometricResidual>>,
 }
 
-/// What one filter iteration asks of the device.
+/// Device requests for one filter iteration.
 pub struct Iteration<'a> {
     pub planes: Option<PlanesRequest<'a>>,
     pub rows: Option<RowsRequest<'a>>,
@@ -917,7 +916,6 @@ mod tests {
                 compare_multiresolution(&mut gpu, &map, &query, &Isometry3::identity()).await,
                 1
             );
-            // Move many patches through a small map to exercise eviction and reuse.
             for scan in 1..8 {
                 let translation = Isometry3::translation(scan as f64 * 3.13, 0.0, 0.0);
                 map.add(&patch, &translation, scan);

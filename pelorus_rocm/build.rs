@@ -7,9 +7,6 @@ use std::process::Command;
 
 use walkdir::WalkDir;
 
-/// The HIP compiler: `HIPCC`, then `$ROCM_PATH/bin/hipcc`, then `hipcc` on the
-/// `PATH`, in /opt/rocm, or in the newest /opt/rocm/core-<version> that AMD's
-/// packages install.
 fn hipcc() -> Option<PathBuf> {
     if let Ok(path) = env::var("HIPCC") {
         let path = PathBuf::from(path);
@@ -38,7 +35,6 @@ fn hipcc() -> Option<PathBuf> {
         .find(|path| path.exists())
 }
 
-/// The bin directories of /opt/rocm/core-<major>.<minor>, newest first.
 fn packaged_rocm_bins() -> Vec<PathBuf> {
     let mut found: Vec<(Vec<u32>, PathBuf)> = std::fs::read_dir("/opt/rocm")
         .into_iter()
@@ -59,7 +55,6 @@ fn packaged_rocm_bins() -> Vec<PathBuf> {
     found.into_iter().map(|(_, bin)| bin).collect()
 }
 
-/// The directory of libamdhip64, from `hipconfig --rocmpath`.
 fn hip_library_dir(hipcc: &Path) -> Option<PathBuf> {
     let hipconfig = hipcc.with_file_name("hipconfig");
     let output = Command::new(hipconfig).arg("--rocmpath").output().ok()?;
@@ -75,8 +70,6 @@ fn hip_library_dir(hipcc: &Path) -> Option<PathBuf> {
     .find(|dir| dir.join("libamdhip64.so").exists())
 }
 
-/// `PELORUS_ROCM_ARCHS`, or the GPUs `rocminfo` reports: the one next to
-/// hipcc, else the one on the `PATH`.
 fn gpu_architectures(hipcc: &Path) -> Vec<String> {
     if let Ok(list) = env::var("PELORUS_ROCM_ARCHS") {
         return list
@@ -211,7 +204,6 @@ fn main() {
             .args(if optimize {
                 &["-O3"][..]
             } else {
-                // Checks that cost a GPU sync run only in debug builds.
                 &["-O1", "-g", "-DPELORUS_GPU_SYNC_CHECKS"][..]
             })
             .args(&arch_args);

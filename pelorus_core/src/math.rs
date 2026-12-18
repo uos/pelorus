@@ -212,7 +212,6 @@ pub fn rotation_from_matrix(m: &Matrix3<Real>) -> Rotation3<Real> {
                     rot = rotation_from_axis_angle(&axis, angle).into_inner() * rot;
                 }
                 None => {
-                    // Leave a maximum of `(m - rot).norm()` by a small turn.
                     let mut perturbed = rot;
                     let norm_squared = (m - rot).norm_squared();
                     let mut new_norm_squared;

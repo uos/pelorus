@@ -31,7 +31,6 @@ where
     slice.sort_unstable_by(cmp);
 }
 
-// Saving the hash to know what to delete
 #[derive(Clone)]
 struct Value((i32, VoxelDistribution));
 
@@ -49,7 +48,6 @@ pub struct VoxelDistributionLru {
     pub lru_score: f32,
 }
 
-// LeastRelevantCacheIncrementalVoxelDistributionHashmap
 pub struct Livodish {
     // all distributions in general
     buffer: Vec<Option<Value>>,
@@ -60,7 +58,6 @@ pub struct Livodish {
     lru_mapping: Vec<Option<usize>>,
     lru_mapping_keys: Vec<SortKey>,
     lru_cursor: usize,
-    // lookup for hash to voxel idx in buffer
     lookup: crate::FxHashMap<i32, usize>,
     capacity: usize,
     sensitivity: f32,
@@ -113,7 +110,6 @@ impl Livodish {
         match entry {
             Some(buff_idx) => {
                 let index = *buff_idx;
-                // exists, update
                 let entry = unsafe {
                     self.buffer
                         .get_unchecked_mut(*buff_idx)
@@ -130,7 +126,6 @@ impl Livodish {
             None => {
                 let value = Value((hash, dist));
                 if self.add_cursor >= self.capacity {
-                    // full but new, make space
                     if self.lru_cursor > self.capacity {
                         log::warn!(
                             "Replacing too many points inside LRU Cache. Increase the map capacity!"
@@ -158,7 +153,6 @@ impl Livodish {
                         .remove(&del_key)
                         .expect("voxel not found in lookup");
 
-                    // add new inplace
                     *del = value;
                     self.lookup.insert(hash, must_be_deleted);
                     Some((must_be_deleted, true))
@@ -330,7 +324,6 @@ impl Livodish {
             let left_val = (a.temporal_dist as u128) * (b.point_count as u128);
             let right_val = (b.temporal_dist as u128) * (a.point_count as u128);
 
-            // descending sort
             right_val.cmp(&left_val)
         };
 

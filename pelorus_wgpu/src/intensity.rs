@@ -41,7 +41,6 @@ const ROW: usize = 9;
 const SCAN: usize = 5;
 // Words per point of the downsampling: voxel and f64 squared distance.
 const DOWN: usize = 5;
-// Elements per workgroup of the radix sort.
 const TILE: u32 = 1024;
 // The workgroups of one dispatch dimension WebGPU guarantees.
 const MAX_GROUPS: u32 = 65535;
@@ -216,8 +215,7 @@ struct Pipelines {
     radix_scatter: wgpu::ComputePipeline,
 }
 
-/// What the selection needs of an image, with the centroid from the corner of
-/// its cell.
+/// Selection data with the centroid relative to the cell corner.
 #[derive(Clone, Copy)]
 struct LocalView {
     rotation: Matrix3<f64>,
@@ -225,14 +223,11 @@ struct LocalView {
     structure: Matrix2<f64>,
 }
 
-/// The scan on the device.
 struct Scan {
     len: usize,
-    // Entries of the hash tables of its kernels.
     capacity: usize,
     // Bits of the first and last point, to tell scans apart.
     ends: [u32; 8],
-    // Selection candidates while the device downsamples.
     candidates: Option<Pending>,
     // The index of the point nearest the centre of each downsampling voxel.
     down: Option<Vec<usize>>,
@@ -250,7 +245,6 @@ fn scan_ends(points: &[PointXYZIT]) -> [u32; 8] {
     [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]
 }
 
-/// Scratch buffers of the scan kernels.
 struct ScanBuffers {
     points: Buffer,
     keys: Buffer,
@@ -317,7 +311,6 @@ pub(crate) struct Images {
     // views of an integration still on their way.
     view_cache: Vec<Option<LocalView>>,
     pending_views: Option<(Vec<u32>, Pending)>,
-    // Groups the readback of the grouping expects at most.
     expected_groups: usize,
     // Scans the host downsampled since the device could not decide them.
     host_downsampled: usize,
@@ -704,8 +697,6 @@ impl Images {
         Ok(())
     }
 
-    /// Start to downsample the uploaded scan on the device, unless it is
-    /// under way or done. See `down_keys` in the shader.
     fn start_downsampling(&mut self) {
         let Some(scan) = &self.scan else {
             return;
@@ -775,7 +766,6 @@ impl Images {
         }
     }
 
-    /// Take the views of the last integration into the cache.
     async fn receive_views(&mut self) -> Result<()> {
         let Some((slots, pending)) = self.pending_views.take() else {
             return Ok(());
@@ -806,7 +796,6 @@ impl Images {
         self.receive_views().await?;
         let absolute = |cell: [i32; 3]| -> [i32; 3] { std::array::from_fn(|i| cell[i] + shift[i]) };
         let current = |cell: [i32; 3]| -> [i32; 3] { std::array::from_fn(|i| cell[i] - shift[i]) };
-        // Images of cells the map evicted go.
         let gone: Vec<u32> = self
             .index
             .iter()
@@ -944,7 +933,6 @@ impl Images {
             0,
             bytemuck::bytes_of(&Pose::new(pose, [0; 3], self.resolution)),
         );
-        // Groups below n sort first, the points without one last.
         let passes = (32 - (n as u32).leading_zeros()).div_ceil(8).max(1) as usize;
         let expected = self.expected_groups.min(n);
         let header_bytes = ((1 + 4 * expected) * 4) as u64;
@@ -1114,7 +1102,6 @@ impl Images {
                     );
                 }
                 if chosen[0] != 0 {
-                    // The device could not complete the downsampling.
                     self.host_downsampled += 1;
                     host_downsample(&self.settings, points)
                 } else {
@@ -1281,7 +1268,7 @@ impl Images {
     }
 }
 
-/// What a scan brings to the images.
+/// Scan input for intensity-image updates.
 pub(crate) struct Update<'a> {
     pub(crate) map: &'a IVoxHashMap,
     pub(crate) points: &'a [PointXYZIT],
@@ -1290,7 +1277,6 @@ pub(crate) struct Update<'a> {
     pub(crate) shift: [i32; 3],
 }
 
-/// The downsampling of IntensityCandidates::new on the host.
 fn host_downsample(settings: &IntensitySettings, points: &[PointXYZIT]) -> Vec<usize> {
     let step = settings.downsample_resolution;
     let mut nearest: HashMap<[i32; 3], (f64, usize)> = HashMap::new();
@@ -1356,7 +1342,6 @@ mod tests {
         assert_eq!(size_of::<ScanParams>(), 32);
     }
 
-    /// A floor with stripes and a wall with a checker, seen from a moving sensor.
     fn scene(scan: usize) -> (Vec<PointXYZIT>, Isometry3<f64>) {
         let pose = Isometry3::new(
             Vector3::new(0.12 * scan as f64, 0.03 * scan as f64, 1.0),
@@ -1536,13 +1521,7 @@ mod tests {
                 );
                 assert_eq!(host, 0, "the device downsamples every scan of the scene");
                 assert!(deviation.views > 300 && deviation.rows > 5000);
-                // Double-float keeps about 44 bits and the device works on
-                // coordinates within one cell, so the frames agree with the
-                // CPU's f64 to about 1e-12 and pixel assignments agree. The
-                // measured maxima on an RTX 4060 Ti are 2e-12 (rotation),
-                // 3e-14 m (centroid), 7e-15 (structure, relative), 8e-13 m
-                // (residual) and 1e-11 (gradient). The bounds leave a margin
-                // of a thousand.
+                // Bounds are 1000 times the measured RTX 4060 Ti errors.
                 assert!(deviation.rotation < 1e-9, "{deviation:?}");
                 assert!(deviation.centroid < 1e-9, "{deviation:?}");
                 assert!(deviation.structure < 1e-9, "{deviation:?}");

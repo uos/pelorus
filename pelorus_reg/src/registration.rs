@@ -53,8 +53,7 @@ pub struct RegistrationSettings {
     pub parallelism_decision_threshold_stddevs: Real,
     pub parallelism_decision_samples_per_mode: usize,
     pub parallelism_execution_policy: pelorus_core::adaptive_execution::ExecutionPolicy,
-    /// Where the scan preprocessing of the registration runs, the brightness
-    /// normalization of photometric registration.
+    /// Preprocessing backend for photometric normalization.
     pub preprocessing_backend: pelorus_core::PreprocessingBackend,
 }
 
@@ -79,12 +78,12 @@ impl RegistrationSettings {
     }
 }
 
-/// How far the robot may move from the computation frame's origin before the
-/// frame follows it. An `f32` resolves 7.6 µm at this distance.
+/// Recentring distance from the computation-frame origin.
+/// An `f32` resolves 7.6 µm at this distance.
 pub const RECENTER_DISTANCE: Real = 64.0;
 
 pub struct RegistrationState {
-    /// Where the computation frame of the filter and the map sits in the world.
+    /// Computation-frame origin in world coordinates.
     pub origin: Origin,
     pub ekf: Eqf,
     pub imu_processing: ImuProcessing,
@@ -98,14 +97,14 @@ pub struct RegistrationState {
     /// Raw intensity scale and whether synchronization already normalized the
     /// scan, while photometric registration is enabled.
     intensity: Option<(f32, bool)>,
-    /// Where the brightness normalization of the full scan runs.
+    /// Full-scan normalization backend.
     preprocessing_backend: pelorus_core::PreprocessingBackend,
     /// Normalized full scan of the current registration, reused across scans.
     normalized_scan: pelorus_localmap::NormalizedScan,
     /// Intensity images of the device map, when a device holds the map.
     #[cfg(device_backend)]
     pub device_intensity: Option<crate::device_intensity::DeviceIntensity>,
-    /// Where the intensity images live when WebGPU accelerates the CPU map.
+    /// Intensity-image storage for WebGPU acceleration of the CPU map.
     #[cfg(feature = "webgpu")]
     webgpu_images: WebGpuImages,
     /// Whether the WebGPU images normalized the intensities of the current
@@ -421,7 +420,6 @@ impl RegistrationState {
         Ok(())
     }
 
-    /// Image-level cells the map moved by in total, which key the WebGPU images.
     #[cfg(feature = "webgpu")]
     fn image_shift(&self) -> Option<[i32; 3]> {
         let factor =
@@ -471,7 +469,6 @@ impl RegistrationState {
         }
     }
 
-    /// Integrate a scan into the WebGPU images. False when the CPU map has to.
     #[cfg(feature = "webgpu")]
     async fn integrate_webgpu_images(
         &mut self,
@@ -614,10 +611,6 @@ pub(crate) fn output_twist_covariance(
     let lever_arm = output_pose.translation.vector - ekf.state.pos;
     let lever_arm_hat = skew_symmetric_na(&lever_arm);
 
-    // World-frame twist of the output frame, v_out = v - hat(r) w and
-    // w = R_WI (gyro - bg). The equivariant velocity error is
-    // v <- dv + exp(dtheta) v, so it picks up the rotation block through
-    // -hat(v). The bias error is d_bg = R_WI (bg - bg_hat), so w moves by -d_bg.
     let mut jacobian = SMatrix::<Real, 6, 24>::zeros();
     jacobian
         .fixed_view_mut::<3, 3>(0, 3)
@@ -632,7 +625,6 @@ pub(crate) fn output_twist_covariance(
         .fixed_view_mut::<3, 3>(3, 15)
         .copy_from(&(-Matrix3::identity()));
 
-    // The gyro noise enters w directly and v through the lever arm.
     let mut noise_jacobian = SMatrix::<Real, 6, 3>::zeros();
     noise_jacobian
         .fixed_view_mut::<3, 3>(0, 0)
@@ -666,7 +658,6 @@ fn matrix6_to_array(matrix: SMatrix<Real, 6, 6>) -> [Real; 36] {
     out
 }
 
-/// Where the intensity images of a WebGPU-accelerated CPU map live.
 #[cfg(feature = "webgpu")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WebGpuImages {
@@ -679,7 +670,6 @@ enum WebGpuImages {
     Refused,
 }
 
-/// The lidar pose in the map of a filter state.
 fn lidar_to_world(state: &crate::eqf::StateIKFom) -> Isometry3<f64> {
     (Isometry3::from_parts(Translation3::from(state.pos), *state.rot.quaternion())
         * Isometry3::from_parts(
@@ -689,7 +679,6 @@ fn lidar_to_world(state: &crate::eqf::StateIKFom) -> Isometry3<f64> {
     .cast()
 }
 
-/// What one filter iteration asks of the WebGPU device.
 #[cfg(feature = "webgpu")]
 struct WebGpuIteration<'a> {
     /// The IMU pose and the lidar offset of a correspondence search.
@@ -739,7 +728,6 @@ async fn webgpu_iteration(
     Ok(photometric.is_some().then_some(rows))
 }
 
-/// The scan of one registration as photometric registration reads it.
 struct IntensityScan<'a, 'g> {
     /// The deskewed scan before downsampling.
     full_cloud: Option<&'a [PointXYZIT]>,
@@ -861,7 +849,6 @@ impl RegistrationState {
         // Photometric registration compares intensities on one 0..1 scale. The
         // buffers leave self for the registration, which borrows self mutably.
         let mut normalized_scan = ::core::mem::take(&mut self.normalized_scan);
-        // The WebGPU images take the scan once they are on the device.
         #[cfg(feature = "webgpu")]
         let mut webgpu = webgpu;
         #[cfg(feature = "webgpu")]
@@ -2063,7 +2050,6 @@ mod covariance_tests {
         let covariance = output_twist_covariance(&ekf, &output_pose.cast(), &gyro_noise);
         let at = |row: usize, col: usize| covariance[row * 6 + col];
 
-        // World angular variances are (0.75, 0.75, 1.5). Yawing swaps x and y.
         assert!((at(3, 3) - 0.75).abs() < crate::tolerance(1e-12));
         assert!((at(4, 4) - 0.75).abs() < crate::tolerance(1e-12));
         assert!((at(5, 5) - 1.5).abs() < crate::tolerance(1e-12));
@@ -2109,7 +2095,6 @@ mod origin_tests {
         assert!(moved.norm() < 1e-4, "{moved}");
         assert!(state.ekf.state.pos.iter().all(|p| p.abs() <= 1.0));
         assert!((state.ekf.state.pos - state.ekf.anchor - anchor_offset).norm() < 1e-4);
-        // Close to the origin nothing moves.
         assert!(state.recenter().is_none());
     }
 }

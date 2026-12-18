@@ -753,7 +753,7 @@ pub fn secs_to_timestamp(secs: f64) -> TimeMsg {
     TimeMsg { sec, nanosec }
 }
 
-/// Where the odometry's computation frame sits in the world frame.
+/// Computation-frame origin in world coordinates.
 ///
 /// The filter state and the map live in a frame that follows the robot, so
 /// their coordinates stay small and keep their precision in [`Real`]. The
@@ -871,12 +871,10 @@ impl Stamp {
             // Zero, or a subnormal far below a nanosecond.
             return Some(Self(0));
         }
-        // `value` is `mantissa * 2^shift`.
         let mantissa = u128::from((bits & ((1 << 52) - 1)) | (1 << 52));
         let scaled = mantissa * u128::from(nanos_per_unit);
         let shift = exponent - 1075;
         let nanos = if shift >= 0 {
-            // `scaled` stays below 2^85, so a larger shift leaves `i64` anyway.
             if shift > 42 {
                 return None;
             }
@@ -953,7 +951,6 @@ mod laser_scan_tests {
         let ranges = [1.0_f32; 4];
         let scan = LaserScanView {
             angle_min: 0.0,
-            // 1000 beams per revolution.
             angle_increment: core::f32::consts::TAU / 1000.0,
             time_increment: 0.0,
             scan_time: 0.1,
@@ -1028,7 +1025,6 @@ mod stamp_tests {
         assert_eq!(Stamp::from_f64_bits(f64::NAN, 1), None);
         assert_eq!(Stamp::from_f64_bits(f64::INFINITY, 1), None);
         assert_eq!(Stamp::from_f64_bits(1e30, 1), None);
-        // Epochs as Hesai and Robosense send them, against the exact value.
         for i in 0..10_000 {
             let secs = 1_788_966_795.0 + f64::from(i) * 0.000_123_7;
             let exact = Stamp::from_f64_bits(secs, 1_000_000_000).unwrap();
@@ -1058,7 +1054,6 @@ pub trait PointXYZITimestamp<const N: usize>:
     /// When setting back the point, it will be converted to 0..255 (f32).
     fn intensity(&self) -> f32;
 
-    /// When the point was measured, in the form the driver stores it.
     fn timestamp(&self) -> PointTime;
 }
 

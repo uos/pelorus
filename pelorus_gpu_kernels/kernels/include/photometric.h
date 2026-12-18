@@ -14,8 +14,8 @@ extern "C" {
 // intensity per point to `intensities_out`, -1 for points without a pixel.
 // Returns false when the block does not describe `n_points` points.
 bool PELORUS_GPU_FN(photometric_normalize)(void *stream, const Point *points, uint32_t n_points,
-                           const uint32_t *params, uint32_t params_len,
-                           float *intensities_out);
+                                           const uint32_t *params, uint32_t params_len,
+                                           float *intensities_out);
 
 #pragma GCC visibility pop
 #ifdef __cplusplus

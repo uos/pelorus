@@ -21,7 +21,7 @@ def _launch_pelorus(context):
     if config_path:
         arguments.extend(["--config-path", config_path])
 
-    # The exports are settings (output.trajectory, output.latency, ...); "auto" names the file
+    # The exports are settings (output.trajectory, output.latency, ...). "auto" names the file
     # after the current time.
     for key in ("trajectory", "latency", "processing_time"):
         path = LaunchConfiguration(f"export_{key}").perform(context)
@@ -85,7 +85,7 @@ def generate_launch_description():
             DeclareLaunchArgument(
                 "backend",
                 default_value="",
-                description="Where registration runs: Auto, CUDA, Vulkan, Metal or CPU. "
+                description="Registration backend: Auto, CUDA, Vulkan, ROCm, Metal or CPU. "
                 "Empty keeps parallelism.backend from the config.",
             ),
             DeclareLaunchArgument(

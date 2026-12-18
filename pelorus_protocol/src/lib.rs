@@ -258,8 +258,7 @@ pub struct DownstreamGate {
     consumer: Option<String>,
     tick_owner: TickOwner,
     replay_state: ReplayState,
-    /// What Pelorus is configured and built to publish. Downgraded per session
-    /// to whatever the registered consumer can decode.
+    /// Preferred cloud encoding, downgraded if the consumer cannot decode it.
     preferred_cloud_encoding: CloudEncoding,
     negotiated_cloud_encoding: CloudEncoding,
     last_completed_scan_id: Option<u64>,

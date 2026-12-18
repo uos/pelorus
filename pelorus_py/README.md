@@ -18,15 +18,22 @@ The default build runs on the CPU. Add GPU backends when building:
 maturin develop --release --features gpu      # CUDA and Vulkan, picked at runtime
 maturin develop --release --features cuda
 maturin develop --release --features vulkan
+maturin develop --release --features rocm
 maturin develop --release --features metal
 ```
 
 Metal is available on macOS. CUDA requires a supported NVIDIA CUDA
-installation. Vulkan requires a compatible device and driver. The default
+installation. Vulkan requires a compatible device and driver. ROCm needs Linux,
+a supported AMD GPU, and the HIP compiler and runtime. See the
+[ROCm setup](../docs/docs/install.md#rocm). The default
 features enable Rayon CPU parallelism and include `processing_time_ns` in
 odometry results. Additional features are `no-imu-sync` and
 `large-processing-queue`. The legacy `downsample` feature is retained for
 compatibility but does not control the current configuration-based downsampling.
+
+After building with `rocm`, set `parallelism.backend = ROCm` in the `.rl` file
+passed to `pelorus.Handle`. `Auto` prefers Vulkan when both backends are available.
+PyPI wheels and the `gpu` feature include CUDA and Vulkan, not ROCm.
 
 Or build a wheel:
 
@@ -43,7 +50,6 @@ pip install dist/pelorus-*.whl
 import pelorus
 import numpy as np
 
-# Create Pelorus instance
 lio = pelorus.Handle() # Uses embedded default config
 
 # Or with custom config:
@@ -54,7 +60,6 @@ lio = pelorus.Handle() # Uses embedded default config
 # - device_specific_pointcloud2=False (generic parsing path)
 # lio = pelorus.Handle("path/to/config.rl", device_specific_pointcloud2=False)
 
-# Add IMU data
 lio.add_imu(
     timestamp_sec=1000,
     timestamp_nanosec=0,
@@ -75,7 +80,7 @@ lio.add_imu(
 # - Nx4: [x,y,z,t] where t is uint32 nanosecond offset
 # - Nx5: [x,y,z,intensity,t]
 # NumPy arrays may use float32 or float64. Inputs must be non-empty. The t value
-# must be finite and in the uint32 range; fractional values are rounded to the
+# must be finite and in the uint32 range. Fractional values are rounded to the
 # nearest nanosecond. The scan header timestamp is required:
 points = np.array([[1.0, 2.0, 3.0, 0.0]], dtype=np.float32)
 scan_id = lio.add_pointcloud(
@@ -145,18 +150,9 @@ Main interface to the Pelorus system.
 
 ## Timestamp semantics
 
-Pelorus uses two timestamp levels:
-
-1. **IMU/Odom timestamps** (`timestamp_sec` + `timestamp_nanosec`)
-    - Absolute timestamps (typically epoch / ROS time) used for synchronization.
-
-2. **Lidar timestamps**
-    - **Scan header timestamp**: absolute (sec/nanosec)
-    - **Per-point `t` field** (if provided): `uint32` nanoseconds offset, **non-negative** and **forward in time** relative to the scan header time.
-
-The effective point time is:
-
-`point_time_abs = header_time_abs + (t * 1e-9)`
+IMU, odometry and scan headers use absolute `timestamp_sec`/`timestamp_nanosec`
+timestamps. Per-point `t` is a non-negative `uint32` nanosecond offset after the
+scan header timestamp.
 
 Odometry outputs include `timestamp_sec`/`timestamp_nanosec` (and `timestamp`
 as float for convenience), `scan_id`, pose/twist data and covariances,
@@ -167,14 +163,11 @@ include `processing_time_ns`.
 ## Development
 
 ```bash
-# Install development dependencies
 pip install maturin pytest black ruff
 
-# Build and test
 maturin develop
 pytest
 
-# Format code
 black .
 ruff check .
 ```

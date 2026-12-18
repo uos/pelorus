@@ -40,7 +40,7 @@ build_transitional_deb() {
   work=$(mktemp -d)
   mkdir -p "$work/control" "$work/data" "$out_dir"
   chmod 755 "$work/control" "$work/data"
-  cat >"$work/control/control" <<EOF
+  cat > "$work/control/control" << EOF
 Package: ${name}
 Version: ${version}
 Architecture: ${arch}
@@ -55,11 +55,11 @@ Description: transitional package for ${target}
  installations of ${name} to it and can be removed safely.
 EOF
   chmod 644 "$work/control/control"
-  printf '2.0\n' >"$work/debian-binary"
+  printf '2.0\n' > "$work/debian-binary"
   tar --owner=0 --group=0 --numeric-owner -czf "$work/control.tar.gz" -C "$work/control" .
   tar --owner=0 --group=0 --numeric-owner -czf "$work/data.tar.gz" -C "$work/data" .
   (cd "$work" && ar rc package.deb debian-binary control.tar.gz data.tar.gz)
   mv -f "$work/package.deb" "${out_dir}/${name}_${version}_${arch}.deb"
-  dpkg-deb --info "${out_dir}/${name}_${version}_${arch}.deb" >/dev/null
+  dpkg-deb --info "${out_dir}/${name}_${version}_${arch}.deb" > /dev/null
   echo "Built transitional package ${name} for ${target}"
 }

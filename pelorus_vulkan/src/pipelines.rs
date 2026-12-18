@@ -10,8 +10,7 @@ pub(crate) const EMPTY_KEY: i32 = i32::MIN;
 pub(crate) const THREADS_PER_GROUP: u32 = 256;
 pub(crate) const DESCRIPTOR_BINDING_COUNT: u32 = 18;
 pub(crate) const MAX_DISPATCHES_PER_SESSION: u32 = 1024;
-/// How long `submit` polls the completion fence before blocking. Sized so a typical
-/// submission is caught by the poll, without burning a core when one runs long.
+/// Completion-fence polling limit before blocking in `submit`.
 pub(crate) const SUBMIT_SPIN_ITERATIONS: u32 = 20_000;
 
 #[repr(C)]

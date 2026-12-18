@@ -12,74 +12,74 @@ ALLOW_DIRTY="--allow-dirty"
 EXTRA_ARGS=()
 
 for arg in "$@"; do
-    if [ "$arg" = "--dry-run" ]; then
-        DRY_RUN=1
-        EXTRA_ARGS+=("--dry-run")
-    else
-        EXTRA_ARGS+=("$arg")
-    fi
+  if [ "$arg" = "--dry-run" ]; then
+    DRY_RUN=1
+    EXTRA_ARGS+=("--dry-run")
+  else
+    EXTRA_ARGS+=("$arg")
+  fi
 done
 
 # Topological publishing order for Pelorus workspace.
 # Each crate comes after every workspace crate it depends on, for example
 # pelorus_wgpu after pelorus_sync.
 PACKAGES=(
-    "pelorus_core"
-    "pelorus_protocol"
-    "pelorus_drivers"
-    "pelorus_localmap"
-    "pelorus_gpu_kernels"
-    "pelorus_cuda"
-    "pelorus_metal"
-    "pelorus_vulkan"
-    "pelorus_rocm"
-    "pelorus_sync"
-    "pelorus_wgpu"
-    "pelorus_reg"
-    "pelorus_syncio"
-    "pelorus_sdk"
-    "pelorus_tui"
-    "pelorus_cli"
+  "pelorus_core"
+  "pelorus_protocol"
+  "pelorus_drivers"
+  "pelorus_localmap"
+  "pelorus_gpu_kernels"
+  "pelorus_cuda"
+  "pelorus_metal"
+  "pelorus_vulkan"
+  "pelorus_rocm"
+  "pelorus_sync"
+  "pelorus_wgpu"
+  "pelorus_reg"
+  "pelorus_syncio"
+  "pelorus_sdk"
+  "pelorus_tui"
+  "pelorus_cli"
 )
 
 echo "==> Publishing ${#PACKAGES[@]} crates in order:"
 for pkg in "${PACKAGES[@]}"; do
-    echo "    - $pkg"
+  echo "    - $pkg"
 done
 echo ""
 
 for pkg in "${PACKAGES[@]}"; do
-    echo "=================================================================="
-    echo "==> Publishing $pkg..."
-    echo "=================================================================="
+  echo "=================================================================="
+  echo "==> Publishing $pkg..."
+  echo "=================================================================="
 
-    CMD=(cargo publish -p "$pkg" $ALLOW_DIRTY "${EXTRA_ARGS[@]}")
-    echo "Running: ${CMD[*]}"
+  CMD=(cargo publish -p "$pkg" $ALLOW_DIRTY "${EXTRA_ARGS[@]}")
+  echo "Running: ${CMD[*]}"
 
-    # Execute publish and capture output to handle already published crates
-    set +e
-    output=$("${CMD[@]}" 2>&1)
-    status=$?
-    set -e
+  # Execute publish and capture output to handle already published crates
+  set +e
+  output=$("${CMD[@]}" 2>&1)
+  status=$?
+  set -e
 
-    echo "$output"
+  echo "$output"
 
-    if [ $status -ne 0 ]; then
-        if echo "$output" | grep -iqE "already exists|already uploaded|already published"; then
-            echo "--> Package $pkg is already published at this version. Continuing."
-        else
-            echo "ERROR: Failed to publish $pkg"
-            exit $status
-        fi
+  if [ $status -ne 0 ]; then
+    if echo "$output" | grep -iqE "already exists|already uploaded|already published"; then
+      echo "--> Package $pkg is already published at this version. Continuing."
     else
-        echo "==> Successfully published $pkg"
-        # When actually publishing, wait for the sparse/registry index to update before downstream crates compile against it
-        if [ $DRY_RUN -eq 0 ]; then
-            echo "--> Waiting 20s for crates.io index to update..."
-            sleep 20
-        fi
+      echo "ERROR: Failed to publish $pkg"
+      exit $status
     fi
-    echo ""
+  else
+    echo "==> Successfully published $pkg"
+    # When actually publishing, wait for the sparse/registry index to update before downstream crates compile against it
+    if [ $DRY_RUN -eq 0 ]; then
+      echo "--> Waiting 20s for crates.io index to update..."
+      sleep 20
+    fi
+  fi
+  echo ""
 done
 
 echo "=================================================================="

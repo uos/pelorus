@@ -13,7 +13,10 @@
   function update() {
     var icon = document.querySelector('link[rel="icon"]');
     if (!icon) return;
-    var href = icon.href.replace(/favicon(-light|-dark)?\.svg$/, dark.matches ? "favicon-dark.svg" : "favicon-light.svg");
+    var href = icon.href.replace(
+      /favicon(-light|-dark)?\.svg$/,
+      dark.matches ? "favicon-dark.svg" : "favicon-light.svg",
+    );
     if (icon.href !== href) icon.href = href;
   }
 

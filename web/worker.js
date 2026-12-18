@@ -40,18 +40,25 @@ async function play(message) {
   if (message.backend === "webgpu") {
     try {
       if (!odometer.enableWebGpu) throw new Error("this build has no WebGPU support");
-      if (!globalThis.navigator?.gpu) throw new Error("WebGPU is unavailable (HTTPS or localhost and a compatible browser/GPU are required)");
+      if (!globalThis.navigator?.gpu)
+        throw new Error(
+          "WebGPU is unavailable (HTTPS or localhost and a compatible browser/GPU are required)",
+        );
       await odometer.enableWebGpu();
       gpu = true;
     } catch (error) {
       fallback = `Using CPU: ${error?.message ?? String(error)}`;
     }
   }
-  const nextScan = () => gpu ? odometer.nextScanAsync() : odometer.nextScan();
+  const nextScan = () => (gpu ? odometer.nextScanAsync() : odometer.nextScan());
   try {
     bag.play(message.cloud, message.imu ?? undefined);
-    postMessage({ type: "started", vendor: odometer.lidarVendor(),
-      backend: gpu ? "WebGPU (hybrid)" : "WebAssembly CPU", fallback });
+    postMessage({
+      type: "started",
+      vendor: odometer.lidarVendor(),
+      backend: gpu ? "WebGPU (hybrid)" : "WebAssembly CPU",
+      fallback,
+    });
 
     const started = performance.now();
     let clouds = 0;
@@ -76,11 +83,15 @@ async function play(message) {
         scan.free();
       }
       if (gpu) {
-        try { odometer.webGpuStatus(); }
-        catch (error) {
+        try {
+          odometer.webGpuStatus();
+        } catch (error) {
           gpu = false;
-          postMessage({ type: "backend", backend: "WebAssembly CPU",
-            fallback: `WebGPU disabled; continuing on CPU: ${error?.message ?? String(error)}` });
+          postMessage({
+            type: "backend",
+            backend: "WebAssembly CPU",
+            fallback: `WebGPU disabled; continuing on CPU: ${error?.message ?? String(error)}`,
+          });
         }
       }
       const ms = performance.now() - cloudStarted - viewMs;

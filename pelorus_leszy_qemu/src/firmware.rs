@@ -292,7 +292,6 @@ extern "C" fn rust_main() -> ! {
         stream.take(16) == b"PELORUS-STREAM-1",
         "no input stream at {STREAM:#x}"
     );
-    // The stream's own configuration is replaced by the one at CONFIG.
     stream.bytes();
 
     let mut out = Uart;
@@ -323,7 +322,6 @@ extern "C" fn rust_main() -> ! {
     exit(0)
 }
 
-/// The line of `pelorus-nostd-check run` for a scan.
 fn write_scan(out: &mut Uart, scan: &Scan<'_>) {
     let (sec, nanosec) = scan.timestamp();
     let [x, y, z] = scan.position();

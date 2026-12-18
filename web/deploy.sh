@@ -36,7 +36,7 @@ referenced() {
 
 known_hosts="$(mktemp)"
 trap 'rm -f "$known_hosts"' EXIT
-echo "[$host]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBvqpiJdvk+zuDXcjOgNdA3p98+6L7MAnhOEOLrw4phX" >"$known_hosts"
+echo "[$host]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBvqpiJdvk+zuDXcjOgNdA3p98+6L7MAnhOEOLrw4phX" > "$known_hosts"
 ssh=(ssh -p 2222 -o BatchMode=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$known_hosts")
 if [[ -n "${DEPLOY_KEY:-}" ]]; then
   ssh+=(-i "$DEPLOY_KEY" -o IdentitiesOnly=yes)
@@ -47,12 +47,21 @@ case "$mode" in
   site)
     missing=0
     for file in index.html main.js pkg/pelorus_web.js pkg/pelorus_web_bg.wasm pelorus.svg favicon.svg favicon.js; do
-      [[ -f "$web/$file" ]] || { echo "Missing $file. Run web/build.sh first." >&2; missing=1; }
+      [[ -f "$web/$file" ]] || {
+        echo "Missing $file. Run web/build.sh first." >&2
+        missing=1
+      }
     done
     for file in $(referenced | grep '^configs/'); do
-      [[ -f "$web/$file" ]] || { echo "Missing $file, referenced by the page." >&2; missing=1; }
+      [[ -f "$web/$file" ]] || {
+        echo "Missing $file, referenced by the page." >&2
+        missing=1
+      }
     done
-    compgen -G "$web/fonts/*.woff2" >/dev/null || { echo "Missing the fonts." >&2; missing=1; }
+    compgen -G "$web/fonts/*.woff2" > /dev/null || {
+      echo "Missing the fonts." >&2
+      missing=1
+    }
     [[ -f "$web/syntaxes/ratslang.tmLanguage.json" ]] || echo "No ratslang grammar. The config editor stays plain." >&2
     ((missing == 0)) || exit 1
 
@@ -74,7 +83,10 @@ case "$mode" in
     done < <(find -L "$source" -name '*.mcap' -print0)
     missing=0
     for file in $(referenced | grep '^demo/'); do
-      [[ -e "$staging/${file#demo/}" ]] || { echo "Missing $file below $source." >&2; missing=1; }
+      [[ -e "$staging/${file#demo/}" ]] || {
+        echo "Missing $file below $source." >&2
+        missing=1
+      }
     done
     ((missing == 0)) || exit 1
 
@@ -92,7 +104,10 @@ case "$mode" in
         failed=1
       fi
     done
-    ((failed == 0)) || { echo "The demo on $url is incomplete." >&2; exit 1; }
+    ((failed == 0)) || {
+      echo "The demo on $url is incomplete." >&2
+      exit 1
+    }
     ;;
 
   *)

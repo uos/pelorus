@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 import os
 import re
 import shutil
@@ -49,14 +48,14 @@ def parse_points(output):
     pts = []
     collecting = False
     for i, ln in enumerate(lines):
-        if 'scan_id=' in ln or 'Point cloud:' in ln:
+        if "scan_id=" in ln or "Point cloud:" in ln:
             # if we see a Point line soon after, start collecting
             # Note: we start collection when we see the first matching Point line
             pass
         m = POINT_RE.match(ln)
         if m:
             idx = int(m.group(1))
-            coords = m.group(2).split(',')
+            coords = m.group(2).split(",")
             coords = [float(x.strip()) for x in coords]
             intensity = float(m.group(3))
             pts.append((coords[0], coords[1], coords[2], intensity))
@@ -87,36 +86,35 @@ def parse_registered_scan(output):
         return float(f"{sec}.{fraction}")
 
     for ln in lines:
-        if 'DEBUG: on_odom called' in ln and 'ts=' in ln and 'pts=' in ln:
+        if "DEBUG: on_odom called" in ln and "ts=" in ln and "pts=" in ln:
             try:
-                pts_idx = ln.index('pts=') + 4
+                pts_idx = ln.index("pts=") + 4
                 pts_rest = ln[pts_idx:]
-                pts_str = pts_rest.split(',')[0]
+                pts_str = pts_rest.split(",")[0]
                 pts = int(pts_str.strip())
                 if pts > 0:
-                    # scan id
-                    sid_idx = ln.index('scan_id=') + len('scan_id=')
+                    sid_idx = ln.index("scan_id=") + len("scan_id=")
                     sid_rest = ln[sid_idx:]
-                    sid = int(sid_rest.split(',')[0])
-                    idx = ln.index('ts=') + 3
+                    sid = int(sid_rest.split(",")[0])
+                    idx = ln.index("ts=") + 3
                     rest = ln[idx:]
-                    rest = rest.split(')')[0]
+                    rest = rest.split(")")[0]
                     ts = float(rest)
                     return (sid, ts)
             except Exception:
                 continue
 
     for i, ln in enumerate(lines):
-        if 'Callback invoked' in ln and 'scan_id=' in ln:
+        if "Callback invoked" in ln and "scan_id=" in ln:
             try:
-                sid_idx = ln.index('scan_id=') + len('scan_id=')
+                sid_idx = ln.index("scan_id=") + len("scan_id=")
                 sid_rest = ln[sid_idx:]
-                sid = int(sid_rest.split(')')[0].strip().strip(','))
+                sid = int(sid_rest.split(")")[0].strip().strip(","))
             except Exception:
                 sid = None
             # scan forward for Timestamp line
             for j in range(i + 1, min(i + 6, len(lines))):
-                if 'Timestamp:' in lines[j]:
+                if "Timestamp:" in lines[j]:
                     try:
                         ts_val = parse_timestamp_line(lines[j])
                         if ts_val is None:
@@ -126,7 +124,7 @@ def parse_registered_scan(output):
                         continue
 
     for i, ln in enumerate(lines):
-        if 'Timestamp:' in ln:
+        if "Timestamp:" in ln:
             try:
                 ts_val = parse_timestamp_line(ln)
                 if ts_val is None:
@@ -134,20 +132,24 @@ def parse_registered_scan(output):
             except Exception:
                 continue
             for j in range(i + 1, min(i + 8, len(lines))):
-                if 'Point cloud:' in lines[j]:
+                if "Point cloud:" in lines[j]:
                     try:
-                        n = int(lines[j].split('Point cloud:')[1].split()[0])
+                        n = int(lines[j].split("Point cloud:")[1].split()[0])
                         if n > 0:
-                            # attempt to find a scan id nearby
                             sid = None
                             # search nearby lines for '(scan_id=' pattern (either before or after timestamp)
-                            for k in range(max(0, i-3), min(len(lines), i+8)):
-                                if 'scan_id=' in lines[k]:
+                            for k in range(max(0, i - 3), min(len(lines), i + 8)):
+                                if "scan_id=" in lines[k]:
                                     try:
-                                        sid_idx = lines[k].index('scan_id=') + len('scan_id=')
+                                        sid_idx = lines[k].index("scan_id=") + len("scan_id=")
                                         sid_rest = lines[k][sid_idx:]
-                                        # strip ')' and ',' and whitespace
-                                        sid = int(sid_rest.split(')')[0].split()[0].strip().strip(',').strip('()'))
+                                        sid = int(
+                                            sid_rest.split(")")[0]
+                                            .split()[0]
+                                            .strip()
+                                            .strip(",")
+                                            .strip("()")
+                                        )
                                         break
                                     except Exception:
                                         sid = None
@@ -210,7 +212,7 @@ def main():
         sys.exit(2)
 
     env = dict(**subprocess.os.environ)
-    env['PELORUS_DUMP_ALL_POINTS'] = '1'
+    env["PELORUS_DUMP_ALL_POINTS"] = "1"
     dataset_path = os.path.join(script_dir, "synthetic_dataset.bin")
     run_cmd(f"{python_exe} generate_synthetic_dataset.py {dataset_path}")
 
@@ -233,15 +235,21 @@ def main():
 
     out_cpp = None
     try:
-        subprocess.run("make cpp_wrapper", shell=True, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run(
+            "make cpp_wrapper",
+            shell=True,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
         cpp_wrapper = "cmake-build/examples/cpp_wrapper"
         if subprocess.os.path.exists(cpp_wrapper):
             log(f"Running cpp_wrapper ({cpp_wrapper})...")
-            out_cpp, err_cpp, rc_cpp = run_and_collect(
-                f"./{cpp_wrapper} {dataset_path}", env=env
-            )
+            out_cpp, err_cpp, rc_cpp = run_and_collect(f"./{cpp_wrapper} {dataset_path}", env=env)
             if rc_cpp != 0:
-                print(f"Error: cpp_wrapper exited with code {rc_cpp}. stdout/stderr follow:\n{out_cpp}\n{err_cpp}")
+                print(
+                    f"Error: cpp_wrapper exited with code {rc_cpp}. stdout/stderr follow:\n{out_cpp}\n{err_cpp}"
+                )
                 sys.exit(1)
         else:
             print("Error: cpp_wrapper binary missing after build")
@@ -252,11 +260,26 @@ def main():
 
     can_run_py = True
     try:
-        subprocess.run([python_exe, "-c", "import pelorus"], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run(
+            [python_exe, "-c", "import pelorus"],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
     except subprocess.CalledProcessError:
         try:
-            subprocess.run([python_exe, "-m", "pip", "install", "-e", "../../pelorus_py"], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            subprocess.run([python_exe, "-c", "import pelorus"], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            subprocess.run(
+                [python_exe, "-m", "pip", "install", "-e", "../../pelorus_py"],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            subprocess.run(
+                [python_exe, "-c", "import pelorus"],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
         except subprocess.CalledProcessError:
             print("Error: Failed to install/import pelorus Python bindings")
             sys.exit(2)
@@ -281,13 +304,12 @@ def main():
             py_stderr = None
             py_returncode = None
 
-
     pts_async = parse_points(out_async)
     pts_sync = parse_points(out_sync)
     pts_cpp = parse_points(out_cpp) if out_cpp is not None else None
 
     # pts_py may be None if the python example failed
-    pts_py = pts_py if 'pts_py' in locals() else None
+    pts_py = pts_py if "pts_py" in locals() else None
 
     if not pts_async:
         print(out_async)
@@ -316,7 +338,9 @@ def main():
 
     # Expect async and sync to report the same scan id and timestamp
     if sid_async != sid_sync:
-        print(f"Error: async and sync reported different scan ids: async={sid_async} sync={sid_sync}")
+        print(
+            f"Error: async and sync reported different scan ids: async={sid_async} sync={sid_sync}"
+        )
         sys.exit(1)
     if ts_async is None or ts_sync is None:
         print("Error: could not parse timestamps from async/sync outputs")
@@ -326,7 +350,9 @@ def main():
         sys.exit(1)
 
     if py_returncode is not None and py_returncode != 0:
-        print(f"Error: python example exited with code {py_returncode}. stdout/stderr follow:\n{py_stdout}\n{py_stderr}")
+        print(
+            f"Error: python example exited with code {py_returncode}. stdout/stderr follow:\n{py_stdout}\n{py_stderr}"
+        )
         sys.exit(1)
 
     if len(pts_async) != len(pts_sync):
@@ -337,7 +363,9 @@ def main():
     for i, (a, b) in enumerate(zip(pts_async, pts_sync)):
         for k in range(4):
             if not isclose(a[k], b[k], rel_tol=1e-6, abs_tol=eps):
-                print(f"Point {i} differs between async and sync at element {k}: async={a[k]} sync={b[k]}")
+                print(
+                    f"Point {i} differs between async and sync at element {k}: async={a[k]} sync={b[k]}"
+                )
                 sys.exit(1)
 
     print("SUCCESS: async and sync point clouds match exactly within tolerance")
@@ -352,7 +380,9 @@ def main():
         for i, (a, p) in enumerate(zip(pts_async, pts_py)):
             for k in range(4):
                 if not isclose(a[k], p[k], rel_tol=1e-6, abs_tol=eps):
-                    print(f"Point {i} differs between async and python at element {k}: async={a[k]} python={p[k]}")
+                    print(
+                        f"Point {i} differs between async and python at element {k}: async={a[k]} python={p[k]}"
+                    )
                     sys.exit(1)
         # Timestamp check: python timestamp must equal async timestamp within float tol
         if ts_async is not None and ts_py is not None:
@@ -378,7 +408,9 @@ def main():
     for i, (a, c) in enumerate(zip(pts_async, pts_cpp)):
         for k in range(4):
             if not isclose(a[k], c[k], rel_tol=1e-6, abs_tol=eps):
-                print(f"Point {i} differs between async and cpp at element {k}: async={a[k]} cpp={c[k]}")
+                print(
+                    f"Point {i} differs between async and cpp at element {k}: async={a[k]} cpp={c[k]}"
+                )
                 sys.exit(1)
     # Timestamp check for cpp wrapper
     if sid_cpp is None or sid_async is None or sid_cpp != sid_async:
@@ -391,5 +423,6 @@ def main():
 
     print("SUCCESS: cpp_wrapper matches async point clouds and timestamp")
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     main()

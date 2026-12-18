@@ -119,8 +119,6 @@ fn datatype_size(datatype: u8) -> Result<usize> {
     })
 }
 
-/// `cloud` without the fields in `drop` and with every `keep_every`-th point,
-/// packed without padding.
 fn thin_cloud(
     mut cloud: ros2_interfaces_jazzy_serde::sensor_msgs::msg::PointCloud2,
     drop: &[String],

@@ -36,7 +36,7 @@ pub struct Setting {
     pub doc: Vec<String>,
     /// Accepted values, when the comment block lists them.
     pub values: Vec<String>,
-    /// Whether the option is part of the generated starter configuration.
+    /// Include this option in the generated starter configuration.
     pub recommended: bool,
     /// Compiler-owned type, enum, numeric, unit and array rules.
     pub constraints: ratslang::Constraints,
@@ -243,7 +243,6 @@ impl Comment {
             return;
         }
         if text.is_empty() {
-            // A bare `#` separates paragraphs.
             self.doc.push(String::new());
             return;
         }
@@ -271,7 +270,6 @@ impl Comment {
     }
 }
 
-/// `Enu | Ned | Nwu` on a line of its own lists the accepted values.
 fn parse_values(text: &str) -> Option<Vec<String>> {
     if !text.contains('|') {
         return None;
@@ -300,8 +298,6 @@ fn is_assignment(text: &str) -> bool {
     split_assignment(text).is_some()
 }
 
-/// Splits `key = value` into its two halves, ignoring `==` and lines that do
-/// not start with an identifier.
 fn split_assignment(text: &str) -> Option<(&str, &str)> {
     let (key, value) = text.split_once('=')?;
     let key = key.trim();
@@ -315,8 +311,6 @@ fn split_assignment(text: &str) -> Option<(&str, &str)> {
     valid.then(|| (key, value.trim()))
 }
 
-/// Removes a trailing `# ...` comment from a value, leaving text inside string
-/// literals alone.
 fn split_trailing_comment(value: &str) -> (&str, Option<&str>) {
     let mut in_string = false;
     for (index, c) in value.char_indices() {
@@ -336,7 +330,6 @@ pub fn parse(source: &str) -> Result<Parsed, String> {
     let lines: Vec<&str> = source.lines().collect();
     let mut root = Section::new(String::new(), String::new(), Vec::new());
     let mut stack: Vec<Section> = Vec::new();
-    // The comment block being collected.
     let mut pending: Option<Comment> = None;
     // The comment block that documents the current run of consecutive options.
     let mut carried: Option<Comment> = None;
@@ -392,7 +385,6 @@ pub fn parse(source: &str) -> Result<Parsed, String> {
             return Err(format!("line {}: cannot read `{}`", index, line));
         };
 
-        // Matrices and vectors run over several lines.
         let mut value = value_start.to_string();
         while value.matches('[').count() > value.matches(']').count() {
             let Some(next) = lines.get(index) else {
@@ -501,7 +493,6 @@ fn join_key(parent: &str, name: &str) -> String {
     }
 }
 
-/// Collapses the whitespace that keeps matrices readable in the source file.
 fn normalize_value(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut last_was_space = false;

@@ -38,9 +38,14 @@ Create the config file in your GLIM config root:
 `query_resolution_factor` is forwarded unchanged to Pelorus. The resulting
 query voxel size is `query_resolution_factor * map_resolution`.
 
-The generated Pelorus overlay selects backend preprocessing. CUDA, Vulkan, or
+The generated Pelorus overlay selects backend preprocessing. CUDA, Vulkan, ROCm or
 Metal is used when the corresponding backend is built and available. Otherwise
 Pelorus falls back to CPU preprocessing.
+
+For AMD ROCm, follow the [ROCm setup](../../docs/docs/install.md#rocm) and configure
+the plugin build with `-DPELORUS_FEATURE_ROCM=ON`. Set
+`parallelism.backend = ROCm` in the file selected by `pelorus_rl_path` to use ROCm
+when Vulkan is also available.
 
 Pelorus accelerometer and gyroscope bias estimates are forwarded to GLIM's
 `EstimationFrame::imu_bias` in `[accelerometer, gyroscope]` order.

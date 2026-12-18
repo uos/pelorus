@@ -22,36 +22,36 @@ extern "C" bool cuda_is_available() {
 }
 
 extern "C" CudaVersion get_cuda_versions() {
-    CudaVersion v{};
-    if (!cuda_initialize()) {
-      return v;
-    }
-    cudaDriverGetVersion(&v.driver);
-    cudaRuntimeGetVersion(&v.runtime);
+  CudaVersion v{};
+  if (!cuda_initialize()) {
     return v;
+  }
+  cudaDriverGetVersion(&v.driver);
+  cudaRuntimeGetVersion(&v.runtime);
+  return v;
 }
 
-extern "C" bool get_cuda_device_name(char* out, size_t out_len) {
-    if (out == nullptr || out_len == 0) {
-        return false;
-    }
-    out[0] = '\0';
-    if (!cuda_initialize()) {
-      return false;
-    }
-    int device = 0;
-    if (cudaGetDevice(&device) != cudaSuccess) {
-      device = 0;
-    }
+extern "C" bool get_cuda_device_name(char *out, size_t out_len) {
+  if (out == nullptr || out_len == 0) {
+    return false;
+  }
+  out[0] = '\0';
+  if (!cuda_initialize()) {
+    return false;
+  }
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess) {
+    device = 0;
+  }
 
-    cudaDeviceProp prop;
-    if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
-      return false;
-    }
+  cudaDeviceProp prop;
+  if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
+    return false;
+  }
 
-    std::strncpy(out, prop.name, out_len - 1);
-    out[out_len - 1] = '\0';
-    return true;
+  std::strncpy(out, prop.name, out_len - 1);
+  out[out_len - 1] = '\0';
+  return true;
 }
 
 CudaContext::CudaContext(int device_id) {
@@ -69,11 +69,10 @@ CudaContext::CudaContext(int device_id) {
       (void)cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
   });
 #if CUDA_VERSION >= 13000
-  const auto result = driver.context_create(
-      &m_context, nullptr, CU_CTX_SCHED_BLOCKING_SYNC, device_id);
-#else
   const auto result =
-      driver.context_create(&m_context, CU_CTX_SCHED_BLOCKING_SYNC, device_id);
+      driver.context_create(&m_context, nullptr, CU_CTX_SCHED_BLOCKING_SYNC, device_id);
+#else
+  const auto result = driver.context_create(&m_context, CU_CTX_SCHED_BLOCKING_SYNC, device_id);
 #endif
   if (result != CUDA_SUCCESS)
     throw std::runtime_error("failed to create CUDA context");
@@ -91,14 +90,11 @@ int CudaContext::getDeviceId() const {
   int device_id = -1;
   cuda_driver().context_get_device(&device_id);
 
-  // restore old context
   cuda_driver().context_set_current(old);
   return device_id;
 }
 
-cudaDeviceProp CudaContext::getDeviceInfo() const {
-  return cuda::getDeviceInfo(getDeviceId());
-}
+cudaDeviceProp CudaContext::getDeviceInfo() const { return cuda::getDeviceInfo(getDeviceId()); }
 
 void CudaContext::use() { cuda_driver().context_set_current(m_context); }
 
@@ -117,7 +113,6 @@ CudaStreamPtr CudaContext::createStream(unsigned int flags) const {
 
   CudaStreamPtr ret = std::make_shared<CudaStream>(flags);
 
-  // restore old
   cuda_driver().context_set_current(old);
   return ret;
 }
@@ -139,7 +134,6 @@ void CudaContext::setSharedMemBankSize(unsigned int bytes) {
     std::cout << "WARNING: Could not set SMEM Size to " << bytes << std::endl;
   }
 
-  // restore old
   cuda_driver().context_set_current(old);
 }
 

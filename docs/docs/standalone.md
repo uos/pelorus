@@ -1,18 +1,16 @@
 # Standalone
 
-Pelorus runs on Linux and macOS without ROS. The only thing it needs is a source of data, which can be a recording, a live sensor, or your own application feeding it through the C, C++ or Python bindings.
-
-This page gets Pelorus running on a recording first, then covers the library bindings.
+Pelorus runs on Linux and macOS without ROS. Input can come from recordings, live sensors, or the C, C++ and Python bindings.
 
 ## Running a recording
 
-The quickest path uses the SeaKit tools, which we built during Pelorus' development to fix determinism and efficiency problems we had with ROS. [Installing Pelorus with uv](./index.md#how-to-run) gives you everything you need at once. This includes:
+[Installing Pelorus with uv](./index.md#how-to-run) includes these tools:
 
 - [`marina`](https://marina.steado.tech/docs/) for managing bags
 - [`dedrunk`](https://dedrunk.steado.tech/docs/) for calibrating the IMU, cameras and lidar
 - [`minot`](https://minot.steado.tech/docs/) for synchronized playback of bags
 
-First we get our dataset:
+Download a dataset:
 
 ```sh
 marina pull wachsbleiche/parking_25:hunter
@@ -21,7 +19,7 @@ marina pull wachsbleiche/parking_25:hunter
 !!! tip
     Just run `marina` without any additional command for a TUI of available datasets and `marina completions` to install autocompletions in your shell.
 
-Now run it:
+Run the recording:
 
 ```sh
 pelorus offline wachsbleiche/parking_25:hunter -c $(marina resolve wachsbleiche/parking_25:hunter)/pelorus.rl
@@ -35,9 +33,27 @@ pelorus completions
 
 This detects the current shell and installs self-refreshing completions for the current user. Restart the shell afterwards.
 
+## Processing backend
+
+Select registration with `parallelism.backend` in the configuration or with
+`-o parallelism.backend=ROCm` on the command line.
+
+| Backend | Hardware |
+| --- | --- |
+| `CPU` | CPU |
+| `CUDA` | NVIDIA GPU |
+| `Vulkan` | GPU with Vulkan 1.2 support |
+| `ROCm` | Supported AMD GPU on Linux with ROCm installed |
+| `Metal` | Apple Silicon on macOS |
+
+`Auto` tries CUDA, Vulkan, ROCm and Metal before CPU. ROCm needs a
+[source build](install.md#rocm) with `--features rocm`. The `gpu` feature and
+prebuilt Linux packages include CUDA and Vulkan. Select `ROCm` explicitly to
+use it when Vulkan is also available.
+
 ## Running with the ROS 2 Zenoh middleware
 
-Thanks to [hiroz](https://github.com/ZettaScaleLabs/hiroz) we can connect to other ROS 2 nodes without needing a ROS installation.
+[hiroz](https://github.com/ZettaScaleLabs/hiroz) connects to ROS 2 nodes without a ROS installation.
 
 The default `pelorus` and `minot` builds talk Minot's own publish/subscribe, not ROS 2. For Zenoh, replace them with builds that have the hiroz features. Remove the default ones the way you installed them, for example with `uv pip uninstall pelorus-cli minot-cli` in the environment of the quick start. Building the replacements needs [Rust](https://www.rust-lang.org/tools/install).
 
@@ -54,13 +70,13 @@ cargo install zenohd@1.10.1
 zenohd
 ```
 
-Run Pelorus in online mode...
+Run Pelorus online:
 
 ```sh
 pelorus online -c $(marina resolve wachsbleiche/parking_25:hunter)/pelorus.rl
 ```
 
-... and play a bag into it
+Play a bag into it:
 ```sh
 minot async $(marina resolve wachsbleiche/parking_25:hunter) --clock --rate 1.0
 ```
@@ -111,7 +127,7 @@ target_link_libraries(my_app pelorus::pelorus)
 
 ## Python
 
-The Python package is on [PyPI](install.md#pypi) and takes the same configuration file as everything else. It is the fastest way to try an idea against a recording.
+The Python package is on [PyPI](install.md#pypi) and uses the same configuration file as the CLI.
 
 ```sh
 uv venv
@@ -122,4 +138,3 @@ uv pip install "pelorus[all]"
 comes from a separate package, `pelorus-cli`, which the `all` extra pulls in.
 
 Examples covering the blocking API, the callback API and reading from an MCAP bag are in `pelorus_py/examples`.
-

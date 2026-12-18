@@ -29,7 +29,6 @@ pub fn integrate_imu(
 
         let gyro = Vector3::new(gyro_sample[0], gyro_sample[1], gyro_sample[2]);
 
-        // Integrate rotation using the gyroscope data
         if dt > 0.0 {
             let angular_velocity = gyro * dt;
             let rotation: Unit<Quaternion<Real>> =
@@ -37,7 +36,6 @@ pub fn integrate_imu(
             pose.rotation *= rotation;
         }
 
-        // Integrate velocity and position using the accelerometer data
         if dt > 0.0 {
             let current_accel = pose.rotation * accel;
             velocity += 0.5 * (prev_accel + current_accel) * dt;

@@ -45,7 +45,6 @@ pub fn check(minot_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The version in the output of `minot --version`, such as `minot 0.15.2`.
 fn parse(reported: &str) -> Option<Version> {
     reported
         .split_whitespace()

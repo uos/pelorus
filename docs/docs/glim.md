@@ -4,9 +4,7 @@ Pelorus can act as the odometry module inside [GLIM](https://koide3.github.io/gl
 
 The plugin links against the Pelorus C library dynamically, so changing the acceleration backend later is a matter of rebuilding `pelorus_c` alone.
 
-If you want to install with existing binaries, use the existing [release channels](./install.md).
-
-Otherwise, install from source.
+Use the [prebuilt packages](./install.md), or build from source:
 
 ```sh
 cd ros2_ws/src
@@ -15,12 +13,10 @@ git clone https://codeberg.org/stelzo/pelorus.git
 colcon build --packages-select pelorus --cmake-args -DPELORUS_BUILD_GLIM=ON
 source install/setup.bash
 ```
- 
+
 Add `-DPELORUS_FEATURE_CUDA=ON`, `-DPELORUS_FEATURE_VULKAN=ON`, `-DPELORUS_FEATURE_ROCM=ON` or `-DPELORUS_FEATURE_METAL=ON` to that configure step for GPU acceleration. The [standalone page](standalone.md#c-and-c-library) lists the rest of the options.
 
-We need to tell GLIM to use our plugin now. 
-
-When built from source, the json is in the install folder.
+For a source build, link the installed plugin configuration:
 ```sh
 sudo ln -s "$(pwd)/install/pelorus/share/pelorus_glim_odometry/config/config_odometry_pelorus.json" \
   /opt/ros/jazzy/share/glim/config/config_odometry_pelorus.json

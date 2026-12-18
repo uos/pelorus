@@ -38,10 +38,10 @@
 #include <core/exceptions.cuh>
 #include <cuda_runtime.h>
 
-#define RM_CUDA_CHECK(call)                                                    \
-  {                                                                            \
-    cudaError_t code = call;                                                   \
-    cudaAssert(code, __FILE__, __PRETTY_FUNCTION__, __LINE__);                 \
+#define RM_CUDA_CHECK(call)                                                                        \
+  {                                                                                                \
+    cudaError_t code = call;                                                                       \
+    cudaAssert(code, __FILE__, __PRETTY_FUNCTION__, __LINE__);                                     \
   }
 
 void cudaAssert(cudaError_t code, const char *file, const char *func, int line);

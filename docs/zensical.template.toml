@@ -255,8 +255,7 @@ features = [
     # https://zensical.org/docs/setup/navigation/#instant-prefetching
     "navigation.instant.prefetch",
 
-    # In order to provide a better user experience on slow connections when
-    # using instant navigation, a progress indicator can be enabled.
+    # Progress indicator for instant navigation on slow connections.
     # https://zensical.org/docs/setup/navigation/#progress-indicator
     #"navigation.instant.progress",
 

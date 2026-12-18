@@ -165,8 +165,6 @@ impl From<Matrix3> for nalgebra::Matrix3<f64> {
     }
 }
 
-// ── Pose ──────────────────────────────────────────────────────────────────────
-
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Pose {
     pub position: Vector3,

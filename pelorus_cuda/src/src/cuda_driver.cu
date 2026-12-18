@@ -14,12 +14,12 @@ CudaDriver load_cuda_driver() {
 
   CudaDriver driver{};
   // Expand the versioned CUDA header alias before using it as a symbol name.
-#define LOAD(member, symbol)                                                   \
-  driver.member = reinterpret_cast<decltype(driver.member)>(                   \
-      dlsym(library, CUDA_SYMBOL_NAME(symbol)));                               \
-  if (!driver.member) {                                                        \
-    dlclose(library);                                                          \
-    return {};                                                                 \
+#define LOAD(member, symbol)                                                                       \
+  driver.member =                                                                                  \
+      reinterpret_cast<decltype(driver.member)>(dlsym(library, CUDA_SYMBOL_NAME(symbol)));         \
+  if (!driver.member) {                                                                            \
+    dlclose(library);                                                                              \
+    return {};                                                                                     \
   }
 
   LOAD(init, cuInit)

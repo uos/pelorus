@@ -258,7 +258,6 @@ type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 type CommandBuffer = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
 type ComputeEncoder = Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>;
 
-/// Device buffers of the images, the scan and the work lists.
 struct Buffers {
     slot_keys: MetalBuffer,
     headers: MetalBuffer,
@@ -286,7 +285,7 @@ struct Buffers {
     sort_values: MetalBuffer,
     distances: MetalBuffer,
     chosen: MetalBuffer,
-    /// What the refit decided for each work item.
+    /// Refit results for each work item.
     frames: MetalBuffer,
     /// Nearest point per slot of the downsampling table, and the table.
     best: MetalBuffer,
@@ -328,7 +327,6 @@ impl Buffers {
         ]
     }
 
-    /// Room for a scan of `n` points.
     fn fit_scan(&mut self, stream: &Stream, n: usize) {
         grow(&mut self.records, stream, RECORD_FLOATS * n);
         grow(&mut self.unsorted, stream, RECORD_FLOATS * n);
@@ -349,7 +347,6 @@ impl Buffers {
     }
 }
 
-/// A scan grouped on the device, whose image update waits for the host plan.
 struct Staged {
     commands: CommandBuffer,
     scan: usize,
@@ -626,7 +623,6 @@ impl Inner {
         }
     }
 
-    /// The device holds `points` for the selection and the integration.
     fn expect_scan(&self, points: &[PointXYZIT]) {
         assert_eq!(
             self.scan_len,
@@ -708,7 +704,6 @@ impl Inner {
         commands
     }
 
-    /// The scan in the scan buffer, as the device holds it.
     fn loaded_scan(&mut self) -> Vec<PointXYZIT> {
         self.wait_normalized();
         let n = self.scan_len.unwrap_or(0);
@@ -745,7 +740,6 @@ impl Inner {
             .map(|g| g.begin)
             .chain([valid])
             .collect();
-        // Plan over the voxels the map holds, as the CPU map does.
         let held: Vec<usize> = (0..groups.len())
             .filter(|&g| groups[g].found != 0)
             .collect();
@@ -820,7 +814,6 @@ impl Inner {
         }
     }
 
-    /// Settle the staged scan and wait for every image update.
     fn ready(&mut self) {
         self.settle();
         self.wait();

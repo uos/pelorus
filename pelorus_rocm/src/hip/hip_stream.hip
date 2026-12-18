@@ -22,8 +22,6 @@ hipStream_t HipStream::handle() const { return m_stream; }
 
 HipContextPtr HipStream::context() const { return m_ctx; }
 
-void HipStream::synchronize() {
-  RM_HIP_CHECK(pelorus_wait_stream(m_stream));
-}
+void HipStream::synchronize() { RM_HIP_CHECK(pelorus_wait_stream(m_stream)); }
 
 } // namespace rmagine

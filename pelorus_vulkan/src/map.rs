@@ -205,7 +205,6 @@ pub fn init_map(
                 target_indices: VulkanBuffer::new(stream, size_of::<u32>(), 1),
                 update_flags: VulkanBuffer::new(stream, size_of::<u32>(), 1),
                 sorted_points: VulkanBuffer::new(stream, size_of::<crate::types::Point>(), 1),
-                // Keep tiny counters host-visible for frequent scalar readback/writes.
                 counter: VulkanBuffer::new_host_readback(stream, size_of::<u32>(), 3),
                 sorter_scratch: VulkanBuffer::new(stream, 1, requirements.size as usize),
                 // This buffer is hot in map-full replacement and LRU sort. Keep it device-local.
@@ -261,7 +260,6 @@ pub fn init_map(
             );
             session.submit();
 
-            // Create timestamp query pool for GPU timing measurements
             // Query indices: 0-1 for planes, 2-3 for add_to_map
             let query_pool_ci = vk::QueryPoolCreateInfo::default()
                 .query_type(vk::QueryType::TIMESTAMP)
@@ -273,7 +271,6 @@ pub fn init_map(
                     .expect("failed to create timestamp query pool")
             };
 
-            // Get timestamp period (nanoseconds per timestamp tick)
             let props = unsafe {
                 context
                     .instance

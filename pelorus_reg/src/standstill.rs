@@ -1,4 +1,4 @@
-//! Whether the platform stands still, judged from a short IMU window.
+//! Standstill detection from a short IMU window.
 //!
 //! Two conditions make a window quiet: the RMS of the bias-corrected angular
 //! rate and the RMS of the acceleration about its window mean. Vibration alone
@@ -15,8 +15,7 @@ use alloc::collections::VecDeque;
 use log::debug;
 use pelorus_core::{Stamp, StandstillParameters, double};
 
-/// How long the registered scans have to measure a low speed before a
-/// standstill may begin, in seconds.
+/// Required low-speed duration before standstill detection, in seconds.
 pub const ARM_TIME: f64 = 1.0;
 
 /// Time between zero-velocity updates while standing still, in seconds.
@@ -31,7 +30,6 @@ struct Sample {
     accel: [f64; 3],
 }
 
-/// Running sums over the samples of the window.
 #[derive(Default)]
 struct Sums {
     gyro_squared: f64,
@@ -243,7 +241,6 @@ mod tests {
         arm(&mut detector);
         let updates = feed(&mut detector, 0, 100, idling);
         assert!(detector.since().is_some());
-        // One second, minus the window, at 50 updates per second.
         assert!((38..=42).contains(&updates), "{updates}");
     }
 
@@ -272,7 +269,6 @@ mod tests {
         // Gentle acceleration of 1 m/s^2 without rotation or vibration.
         feed(&mut detector, 100, 30, |_| ([0.0; 3], [1.0, 0.0, 9.81]));
         assert!(detector.since().is_none(), "pulling away ends it");
-        // The quiet window of the steady acceleration is no standstill.
         assert_eq!(
             feed(&mut detector, 130, 100, |_| ([0.0; 3], [1.0, 0.0, 9.81])),
             0
@@ -284,7 +280,6 @@ mod tests {
             feed(&mut detector, 230, 50, |_| ([0.0; 3], [1.0, 0.0, 9.81])),
             0
         );
-        // Low registered speeds for a second do.
         detector.registered(Stamp(3_400_000_000), 0.0);
         assert!(feed(&mut detector, 280, 50, idling) > 0);
     }

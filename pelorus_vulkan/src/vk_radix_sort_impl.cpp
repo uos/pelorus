@@ -5,22 +5,22 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
-#define VRDX_DEVICE_FUNCTIONS(X)                                               \
-  X(vkCmdBindPipeline)                                                         \
-  X(vkCmdCopyBuffer)                                                           \
-  X(vkCmdDispatch)                                                             \
-  X(vkCmdFillBuffer)                                                           \
-  X(vkCmdPipelineBarrier)                                                      \
-  X(vkCmdPushConstants)                                                        \
-  X(vkCmdUpdateBuffer)                                                         \
-  X(vkCmdWriteTimestamp)                                                       \
-  X(vkCreateComputePipelines)                                                  \
-  X(vkCreateDescriptorSetLayout)                                               \
-  X(vkCreatePipelineLayout)                                                    \
-  X(vkCreateShaderModule)                                                      \
-  X(vkDestroyDescriptorSetLayout)                                              \
-  X(vkDestroyPipeline)                                                         \
-  X(vkDestroyPipelineLayout)                                                   \
+#define VRDX_DEVICE_FUNCTIONS(X)                                                                   \
+  X(vkCmdBindPipeline)                                                                             \
+  X(vkCmdCopyBuffer)                                                                               \
+  X(vkCmdDispatch)                                                                                 \
+  X(vkCmdFillBuffer)                                                                               \
+  X(vkCmdPipelineBarrier)                                                                          \
+  X(vkCmdPushConstants)                                                                            \
+  X(vkCmdUpdateBuffer)                                                                             \
+  X(vkCmdWriteTimestamp)                                                                           \
+  X(vkCreateComputePipelines)                                                                      \
+  X(vkCreateDescriptorSetLayout)                                                                   \
+  X(vkCreatePipelineLayout)                                                                        \
+  X(vkCreateShaderModule)                                                                          \
+  X(vkDestroyDescriptorSetLayout)                                                                  \
+  X(vkDestroyPipeline)                                                                             \
+  X(vkDestroyPipelineLayout)                                                                       \
   X(vkDestroyShaderModule)
 
 #define VRDX_DECLARE(name) static PFN_##name name = nullptr;
@@ -38,8 +38,8 @@ extern "C" int vrdxLoadFunctions(PFN_vkGetInstanceProcAddr get_instance_proc_add
   if (vkGetDeviceProcAddr == nullptr || vkGetPhysicalDeviceProperties == nullptr)
     return -1;
   int missing = 0;
-#define VRDX_LOAD(name)                                                        \
-  name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name));     \
+#define VRDX_LOAD(name)                                                                            \
+  name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name));                         \
   missing += name == nullptr;
   VRDX_DEVICE_FUNCTIONS(VRDX_LOAD)
 #undef VRDX_LOAD

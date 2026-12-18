@@ -40,13 +40,11 @@ where
 
         self.buffer.push_back(new_value);
 
-        // Fill the buffer (init)
         if self.buffer.len() <= self.window_size as usize {
             self.mean += new_value / self.window_size;
             return new_value;
         }
 
-        // Calc mean and throw away head of queue
         self.mean +=
             (*self.buffer.back().unwrap() - *self.buffer.front().unwrap()) / self.window_size;
         self.buffer.pop_front();
@@ -85,7 +83,6 @@ impl EvaluationFormular {
     }
 
     pub fn impact_score(&self) -> Real {
-        // total time spent in this task
         self.filter.mean * self.num_measurements as Real
     }
 
@@ -195,8 +192,6 @@ impl RuntimeEvaluator {
         Err(anyhow::anyhow!("Evaluation not found"))
     }
 
-    /// Pauses the time measurements. The time that has past since the last resume is accumulated for every currently measured task.
-    /// This method is called at the beginning of every public method.
     fn pause(&mut self) {
         let stop = crate::Instant::now();
         let duration = stop - self.start_time;
@@ -206,8 +201,6 @@ impl RuntimeEvaluator {
         }
     }
 
-    /// Resumes time measurement from the current instant.
-    /// This method is called at the end of every public method.
     fn resume(&mut self) {
         self.start_time = crate::Instant::now();
     }
@@ -320,7 +313,6 @@ impl RuntimeEvaluator {
     pub fn render(&mut self) -> String {
         self.pause();
 
-        // Filter out active evaluations
         let mut sorted_evals: Vec<_> = self
             .evaluations
             .iter()
@@ -328,7 +320,6 @@ impl RuntimeEvaluator {
             .cloned()
             .collect();
 
-        // determine window size from first evaluation or default, then build table headers
         let window_n = sorted_evals
             .first()
             .map(|e| e.filter.window_size as usize)
@@ -369,7 +360,6 @@ impl RuntimeEvaluator {
                         .copied()
                         .unwrap_or_else(|| impact_map.get(&b.name).copied().unwrap_or(0.0));
 
-                    // Sort by impact (highest first) at this level
                     return b_impact
                         .partial_cmp(&a_impact)
                         .unwrap_or(core::cmp::Ordering::Equal);
@@ -417,7 +407,6 @@ impl RuntimeEvaluator {
             }
         }
 
-        // separator line (match header separators)
         ss.push_str(&format!("{:->name_width$}", "", name_width = name_width));
         ss.push_str(" | ");
         for i in 1..field_count {
@@ -455,11 +444,9 @@ impl RuntimeEvaluator {
         let right = padding - left;
         ss.push_str(&" ".repeat(left));
 
-        // magenta
         ss.push_str(&format!("\x1b[95m{}\x1b[0m", dash));
         ss.push_str(&" ".repeat(right));
         ss.push_str(" | ");
-        // avg(-N) -> total_run_avg_micros
         {
             let micros = total_run_avg_micros as u64;
             if micros >= 1000 {
@@ -479,7 +466,6 @@ impl RuntimeEvaluator {
             }
         }
         ss.push_str(" | ");
-        // avg(*) total
         {
             let micros = total_avg_micros as u64;
             if micros >= 1000 {
@@ -499,7 +485,6 @@ impl RuntimeEvaluator {
             }
         }
         ss.push_str(" | ");
-        // std_dev total
         {
             let micros = total_stddev as u64;
             if micros >= 1000 {
@@ -520,7 +505,6 @@ impl RuntimeEvaluator {
         }
         ss.push('\n');
 
-        // Render rows
         for ef in sorted_evals.iter() {
             let avg = ef.sum_time / ef.num_measurements as u32;
             let run_avg = Duration::from_micros(ef.filter.mean as u64);
@@ -528,7 +512,6 @@ impl RuntimeEvaluator {
             let impact = ef.impact_score() as u64;
             let values = [Duration::from_micros(impact), run_avg, avg, std_dev];
 
-            // Calculate indentation based on hierarchy depth
             let depth = ef.name.matches('/').count();
             let indent = "  ".repeat(depth);
             let display_name = ef.name.split('/').next_back().unwrap_or(&ef.name);
@@ -547,7 +530,6 @@ impl RuntimeEvaluator {
                 if i == 0 {
                     let rel = (micros as Real) / max_impact;
                     let mut rel_text = format!("{:.2}", rel.max(0.0));
-                    // omit leading zero for values < 1: 0.33 -> .33
                     if rel_text.starts_with('0') {
                         rel_text = rel_text.trim_start_matches('0').to_string();
                     }
@@ -560,7 +542,6 @@ impl RuntimeEvaluator {
                         let plain_text = format!("{}'{:03}", ms, us);
                         let colored_text =
                             format!("\x1b[36m{}\x1b[0m'\x1b[92m{:03}\x1b[0m", ms, us);
-                        // pad plain_text to num_width
                         let padding = num_width.saturating_sub(plain_text.len());
                         ss.push_str(&" ".repeat(padding));
                         ss.push_str(&colored_text);
@@ -581,7 +562,6 @@ impl RuntimeEvaluator {
             }
         }
 
-        // Histogram of total time
         let total_index = self.evaluations.iter().position(|x| x.name == "total");
         if let Some(total_index) = total_index {
             let form = &self.evaluations[total_index];

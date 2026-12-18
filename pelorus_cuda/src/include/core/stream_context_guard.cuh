@@ -21,8 +21,7 @@ public:
       throw std::runtime_error("failed to get current CUDA context");
     }
 
-    status =
-        rmagine::cuda_driver().context_set_current(stream->context()->ref());
+    status = rmagine::cuda_driver().context_set_current(stream->context()->ref());
     if (status != CUDA_SUCCESS) {
       throw std::runtime_error("failed to activate CUDA stream context");
     }

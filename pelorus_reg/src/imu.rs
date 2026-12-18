@@ -290,21 +290,16 @@ impl ImuProcessing {
         ekf.state.offset_r_l_i = SO3::try_from_mat(&self.lidar_to_imu_r).unwrap();
 
         // Initialize R_W_I so the world frame aligns with the base frame (not the IMU or lidar frame).
-        // R_W_B = R_W_I * R_I_L * R_L_B = I  =>  R_W_I = (R_I_L * R_L_B)^{-1} = R_B_L * R_L_I
         // self.lidar_to_base_r is R_L_B, the inverse of the configured base_to_lidar.
         let r_b_l = self.lidar_to_base_r.transpose();
         let r_l_i = self.lidar_to_imu_r.transpose();
         let r_w_i_mat = r_b_l * r_l_i;
         ekf.state.rot = SO3::try_from_mat(&r_w_i_mat).unwrap();
 
-        // Initialize position such that the Base starts at the World origin.
-        // p_W_B = R_W_I * (R_I_L * p_L_B + t_I_L) + p_W_I = 0
-        // p_W_I = - R_W_I * (R_I_L * p_L_B + t_I_L)
         let p_l_b = self.lidar_to_base_t;
         let p_i_b = self.lidar_to_imu_r * p_l_b + self.lidar_to_imu_t;
         ekf.state.pos = -(ekf.state.rot.matrix() * p_i_b);
 
-        // Gravity in IMU frame, then rotated to the new world frame: g_W = R_W_I * g_IMU
         let g_imu = -self.mean_acc / self.mean_acc.norm() * 9.81; // TODO PARAM
         ekf.state.grav = ekf.state.rot.matrix() * g_imu;
 
@@ -320,7 +315,6 @@ impl ImuProcessing {
         ekf.cov[(16, 16)] = COV2;
         ekf.cov[(17, 17)] = COV2;
 
-        // ba bias covariance (18-20)
         ekf.cov[(18, 18)] = COV3;
         ekf.cov[(19, 19)] = COV3;
         ekf.cov[(20, 20)] = COV3;
@@ -435,7 +429,6 @@ impl ImuProcessing {
                 let dt_pred = odom_time.secs_since(ekf.last_time);
                 if dt_pred > 0.0 {
                     _ = self.predict(ekf, avr_x, angvel_avr, dt_pred);
-                    // Enforce kinematic constraints after prediction segment
                     ekf.correct_kinematics(kinematic, tail.gyro(), constraint_std);
                 } else if dt_pred < 0.0 {
                     if should_log_once_default("skip_odom_non_positive_dt") {
@@ -453,11 +446,9 @@ impl ImuProcessing {
                 odom_iter.next();
             }
 
-            // Finish prediction to the tail timestamp.
             let dt_to_tail = tail_stamp.secs_since(ekf.last_time);
             if dt_to_tail > 0.0 {
                 _ = self.predict(ekf, avr_x, angvel_avr, dt_to_tail);
-                // Enforce kinematic constraints after final prediction
                 ekf.correct_kinematics(kinematic, tail.gyro(), constraint_std);
             }
 
@@ -499,7 +490,6 @@ impl ImuProcessing {
             head = tail;
         }
 
-        // Integrate remaining odometry and advance to end of cloud
         self.last_imu = imu_msgs[imu_msgs.len() - 1].clone();
 
         let avr_x = [acc_avr_x, acc_avr_y, acc_avr_z];
@@ -514,7 +504,6 @@ impl ImuProcessing {
             let dt_pred = odom_time.secs_since(ekf.last_time);
             if dt_pred > 0.0 {
                 _ = self.predict(ekf, avr_x, angvel_avr, dt_pred);
-                // Enforce kinematic constraints after prediction segment
                 let gyro = Vector3::new(angvel_avr_x, angvel_avr_y, angvel_avr_z);
                 ekf.correct_kinematics(kinematic, gyro, constraint_std);
             } else if dt_pred < 0.0 {
@@ -537,7 +526,6 @@ impl ImuProcessing {
         let dt = cloud_end_time.secs_since(ekf.last_time);
         assert!(dt >= 0.0);
         let _ = self.predict(ekf, avr_x, angvel_avr, dt);
-        // Enforce kinematic constraints after final prediction to cloud end
         let gyro = Vector3::new(angvel_avr_x, angvel_avr_y, angvel_avr_z);
         ekf.correct_kinematics(kinematic, gyro, constraint_std);
         self.imu_state = ekf.state;
@@ -647,25 +635,21 @@ impl ImuProcessing {
 
         let q = {
             let mut q = faer::Mat::<Real>::zeros(12, 12);
-            // Copy ekf_cov_gyr to block (0, 0)
             for i in 0..3 {
                 for j in 0..3 {
                     q[(i, j)] = self.ekf_cov_gyr[(i, j)];
                 }
             }
-            // Copy ekf_cov_acc to block (3, 3)
             for i in 0..3 {
                 for j in 0..3 {
                     q[(3 + i, 3 + j)] = self.ekf_cov_acc[(i, j)];
                 }
             }
-            // Copy ekf_cov_gyr_bias to block (6, 6)
             for i in 0..3 {
                 for j in 0..3 {
                     q[(6 + i, 6 + j)] = self.ekf_cov_gyr_bias[(i, j)];
                 }
             }
-            // Copy ekf_cov_acc_bias to block (9, 9)
             for i in 0..3 {
                 for j in 0..3 {
                     q[(9 + i, 9 + j)] = self.ekf_cov_acc_bias[(i, j)];

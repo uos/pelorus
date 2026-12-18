@@ -76,7 +76,6 @@ impl<R: Read> Reader<R> {
                     .chain(&mut imu.linear_acceleration)
                     .chain(&mut imu.linear_acceleration_covariance)
                 {
-                    // The driver hands the library its scalar.
                     *value = pelorus_core::real(self.f64()?);
                 }
                 Ok(Some(Record::Imu(imu)))

@@ -5,7 +5,6 @@ from pathlib import Path
 import pytest
 import pelorus
 
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXAMPLES = REPO_ROOT / "pelorus_c" / "examples"
 PYTHON_EXAMPLES = REPO_ROOT / "pelorus_py" / "examples"

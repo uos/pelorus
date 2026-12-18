@@ -1,22 +1,7 @@
 //! Iterated equivariant filter (EqF) for tightly coupled lidar-inertial odometry.
 //!
-//! Follows "Equivariant Filter for Tightly Coupled LiDAR-Inertial Odometry"
-//! (Xu et al., ICRA 2025, <https://arxiv.org/abs/2409.06948>) and its reference
-//! implementation <https://github.com/taoxiom/Eq-LIO>.
-//!
-//! The state and measurement model follow a FAST-LIO style iterated EKF. The
-//! error is a group element of the semi-direct product symmetry coupling the
-//! navigation state, IMU biases, and lidar extrinsics. The correction acts on
-//! the left:
-//!
-//! ```text
-//! R <- exp(dtheta) R,   p <- dp + exp(dtheta) p,   v <- dv + exp(dtheta) v
-//! ```
-//!
-//! with the biases carried along by `R^T` (see [`compensate`]). Because the group
-//! action, not the raw IMU reading, drives the linearisation, the error dynamics
-//! depend on the state only through equivariant quantities, which is what reduces
-//! the linearisation error and keeps the filter consistent through abrupt motion.
+//! See [Eq-LIO](https://arxiv.org/abs/2409.06948) and its
+//! [reference implementation](https://github.com/taoxiom/Eq-LIO).
 
 use alloc::vec::Vec;
 use faer::linalg::matmul::matmul;
@@ -37,7 +22,6 @@ pub use pelorus_core::{SE3, SO3};
 
 pub use pelorus_core::{Real, double, real};
 
-// Helper to convert nalgebra Matrix3 from sophus to faer
 #[inline]
 fn mat3_to_faer(m: &nalgebra::Matrix3<Real>) -> Mat<Real> {
     Mat::from_fn(3, 3, |i, j| m[(i, j)])
@@ -46,7 +30,6 @@ fn mat3_to_faer(m: &nalgebra::Matrix3<Real>) -> Mat<Real> {
 // TODO use config, needs some refactor
 const GRAVITY_DEFAULT: Real = 9.81;
 
-/// Gain cap for the non-holonomic kinematic constraints.
 const KINEMATIC_MAX_GAIN: Real = 0.8;
 
 /// Filter state. The index ranges are the layout of the 24-dimensional error
@@ -133,51 +116,31 @@ impl InputIKFom {
     }
 }
 
-/// Get the state transition function f(x, u) Matrix (24x1)
-/// - (0-2): vel (position derivative)
-/// - (3-5): omega (rotation derivative)
-/// - (6-8): zeros (offset_R_L_I derivative - not estimated online typically)
-/// - (9-11): zeros (offset_T_L_I derivative - not estimated online typically)
-/// - (12-14): a_inertial + grav (velocity derivative)
-/// - (15-17): zeros (bg derivative)
-/// - (18-20): zeros (ba derivative)
-/// - (21-23): zeros (grav derivative)
+/// State dynamics from [Eq-LIO](https://arxiv.org/abs/2409.06948).
 fn get_f(s: &StateIKFom, inp: &InputIKFom) -> Mat<Real> {
     let omega = inp.gyro - s.bg; // angular velocity minus bias
     let rot_mat = mat3_to_faer(&s.rot.matrix());
     let acc_diff = inp.acc - s.ba;
-    // Convert to faer col for matrix multiply
     let acc_diff_col = faer::col![acc_diff.x, acc_diff.y, acc_diff.z];
     let acc_inertial = &rot_mat * &acc_diff_col; // transform to world
     let grav_col = faer::col![s.grav.x, s.grav.y, s.grav.z];
     let acc_grav = &acc_inertial + &grav_col; // acceleration added gravity
 
     let mut res = Mat::<Real>::zeros(24, 1);
-    // vel derivative -> position derivative (rows 0-2)
     res[(0, 0)] = s.vel.x;
     res[(1, 0)] = s.vel.y;
     res[(2, 0)] = s.vel.z;
-    // omega -> rotation derivative (rows 3-5)
     res[(3, 0)] = omega.x;
     res[(4, 0)] = omega.y;
     res[(5, 0)] = omega.z;
-    // offset_R_L_I derivative (rows 6-8) - zeros
-    // offset_T_L_I derivative (rows 9-11) - zeros
-    // acc_grav -> velocity derivative (rows 12-14)
     res[(12, 0)] = acc_grav[0];
     res[(13, 0)] = acc_grav[1];
     res[(14, 0)] = acc_grav[2];
-    // bg, ba, grav derivatives (rows 15-23) - zeros
 
     res
 }
 
-/// Given a vector `q = [x, y, z]`, the skew-symmetric matrix is:
-/// ```text
-/// [  0, -z,  y ]
-/// [  z,  0, -x ]
-/// [ -y,  x,  0 ]
-/// ```
+/// Cross-product matrix of `q`.
 pub fn skew_symmetric_na<T>(q: &Vector3<T>) -> nalgebra::Matrix3<T>
 where
     T: nalgebra::Scalar + Copy + From<Real> + ::core::ops::Neg<Output = T>,
@@ -234,7 +197,6 @@ impl Blocks {
         dense
     }
 
-    /// `out += scale * self * x`.
     fn add_left_product(&self, out: &mut Mat<Real>, x: &Mat<Real>, scale: Real) {
         for (row, col, block) in self.iter() {
             for c in 0..x.ncols() {
@@ -249,7 +211,6 @@ impl Blocks {
         }
     }
 
-    /// `out += scale * x * self^T`.
     fn add_right_product_transposed(&self, out: &mut Mat<Real>, x: &Mat<Real>, scale: Real) {
         for (row, col, block) in self.iter() {
             for r in 0..x.nrows() {
@@ -265,14 +226,8 @@ impl Blocks {
     }
 }
 
-/// Jacobian of the error dynamics with respect to the error state (Eq-LIO eq. (7)).
-///
-/// The equivariant error uses the global frame of the semi-direct product. Its
-/// linearisation is driven by `X = hat(R (omega - bg))`. The blocks below depend
-/// on quantities that transform covariantly with the group action.
-///
-/// Returns the matrix WITHOUT the identity and the `dt` factor. Both are applied
-/// in `predict()`.
+/// Error-state Jacobian from [Eq-LIO](https://arxiv.org/abs/2409.06948), eq. (7).
+/// Excludes the identity and time step, applied by `predict`.
 pub fn df_dx(
     s: &StateIKFom,
     inp: &InputIKFom,
@@ -306,7 +261,6 @@ pub fn df_dx_blocks(
     blocks.push(1, 5, -id3); // rot -- gyro bias
 
     if extrinsic_est {
-        // Couples the lever arm to the extrinsic rotation error.
         let z_blk = skew_symmetric_na(&(skew_symmetric_na(&pos_a) * omega_world + s.vel));
         blocks.push(2, 2, x_blk); // extrinsic rot -- extrinsic rot
         blocks.push(3, 2, z_blk); // lever arm -- extrinsic rot
@@ -319,7 +273,6 @@ pub fn df_dx_blocks(
 
     blocks.push(5, 5, x_blk); // gyro bias -- gyro bias
 
-    // Couples the accelerometer bias to the gyro bias error.
     let y_blk = skew_symmetric_na(
         &(rot_mat * (inp.acc - s.ba) + skew_symmetric_na(&s.vel) * omega_world + s.grav),
     );
@@ -357,12 +310,7 @@ pub fn df_dw_blocks(s: &StateIKFom, _inp: &InputIKFom, anchor: &Vector3<Real>) -
     blocks
 }
 
-/// The first `active` columns of the gain front `(P^-1 + C)^-1`, where `C` is
-/// `info` in its top-left `active x active` block and zero elsewhere.
-///
-/// By the push-through identity they equal `P[:, ..active] * (I + C_aa * P_aa)^-1`,
-/// which needs one `active x active` inverse instead of inverting `P` and the
-/// 24 x 24 sum.
+/// Active gain columns. See [FAST-LIO](https://arxiv.org/abs/2010.08196).
 fn gain_front_columns(p: &Mat<Real>, info: MatRef<Real>, active: usize) -> Mat<Real> {
     let mut lhs = Mat::<Real>::identity(active, active);
     matmul(
@@ -470,7 +418,6 @@ impl Planar {
     }
 }
 
-/// Which states a scalar constraint may correct.
 #[derive(Clone, Copy)]
 enum Gain {
     /// Every state.
@@ -554,21 +501,7 @@ fn compensate(
     x_r
 }
 
-/// Jacobian of the error re-referencing, i.e. the "reset step".
-///
-/// After the update moves the estimate by `dx`, the posterior covariance is still
-/// expressed about the *old* reference. Pushing it onto the new one is not optional:
-/// omitting it leaves the covariance systematically wrong by a little on every
-/// frame, which is invisible locally and accumulates into drift over a long run.
-///
-/// It matters more here than in a body-frame EKF. There, position and velocity are
-/// corrected additively and their reset blocks are exactly identity, leaving only
-/// the rotation block. Here the group action folds the rotation correction into
-/// position and velocity too, which measures ~3x further from identity.
-///
-/// Computed by central differences: a closed form exists but this is exact to
-/// ~1e-10, costs 48 cheap evaluations once per correction, and is far harder to get
-/// subtly wrong.
+/// Re-references covariance after correction, including position and velocity rotation.
 fn reset_jacobian(
     base: &StateIKFom,
     dx: &Mat<Real>,
@@ -617,7 +550,6 @@ fn reset_jacobian(
     j
 }
 
-/// Equivariant difference between two states, the inverse of [`compensate`].
 fn box_minus(
     x1: &StateIKFom,
     x2: &StateIKFom,
@@ -724,7 +656,6 @@ impl Eqf {
     }
 
     pub fn predict(&mut self, dt: Real, q: &Mat<Real>, i_in: &InputIKFom) {
-        // The first projection levels the IMU, which the first input needs.
         if self
             .planar
             .as_ref()
@@ -798,8 +729,6 @@ impl Eqf {
         self.state.bg = rot.transpose() * (up * up.dot(&(rot * self.state.bg)));
         self.state.ba = rot.transpose() * in_plane(rot * self.state.ba);
 
-        // The same restriction on the error coordinates, which are all in the
-        // world frame: P = T P T^T.
         let mut t = Mat::<Real>::zeros(24, 24);
         let normal = up * up.transpose();
         let plane = nalgebra::Matrix3::identity() - normal;
@@ -838,19 +767,13 @@ impl Eqf {
         let f_x = df_dx_blocks(&self.state, i_in, self.extrinsic_est, &self.anchor);
         let f_w = df_dw_blocks(&self.state, i_in, &self.anchor);
 
-        // State update: x = propagate(x, f * dt)
         let f_dt = &f * faer::Scale(dt);
         self.state = propagate(&self.state, &f_dt);
 
-        // Cov update: P = F_x * P * F_x^T + F_w * Q * F_w^T with
-        // F_x = I + f_x * dt and F_w = f_w * dt.
-        // P * F_x^T = P + dt * P * f_x^T
         self.fxtcov.copy_from(&self.cov);
         f_x.add_right_product_transposed(&mut self.fxtcov, &self.cov, dt);
-        // F_x * (P * F_x^T) = (P * F_x^T) + dt * f_x * (P * F_x^T)
         self.fxcov.copy_from(&self.fxtcov);
         f_x.add_left_product(&mut self.fxcov, &self.fxtcov, dt);
-        // F_w * Q * F_w^T = dt^2 * (f_w * Q) * f_w^T
         self.f_w_q.fill(0.0);
         f_w.add_left_product(&mut self.f_w_q, q, dt);
         f_w.add_right_product_transposed(&mut self.fxcov, &self.f_w_q, dt);
@@ -878,7 +801,6 @@ impl Eqf {
         let t = Stamp::from_msg(&odom.stamp);
         let dt_gap = t.secs_since(self.last_time);
         if dt_gap < 0.0 {
-            // use global log debouncer to avoid spamming
             if should_log_once_default("odometry_msg_older_than_filter") {
                 warn!(
                     "Odometry message time {} is older than filter time {}. Skipping.",
@@ -1050,11 +972,6 @@ impl Eqf {
         }
     }
 
-    /// Fuse one scalar measurement whose Jacobian is `h`.
-    ///
-    /// `gain` keeps model-only constraints from directly moving some states.
-    /// `max_gain` can damp those synthetic constraints. The Joseph-form
-    /// covariance update stays consistent for a restricted gain.
     fn apply_scalar_constraint(
         &mut self,
         h: Col<Real>,
@@ -1063,11 +980,8 @@ impl Eqf {
         max_gain: Option<Real>,
         gain: Gain,
     ) {
-        // Compute innovation variance: h^T * P * h + r_var
         let h_t = h.transpose();
         let cov_h = &self.cov * &h;
-        // h_t is 1x24, cov_h is Col (24x1), result is a scalar
-        // Compute h^T * cov_h manually
         let mut s = 0.0;
         for i in 0..24 {
             s += h_t[i] * cov_h[i];
@@ -1079,7 +993,6 @@ impl Eqf {
             return;
         }
 
-        // Kalman gain: K = P * h / s (result is 24x1)
         let mut k = &cov_h * faer::Scale(1.0 / s);
 
         match gain {
@@ -1106,10 +1019,8 @@ impl Eqf {
             }
         }
 
-        // Update state: dx = k * residual (k is 24x1, result is 24x1)
         let dx = &k * faer::Scale(residual);
 
-        // Convert Col to Mat for compensate
         let mut dx_mat = Mat::<Real>::zeros(24, 1);
         for i in 0..24 {
             dx_mat[(i, 0)] = dx[i];
@@ -1117,7 +1028,6 @@ impl Eqf {
         let state_before = self.state;
         self.state = compensate(&state_before, &dx_mat, self.extrinsic_est, &self.anchor);
 
-        // Update covariance: P = (I - K*h^T) * P * (I - K*h^T)^T + K * r_var * K^T
         for i in 0..24 {
             self.k_mat[(i, 0)] = k[i];
         }
@@ -1157,7 +1067,6 @@ impl Eqf {
             1.0,
             faer::Par::Seq,
         );
-        // self.cov = i_kh * self.cov * i_kh.transpose() + k * r_var * k.transpose();
         self.cov = &self.i_cov_i_kh + &self.k_k;
         self.reset_covariance_after_update(&state_before, &dx_mat);
     }
@@ -1172,24 +1081,18 @@ impl Eqf {
             return;
         }
 
-        // Current IMU orientation in World frame (R_WI)
         let r_wi = self.state.rot.matrix();
         let r_iw = r_wi.transpose();
 
-        // Current lidar-to-IMU rotation (R_IL from state)
         let r_il = self.state.offset_r_l_i.matrix();
 
-        // Static lidar-to-base rotation (R_BL from config)
         let r_bl_rot = self.base_to_lidar.rotation.to_rotation_matrix();
         let r_bl = r_bl_rot.matrix();
 
-        // Compute IMU-to-Base rotation: R_BI = R_BL * R_LI = R_BL * R_IL^T
         let r_bi = r_bl * r_il.transpose();
 
-        // Compute World-to-Base rotation: R_BW = R_BI * R_IW
         let r_bw = r_bi * r_iw;
 
-        // Velocity of IMU in World frame
         let v_i_world = self.state.vel;
 
         // Vector from IMU to reference point (in IMU frame)
@@ -1197,7 +1100,6 @@ impl Eqf {
             KinematicModel::Ackermann { imu_to_rear_axle } => imu_to_rear_axle,
             _ => {
                 // For other models, the reference point is the base_link center.
-                // p_IB = t_IL + R_IL * p_LB = t_IL - R_IL * R_BL^T * t_BL
                 let t_il = self.state.offset_t_l_i;
                 let t_bl = self.base_to_lidar.translation.vector;
                 t_il - r_il * r_bl.transpose() * t_bl
@@ -1214,7 +1116,6 @@ impl Eqf {
         };
 
         // Velocity of reference point in Base frame
-        // v_ref_base = R_BI * ( R_WI^T * v_i_world + omega_i_imu x p_i_ref )
         let v_ref_base = r_bi * (r_iw * v_i_world + gyro_measurement.cross(&p_i_ref));
 
         let r_var = constraint_noise_std * constraint_noise_std;
@@ -1223,7 +1124,6 @@ impl Eqf {
             KinematicModel::Differential | KinematicModel::Ackermann { .. } => {
                 // lateral (y) constraint - velocity index is 12-14 in 24-dim state
                 let mut h_lat = Col::<Real>::zeros(24);
-                // Jacobian H = d(v_ref_base.y) / d(v_i_world) = e_y^T * R_BI * R_WI^T = row 1 of R_BW
                 for j in 0..3 {
                     h_lat[12 + j] = r_bw[(1, j)];
                 }
@@ -1241,7 +1141,6 @@ impl Eqf {
                     return;
                 }
                 let mut h_vert = Col::<Real>::zeros(24);
-                // Jacobian H = d(v_ref_base.z) / d(v_i_world) = e_z^T * R_BI * R_WI^T = row 2 of R_BW
                 for j in 0..3 {
                     h_vert[12 + j] = r_bw[(2, j)];
                 }
@@ -1333,7 +1232,6 @@ impl Eqf {
             let mut eval = eval.write();
             eval.start("ekf_correct/it").unwrap();
         }
-        // Save propagated state and covariance
         let state_propagated = self.state;
         let p_propagated = self.cov.clone();
 
@@ -1342,7 +1240,6 @@ impl Eqf {
         let mut converge_count = 0;
         let mut converge_flag = true;
 
-        // The initial iteration computes the first Jacobian.
         for iter in 0..=max_iter {
             let mut valid = true;
             let mut num_measurements = 0usize;
@@ -1369,12 +1266,10 @@ impl Eqf {
                 continue;
             }
 
-            // Use actual number of measurements, not buffer size
             let m = num_measurements;
 
             eval.start("ekf_correct/it/info_mat").unwrap();
 
-            // dx_new = boxminus(x_, x_propagated) - equation (18): x^k - x^
             let dx_new = box_minus(
                 &self.state,
                 &state_propagated,
@@ -1382,18 +1277,12 @@ impl Eqf {
                 &self.anchor,
             );
 
-            // H is m x 12 (sparse - only first 12 columns non-zero)
-            // We only use the first m rows of h_x (the actual measurements)
-            // HTH is 24 x 24 but only 12x12 top-left block is non-zero
-            // The extrinsic columns 6..12 are only active with online extrinsic
-            // estimation. Without it they are zero and add nothing to H^T * H
-            // or H^T * h, so only the first 6 columns enter the products.
+            // Extrinsic estimation uses 12 columns, otherwise 6. The rest are zero.
             let active = if self.extrinsic_est { 12 } else { 6 };
             let h_full = &self.h_x;
             let h = h_full.subrows(0, m).subcols(0, active);
             let h_t = h.transpose(); // active x m
 
-            // Compute H^T * H (12 x 12)
             let mut hth_12x12 = Mat::<Real>::zeros(12, 12);
             matmul(
                 hth_12x12.as_mut().submatrix_mut(0, 0, active, active),
@@ -1404,7 +1293,6 @@ impl Eqf {
                 faer::Par::Seq,
             );
 
-            // H^T * h (12 x 1)
             let mut ht_residual = Mat::<Real>::zeros(12, 1);
             for j in 0..active {
                 let column = h.col(j);
@@ -1418,18 +1306,12 @@ impl Eqf {
             eval.stop("ekf_correct/it/info_mat").unwrap();
             eval.start("ekf_correct/it/lhs").unwrap();
 
-            // C = H^T * H / R in its active block.
             let info = hth_12x12.submatrix(0, 0, active, active) * faer::Scale(r_inv);
-            // K_front = (P^-1 + C)^-1, needed only in its active columns.
             let k_front_active = gain_front_columns(&p_propagated, info.rb(), active);
 
             eval.stop("ekf_correct/it/lhs").unwrap();
             eval.start("ekf_correct/it/gain").unwrap();
 
-            // The gain K = K_front * H^T / R is 24 x m, but only its products
-            // with H and h are needed. Both go through H^T, so they come from
-            // the products above and nothing here grows with m:
-            // K * H = K_front * C and K * h = K_front * (H^T * h) / R.
             for i in 0..24 {
                 for j in 0..24 {
                     self.k_h[(i, j)] = 0.0;
@@ -1444,8 +1326,6 @@ impl Eqf {
                 faer::Par::Seq,
             );
 
-            // dx_ = K * h + (KH - I) * dx_new  (equation 18)
-            // K * h (24 x 1)
             let mut kh_vec = Mat::<Real>::zeros(24, 1);
             matmul(
                 kh_vec.rb_mut(),
@@ -1456,17 +1336,14 @@ impl Eqf {
                 faer::Par::Seq,
             );
 
-            // (KH - I) * dx_new
             let id24 = Mat::<Real>::identity(24, 24);
             let kh_minus_i = &self.k_h - &id24;
             let kh_i_dx = &kh_minus_i * &dx_new;
 
-            // dx_ = K * h + (KH - I) * dx_new
             let dx_ = &kh_vec + &kh_i_dx;
             eval.stop("ekf_correct/it/gain").unwrap();
             eval.start("ekf_correct/it/state").unwrap();
 
-            // Check for NaN
             let mut has_nan = false;
             for i in 0..24 {
                 if !dx_[(i, 0)].is_finite() {
@@ -1485,7 +1362,6 @@ impl Eqf {
 
             self.state = compensate(&self.state, &dx_, self.extrinsic_est, &self.anchor);
 
-            // Check convergence: if all |dx_[j]| < EPSI, converged
             converge_flag = true;
             for j in 0..24 {
                 if dx_[(j, 0)].abs() > measurement_noise_cov {
@@ -1498,21 +1374,18 @@ impl Eqf {
             if converge_flag {
                 converge_count += 1;
             }
-            // Force a final correspondence search when convergence has stalled.
             if converge_count == 0 && iter == max_iter - 1 {
                 converge_flag = true;
             }
 
             eval.stop("ekf_correct/it/state").unwrap();
 
-            // Exit if converged twice or at max iteration
             if converge_count > 1 || iter == max_iter {
                 break;
             }
         }
         let mut eval = eval.write();
         eval.stop("ekf_correct/it").unwrap();
-        // Covariance update: P = (I - KH) * P  (equation 19)
         eval.start("ekf_correct/cov").unwrap();
         let id24 = Mat::<Real>::identity(24, 24);
         let i_kh = &id24 - &self.k_h;
@@ -1580,7 +1453,6 @@ mod tests {
             assert!((yaw - 0.5).abs() < 1e-6, "yaw {yaw}");
             assert!((filter.state.pos.z - 0.5).abs() < 1e-9);
             assert!(filter.state.vel.z.abs() < 1e-9);
-            // The horizontal acceleration moves it within the plane.
             assert!(filter.state.vel.norm() > 0.5);
             // Height, roll, pitch and vertical velocity carry no uncertainty.
             for i in [2, 3, 4, 14] {

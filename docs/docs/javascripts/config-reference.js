@@ -48,7 +48,7 @@
         },
         function () {
           feedback(button, fallbackCopy(line) ? "copied" : "failed");
-        }
+        },
       );
       return;
     }

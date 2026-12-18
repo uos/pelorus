@@ -7,11 +7,11 @@ layout(std430, set = 0, binding = 15) readonly buffer ValidFlags { uint valid_fl
 layout(std430, set = 0, binding = 16) readonly buffer PlaneOffsets { uint offsets[]; };
 
 void main() {
-    if (pc.n == 0u) {
-        count = 0u;
-        return;
-    }
+  if (pc.n == 0u) {
+    count = 0u;
+    return;
+  }
 
-    uint last = pc.n - 1u;
-    count = valid_flags[last] + offsets[last];
+  uint last = pc.n - 1u;
+  count = valid_flags[last] + offsets[last];
 }

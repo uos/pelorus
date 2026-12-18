@@ -5,8 +5,8 @@ set -e
 sudo apt-get install lsb-release --assume-yes
 
 if [ "$(lsb_release -rs)" != "24.04" ]; then
-    echo "This script is for Ubuntu 24.04"
-    exit 1
+  echo "This script is for Ubuntu 24.04"
+  exit 1
 fi
 
 sudo apt-get update --assume-yes && sudo apt-get install locales --assume-yes
@@ -95,11 +95,9 @@ sudo tee /opt/ros/jazzy/share/glim/config/config_pelorus_frontend.json << EOF
 }
 EOF
 
-
 ## GLIM Odom
 cd ~/ros2_ws/src/pelorus/glim_integration/pelorus_glim_odometry
 mkdir build && cd build
 cmake .. -DCMAKE_INSTALL_PREFIX=/usr/local
 make
 sudo -E make install
-

@@ -1,6 +1,6 @@
 # Calibration
 
-Calibration is optional. With a well mounted lidar and IMU, Pelorus runs fine on the defaults. Calibrating the IMU removes drift that tuning cannot.
+Calibration is optional. IMU calibration measures scale, alignment, bias and noise that the defaults cannot describe for a particular sensor.
 
 You can calibrate three things, in any order:
 
@@ -8,7 +8,7 @@ You can calibrate three things, in any order:
 - **[IMU noise](#imu-noise)**: how noisy the IMU is. Needs a few hours with the sensor completely still.
 - **[Lidar to IMU](#lidar-to-imu)**: where the IMU sits relative to the lidar, and how far their clocks are apart. Needs a few minutes of driving.
 
-If you do both, apply the intrinsics before fitting the lidar to IMU transform. The fit comes out cleaner.
+Apply intrinsics before fitting the lidar to IMU transform.
 
 [Dedrunk](https://dedrunk.steado.tech/docs/) does the fitting. It comes with `pelorus[all]` and the Homebrew package, or on its own with `cargo install dedrunk`. [Its documentation](https://dedrunk.steado.tech/docs/) explains the motion each fit needs and how to read the results. This page covers the Pelorus side: recording and applying the results.
 

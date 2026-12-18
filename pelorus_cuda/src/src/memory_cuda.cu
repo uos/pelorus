@@ -5,7 +5,6 @@
 
 namespace rmagine {
 
-// CUDA HELPER
 namespace cuda {
 
 void *memcpyHostToDevice(void *dest, const void *src, size_t count) {
@@ -13,10 +12,8 @@ void *memcpyHostToDevice(void *dest, const void *src, size_t count) {
   return dest;
 }
 
-void *memcpyHostToDevice(void *dest, const void *src, size_t count,
-                         CudaStreamPtr stream) {
-  RM_CUDA_CHECK(cudaMemcpyAsync(dest, src, count, cudaMemcpyHostToDevice,
-                                stream->handle()));
+void *memcpyHostToDevice(void *dest, const void *src, size_t count, CudaStreamPtr stream) {
+  RM_CUDA_CHECK(cudaMemcpyAsync(dest, src, count, cudaMemcpyHostToDevice, stream->handle()));
   return dest;
 }
 
@@ -25,10 +22,8 @@ void *memcpyDeviceToHost(void *dest, const void *src, size_t count) {
   return dest;
 }
 
-void *memcpyDeviceToHost(void *dest, const void *src, size_t count,
-                         CudaStreamPtr stream) {
-  RM_CUDA_CHECK(cudaMemcpyAsync(dest, src, count, cudaMemcpyDeviceToHost,
-                                stream->handle()));
+void *memcpyDeviceToHost(void *dest, const void *src, size_t count, CudaStreamPtr stream) {
+  RM_CUDA_CHECK(cudaMemcpyAsync(dest, src, count, cudaMemcpyDeviceToHost, stream->handle()));
   return dest;
 }
 
@@ -37,10 +32,8 @@ void *memcpyDeviceToDevice(void *dest, const void *src, size_t count) {
   return dest;
 }
 
-void *memcpyDeviceToDevice(void *dest, const void *src, size_t count,
-                           CudaStreamPtr stream) {
-  RM_CUDA_CHECK(cudaMemcpyAsync(dest, src, count, cudaMemcpyDeviceToDevice,
-                                stream->handle()));
+void *memcpyDeviceToDevice(void *dest, const void *src, size_t count, CudaStreamPtr stream) {
+  RM_CUDA_CHECK(cudaMemcpyAsync(dest, src, count, cudaMemcpyDeviceToDevice, stream->handle()));
   return dest;
 }
 
@@ -49,10 +42,8 @@ void *memcpyHostToHost(void *dest, const void *src, size_t count) {
   return dest;
 }
 
-void *memcpyHostToHost(void *dest, const void *src, size_t count,
-                       CudaStreamPtr stream) {
-  RM_CUDA_CHECK(cudaMemcpyAsync(dest, src, count, cudaMemcpyHostToHost,
-                                stream->handle()));
+void *memcpyHostToHost(void *dest, const void *src, size_t count, CudaStreamPtr stream) {
+  RM_CUDA_CHECK(cudaMemcpyAsync(dest, src, count, cudaMemcpyHostToHost, stream->handle()));
   return dest;
 }
 

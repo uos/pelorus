@@ -40,21 +40,17 @@ public:
 
     const std::string rl_path =
         cfg.param<std::string>("odometry_estimation", "pelorus_rl_path", "");
-    const bool use_glim_config =
-        cfg.param<bool>("odometry_estimation", "use_glim_config", true);
-    const double query_resolution_factor = cfg.param<double>(
-        "odometry_estimation", "query_resolution_factor", 0.5);
-    const double map_resolution_m =
-        cfg.param<double>("odometry_estimation", "map_resolution", 0.5);
+    const bool use_glim_config = cfg.param<bool>("odometry_estimation", "use_glim_config", true);
+    const double query_resolution_factor =
+        cfg.param<double>("odometry_estimation", "query_resolution_factor", 0.5);
+    const double map_resolution_m = cfg.param<double>("odometry_estimation", "map_resolution", 0.5);
 
-    // Load sensor extrinsics
     {
       Config sensors_cfg(GlobalConfig::get_config_path("config_sensors"));
-      T_lidar_imu_ = sensors_cfg.param<Eigen::Isometry3d>(
-          "sensors", "T_lidar_imu", Eigen::Isometry3d::Identity());
+      T_lidar_imu_ = sensors_cfg.param<Eigen::Isometry3d>("sensors", "T_lidar_imu",
+                                                          Eigen::Isometry3d::Identity());
     }
 
-    // Generate temporary config if requested and path is empty
     std::string effective_rl_path = rl_path;
     if (use_glim_config && effective_rl_path.empty()) {
       try {
@@ -77,38 +73,30 @@ public:
           ofs << "imu {\n";
           ofs << "  from_lidar_transform {\n";
           ofs << "    use_tf_tree = false\n";
-          ofs << "    translation = [" << t.x() << "m, " << t.y() << "m, "
-              << t.z() << "m]\n";
-          ofs << "    rotation = [ [" << R(0, 0) << ", " << R(0, 1) << ", "
-              << R(0, 2) << "],\n";
-          ofs << "                 [" << R(1, 0) << ", " << R(1, 1) << ", "
-              << R(1, 2) << "],\n";
-          ofs << "                 [" << R(2, 0) << ", " << R(2, 1) << ", "
-              << R(2, 2) << "] ]\n";
+          ofs << "    translation = [" << t.x() << "m, " << t.y() << "m, " << t.z() << "m]\n";
+          ofs << "    rotation = [ [" << R(0, 0) << ", " << R(0, 1) << ", " << R(0, 2) << "],\n";
+          ofs << "                 [" << R(1, 0) << ", " << R(1, 1) << ", " << R(1, 2) << "],\n";
+          ofs << "                 [" << R(2, 0) << ", " << R(2, 1) << ", " << R(2, 2) << "] ]\n";
           ofs << "  }\n";
           ofs << "}\n";
           ofs << "lidar.as_sync = true\n";
           ofs << "preprocessing.downsample.bypass_output_downsample = true\n";
           ofs << "preprocessing.backend = Backend\n";
-          ofs << "preprocessing.downsample.query_resolution_factor = "
-              << query_resolution_factor << "\n";
+          ofs << "preprocessing.downsample.query_resolution_factor = " << query_resolution_factor
+              << "\n";
           if (map_resolution_m > 0.0)
-            ofs << "registration.map.resolution = " << map_resolution_m
-                << "m\n";
+            ofs << "registration.map.resolution = " << map_resolution_m << "m\n";
 
           effective_rl_path = generated_rl_path_;
-          logger->info(
-              "[odometry_estimation_pelorus] query_resolution_factor={}, "
-              "map_resolution={}m",
-              query_resolution_factor, map_resolution_m);
+          logger->info("[odometry_estimation_pelorus] query_resolution_factor={}, "
+                       "map_resolution={}m",
+                       query_resolution_factor, map_resolution_m);
         }
       } catch (const std::exception &e) {
-        logger->error("[odometry_estimation_pelorus] Config gen failed: {}",
-                      e.what());
+        logger->error("[odometry_estimation_pelorus] Config gen failed: {}", e.what());
       }
     }
 
-    // Initialize Pelorus
     try {
       if (effective_rl_path.empty()) {
         pelorus_ = std::make_unique<pelorus::Pelorus>();
@@ -123,16 +111,14 @@ public:
       // object is constructed. We must unset it in the destructor.
       {
         pelorus_->set_callback_with_bias(
-            [this](const pelorus_odometry *odom_c,
-                   const pelorus_imu_bias *bias_c) {
+            [this](const pelorus_odometry *odom_c, const pelorus_imu_bias *bias_c) {
               if (odom_c && bias_c) {
                 this->on_odometry_callback(odom_c, bias_c);
               }
             });
       }
     } catch (const pelorus::Exception &e) {
-      logger->error("[odometry_estimation_pelorus] Pelorus init failed: {}",
-                    e.what());
+      logger->error("[odometry_estimation_pelorus] Pelorus init failed: {}", e.what());
     }
 
     covariance_estimation_ = std::make_unique<CloudCovarianceEstimation>();
@@ -171,9 +157,9 @@ public:
     pelorus_->add_imu(imu);
   }
 
-  EstimationFrame::ConstPtr insert_frame(
-      const PreprocessedFrame::Ptr &frame,
-      std::vector<EstimationFrame::ConstPtr> &marginalized_states) override {
+  EstimationFrame::ConstPtr
+  insert_frame(const PreprocessedFrame::Ptr &frame,
+               std::vector<EstimationFrame::ConstPtr> &marginalized_states) override {
     OdometryEstimationBase::insert_frame(frame, marginalized_states);
     drain_marginalized_frames(marginalized_states);
 
@@ -181,7 +167,6 @@ public:
       return EstimationFrame::ConstPtr();
     }
 
-    // 1. Prepare Data for Pelorus
     int32_t sec = 0;
     uint32_t nsec = 0;
     stamp_to_sec_nsec(frame->stamp, sec, nsec);
@@ -192,9 +177,8 @@ public:
 
     for (size_t i = 0; i < n; i++) {
       const Eigen::Vector4d &p = frame->points[i];
-      const float intensity = (i < frame->intensities.size())
-                                  ? static_cast<float>(frame->intensities[i])
-                                  : 0.0f;
+      const float intensity =
+          (i < frame->intensities.size()) ? static_cast<float>(frame->intensities[i]) : 0.0f;
 
       double t_sec = (i < frame->times.size()) ? frame->times[i] : 0.0;
       if (t_sec < 0.0)
@@ -211,8 +195,7 @@ public:
     uint64_t scan_id = pelorus_->add_points_xyzit(xyzit.data(), n, sec, nsec);
 
     if (scan_id == 0) {
-      logger->error(
-          "[odometry_estimation_pelorus] add_points_xyzit returned an error.");
+      logger->error("[odometry_estimation_pelorus] add_points_xyzit returned an error.");
       return EstimationFrame::ConstPtr();
     }
 
@@ -223,7 +206,6 @@ public:
     out->raw_frame = frame;
     out->frame_id = FrameID::LIDAR;
 
-    // Populate cloud data
     auto cloud = std::make_shared<gtsam_points::PointCloudCPU>(frame->points);
     if (!frame->intensities.empty())
       cloud->add_intensities(frame->intensities.data(),
@@ -236,10 +218,8 @@ public:
     {
       std::lock_guard<std::mutex> lock(data_mutex_);
 
-      // Check if the result arrived extremely fast and is already cached
       auto cache_it = cached_results_.find(scan_id);
       if (cache_it != cached_results_.end()) {
-        // HIT: Apply cached result immediately
         apply_result_to_frame(out, cache_it->second);
 
         cached_results_.erase(cache_it);
@@ -279,17 +259,15 @@ public:
       std::uint64_t observed_generation = result_generation_;
 
       while (!pending_frames_.empty()) {
-        const bool made_progress = results_cv_.wait_for(
-            lock, kResultStallTimeout, [this, observed_generation] {
-              return pending_frames_.empty() ||
-                     result_generation_ != observed_generation;
+        const bool made_progress =
+            results_cv_.wait_for(lock, kResultStallTimeout, [this, observed_generation] {
+              return pending_frames_.empty() || result_generation_ != observed_generation;
             });
 
         if (!made_progress) {
-          logger->warn(
-              "[odometry_estimation_pelorus] Timed out waiting for {} pending "
-              "Pelorus result(s) at end of sequence.",
-              pending_frames_.size());
+          logger->warn("[odometry_estimation_pelorus] Timed out waiting for {} pending "
+                       "Pelorus result(s) at end of sequence.",
+                       pending_frames_.size());
           break;
         }
 
@@ -324,8 +302,7 @@ private:
   };
 
   // Triggered from background Pelorus thread (C context)
-  void on_odometry_callback(const pelorus_odometry *odom_c,
-                            const pelorus_imu_bias *bias_c) {
+  void on_odometry_callback(const pelorus_odometry *odom_c, const pelorus_imu_bias *bias_c) {
     if (!odom_c || !bias_c)
       return;
 
@@ -344,14 +321,11 @@ private:
     result.T_world_lidar.translation() = trans;
 
     const double *v = odom_c->linear_velocity;
-    result.velocity =
-        result.T_world_lidar.linear() * Eigen::Vector3d(v[0], v[1], v[2]);
+    result.velocity = result.T_world_lidar.linear() * Eigen::Vector3d(v[0], v[1], v[2]);
     result.accel_bias =
-        Eigen::Vector3d(bias_c->accel_bias[0], bias_c->accel_bias[1],
-                        bias_c->accel_bias[2]);
+        Eigen::Vector3d(bias_c->accel_bias[0], bias_c->accel_bias[1], bias_c->accel_bias[2]);
     result.gyro_bias =
-        Eigen::Vector3d(bias_c->gyro_bias[0], bias_c->gyro_bias[1],
-                        bias_c->gyro_bias[2]);
+        Eigen::Vector3d(bias_c->gyro_bias[0], bias_c->gyro_bias[1], bias_c->gyro_bias[2]);
 
     result.cloud = od_to_cloud_raw(odom_c);
 
@@ -383,14 +357,12 @@ private:
         // Compose an estimated frame to signal 'finished' to GLIM
         EstimationFrame::Ptr estimated(new EstimationFrame);
         // Prefer using the pending frame's stamp if available
-        if (auto pit = pending_frames_.find(scan_id);
-            pit != pending_frames_.end() && pit->second) {
+        if (auto pit = pending_frames_.find(scan_id); pit != pending_frames_.end() && pit->second) {
           estimated->stamp = pit->second->stamp;
           estimated->raw_frame = pit->second->raw_frame;
         } else {
-          const double stamp =
-              static_cast<double>(odom_c->timestamp_sec) +
-              static_cast<double>(odom_c->timestamp_nanosec) * 1e-9;
+          const double stamp = static_cast<double>(odom_c->timestamp_sec) +
+                               static_cast<double>(odom_c->timestamp_nanosec) * 1e-9;
           estimated->stamp = stamp;
         }
 
@@ -420,7 +392,6 @@ private:
           cache_order_.push_back(scan_id);
         }
 
-        // Update last pose again
         last_T_world_lidar_ = result.T_world_lidar;
       } else {
         // Normal behavior after initialization
@@ -435,7 +406,6 @@ private:
           cached_results_[scan_id] = result;
           cache_order_.push_back(scan_id);
 
-          // Simple cache eviction
           if (cache_order_.size() > kCacheMax) {
             uint64_t old_id = cache_order_.front();
             cache_order_.pop_front();
@@ -486,8 +456,7 @@ private:
     }
   }
 
-  void drain_marginalized_frames(
-      std::vector<EstimationFrame::ConstPtr> &marginalized_states) {
+  void drain_marginalized_frames(std::vector<EstimationFrame::ConstPtr> &marginalized_states) {
     std::vector<EstimationFrame::ConstPtr> newly_marginalized;
 
     {
@@ -498,8 +467,7 @@ private:
       }
     }
 
-    marginalized_states.insert(marginalized_states.end(),
-                               newly_marginalized.begin(),
+    marginalized_states.insert(marginalized_states.end(), newly_marginalized.begin(),
                                newly_marginalized.end());
 
     if (!newly_marginalized.empty()) {
@@ -508,8 +476,7 @@ private:
   }
 
   // Helper: Apply result struct to frame object
-  void apply_result_to_frame(EstimationFrame::Ptr &frame,
-                             const CachedResult &res) {
+  void apply_result_to_frame(EstimationFrame::Ptr &frame, const CachedResult &res) {
     frame->T_world_lidar = res.T_world_lidar;
     frame->T_world_imu = res.T_world_lidar * T_lidar_imu_;
     frame->v_world_imu = res.velocity;
@@ -531,15 +498,12 @@ private:
 
       if (!points_lidar.empty()) {
         const int requested_neighbors =
-            frame->raw_frame ? frame->raw_frame->k_neighbors
-                             : kDefaultCovarianceNeighbors;
-        const std::vector<int> neighbors =
-            find_neighbors(points_lidar, requested_neighbors);
+            frame->raw_frame ? frame->raw_frame->k_neighbors : kDefaultCovarianceNeighbors;
+        const std::vector<int> neighbors = find_neighbors(points_lidar, requested_neighbors);
 
         std::vector<Eigen::Vector4d> normals;
         std::vector<Eigen::Matrix4d> covariances;
-        covariance_estimation_->estimate(points_lidar, neighbors, normals,
-                                         covariances);
+        covariance_estimation_->estimate(points_lidar, neighbors, normals, covariances);
         cloud->add_normals(normals);
         cloud->add_covs(covariances);
       }
@@ -548,9 +512,8 @@ private:
     }
   }
 
-  static std::vector<int>
-  find_neighbors(const std::vector<Eigen::Vector4d> &points,
-                 const int requested_neighbors) {
+  static std::vector<int> find_neighbors(const std::vector<Eigen::Vector4d> &points,
+                                         const int requested_neighbors) {
     if (points.empty()) {
       return {};
     }
@@ -563,22 +526,18 @@ private:
     for (std::size_t i = 0; i < points.size(); i++) {
       std::vector<std::size_t> indices(static_cast<std::size_t>(k), i);
       std::vector<double> squared_distances(static_cast<std::size_t>(k));
-      tree.knn_search(points[i].data(), static_cast<std::size_t>(k),
-                      indices.data(), squared_distances.data());
+      tree.knn_search(points[i].data(), static_cast<std::size_t>(k), indices.data(),
+                      squared_distances.data());
 
       const std::size_t offset = i * static_cast<std::size_t>(k);
-      std::transform(indices.begin(), indices.end(),
-                     neighbors.begin() + offset, [](const std::size_t index) {
-                       return static_cast<int>(index);
-                     });
+      std::transform(indices.begin(), indices.end(), neighbors.begin() + offset,
+                     [](const std::size_t index) { return static_cast<int>(index); });
     }
 
     return neighbors;
   }
 
-  // Helper: Manual conversion from raw C struct to GTSAM cloud
-  std::shared_ptr<gtsam_points::PointCloudCPU>
-  od_to_cloud_raw(const pelorus_odometry *odom) {
+  std::shared_ptr<gtsam_points::PointCloudCPU> od_to_cloud_raw(const pelorus_odometry *odom) {
     if (!odom || odom->num_points == 0)
       return nullptr;
 
@@ -599,15 +558,12 @@ private:
     return pc;
   }
 
-  static void stamp_to_sec_nsec(const double stamp, int32_t &sec,
-                                uint32_t &nsec) {
+  static void stamp_to_sec_nsec(const double stamp, int32_t &sec, uint32_t &nsec) {
     const double s_floor = std::floor(stamp);
     sec = static_cast<int32_t>(s_floor);
     const double frac = stamp - s_floor;
     const double ns = frac * 1e9;
-    nsec = (ns < 0)
-               ? 0
-               : (ns >= 4294967295.0 ? 4294967295u : static_cast<uint32_t>(ns));
+    nsec = (ns < 0) ? 0 : (ns >= 4294967295.0 ? 4294967295u : static_cast<uint32_t>(ns));
   }
 
 private:
@@ -622,7 +578,6 @@ private:
   // initialization is complete)
   bool pelorus_initialized_{false};
 
-  // Shared State Data
   std::mutex data_mutex_;
   std::condition_variable results_cv_;
   std::uint64_t result_generation_{0};
@@ -633,7 +588,6 @@ private:
   // Results returned by Pelorus but not yet picked up by insert_frame
   std::unordered_map<uint64_t, CachedResult> cached_results_;
 
-  // Cache eviction management
   std::deque<uint64_t> cache_order_;
   std::deque<EstimationFrame::ConstPtr> active_frames_;
   std::deque<EstimationFrame::ConstPtr> marginalized_frames_;

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Real;
 
-/// How parallel work runs. See `adaptive_execution`.
+/// Parallel execution policy. See `adaptive_execution`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExecutionPolicy {
     Auto,
@@ -42,7 +42,6 @@ pub enum LidarVendor {
     NoTimestamp,
 }
 
-// const MAX_INI_COUNT: usize = 100; # unused, using time instead
 #[derive(Clone, Debug, Copy, Serialize, Deserialize)]
 pub struct ImuParameters {
     pub cov_acc: Vector3<Real>,
@@ -89,8 +88,7 @@ pub struct StandstillParameters {
     pub lidar_interval: Real,
 }
 
-/// How a 2D scanner's IMU is leveled, so that the tilt it is mounted with
-/// does not leak gravity into the motion.
+/// IMU leveling mode for 2D scanners.
 #[derive(Clone, Debug, PartialEq, Eq, Copy, Serialize, Deserialize)]
 pub enum PlanarLeveling {
     /// With the gravity measured during the startup window, taken as level.
@@ -130,7 +128,7 @@ pub struct PhotometricParameters {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncParameters {
-    /// Where all preprocessing runs.
+    /// Preprocessing backend.
     pub preprocessing_backend: PreprocessingBackend,
     #[serde(default)]
     pub photometric: Option<PhotometricParameters>,
@@ -199,7 +197,7 @@ impl IntensityParameters {
     }
 }
 
-/// Where registration runs, see `parallelism.backend`.
+/// Registration backend, configured by `parallelism.backend`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ComputeBackend {
     /// The first available of CUDA, Vulkan, ROCm and Metal, the CPU otherwise.
@@ -345,7 +343,7 @@ pub struct ExportConfig {
     pub processing_time: Option<String>,
 }
 
-/// How `pelorus offline` runs.
+/// Offline replay settings.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OfflineConfig {
     /// Stay up after the bag is processed, until Ctrl-C.
@@ -365,7 +363,7 @@ pub struct RerunMapConfig {
     pub visual_scale: f32,
 }
 
-/// How Pelorus spreads its work over threads.
+/// Thread allocation settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Pipelining {
     /// Input, preprocessing, synchronization and registration run on their own

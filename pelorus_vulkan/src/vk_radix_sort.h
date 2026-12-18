@@ -23,7 +23,7 @@ struct VrdxSorterCreateInfo {
   VkPipelineCache pipelineCache;
 };
 
-VkResult vrdxCreateSorter(const VrdxSorterCreateInfo* pCreateInfo, VrdxSorter* pSorter);
+VkResult vrdxCreateSorter(const VrdxSorterCreateInfo *pCreateInfo, VrdxSorter *pSorter);
 
 void vrdxDestroySorter(VrdxSorter sorter);
 
@@ -33,10 +33,10 @@ struct VrdxSorterStorageRequirements {
 };
 
 void vrdxGetSorterStorageRequirements(VrdxSorter sorter, uint32_t maxElementCount,
-                                      VrdxSorterStorageRequirements* requirements);
+                                      VrdxSorterStorageRequirements *requirements);
 
 void vrdxGetSorterKeyValueStorageRequirements(VrdxSorter sorter, uint32_t maxElementCount,
-                                              VrdxSorterStorageRequirements* requirements);
+                                              VrdxSorterStorageRequirements *requirements);
 
 /**
  * if queryPool is not VK_NULL_HANDLE, it writes timestamps to N entries
@@ -85,7 +85,7 @@ void vrdxCmdSortKeyValueIndirect(VkCommandBuffer commandBuffer, VrdxSorter sorte
 #ifdef __cplusplus
 }
 #endif
-#endif  // VK_RADIX_SORT_H
+#endif // VK_RADIX_SORT_H
 
 #ifdef VRDX_IMPLEMENTATION
 #undef VRDX_IMPLEMENTATION
@@ -2376,7 +2376,9 @@ VkDeviceSize HistogramSize(uint32_t elementCount, uint32_t align) {
                align);
 }
 
-VkDeviceSize InoutSize(uint32_t elementCount, uint32_t align) { return Align(elementCount * sizeof(uint32_t), align); }
+VkDeviceSize InoutSize(uint32_t elementCount, uint32_t align) {
+  return Align(elementCount * sizeof(uint32_t), align);
+}
 
 void gpuSort(VkCommandBuffer commandBuffer, VrdxSorter sorter, uint32_t elementCount,
              VkBuffer indirectBuffer, VkDeviceSize indirectOffset, VkBuffer buffer,
@@ -2402,15 +2404,17 @@ struct PushConstants {
   uint32_t pass;
 };
 
-VkResult vrdxCreateSorter(const VrdxSorterCreateInfo* pCreateInfo, VrdxSorter* pSorter) {
-  if (!pCreateInfo || !pSorter) return VK_ERROR_INITIALIZATION_FAILED;
+VkResult vrdxCreateSorter(const VrdxSorterCreateInfo *pCreateInfo, VrdxSorter *pSorter) {
+  if (!pCreateInfo || !pSorter)
+    return VK_ERROR_INITIALIZATION_FAILED;
 
   *pSorter = VK_NULL_HANDLE;
   VkDevice device = pCreateInfo->device;
   VkPipelineCache pipelineCache = pCreateInfo->pipelineCache;
   auto cmdPushDescriptorSet = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(
       vkGetDeviceProcAddr(device, "vkCmdPushDescriptorSetKHR"));
-  if (!cmdPushDescriptorSet) return VK_ERROR_EXTENSION_NOT_PRESENT;
+  if (!cmdPushDescriptorSet)
+    return VK_ERROR_EXTENSION_NOT_PRESENT;
 
   // descriptor layout
   constexpr int bindingCount = 7;
@@ -2430,7 +2434,8 @@ VkResult vrdxCreateSorter(const VrdxSorterCreateInfo* pCreateInfo, VrdxSorter* p
   descriptorSetLayoutInfo.pBindings = bindings;
   VkResult result =
       vkCreateDescriptorSetLayout(device, &descriptorSetLayoutInfo, NULL, &descriptorSetLayout);
-  if (result != VK_SUCCESS) return result;
+  if (result != VK_SUCCESS)
+    return result;
 
   // pipeline layout
   VkPushConstantRange pushConstants = {};
@@ -2480,7 +2485,8 @@ VkResult vrdxCreateSorter(const VrdxSorterCreateInfo* pCreateInfo, VrdxSorter* p
 
     vkDestroyShaderModule(device, shaderModule, NULL);
     if (result != VK_SUCCESS) {
-      if (upsweepPipeline) vkDestroyPipeline(device, upsweepPipeline, NULL);
+      if (upsweepPipeline)
+        vkDestroyPipeline(device, upsweepPipeline, NULL);
       cleanup();
       return result;
     }
@@ -2511,7 +2517,8 @@ VkResult vrdxCreateSorter(const VrdxSorterCreateInfo* pCreateInfo, VrdxSorter* p
 
     vkDestroyShaderModule(device, shaderModule, NULL);
     if (result != VK_SUCCESS) {
-      if (spinePipeline) vkDestroyPipeline(device, spinePipeline, NULL);
+      if (spinePipeline)
+        vkDestroyPipeline(device, spinePipeline, NULL);
       vkDestroyPipeline(device, upsweepPipeline, NULL);
       cleanup();
       return result;
@@ -2564,10 +2571,13 @@ VkResult vrdxCreateSorter(const VrdxSorterCreateInfo* pCreateInfo, VrdxSorter* p
     downsweepPipeline = pipelines[0];
     downsweepKeyValuePipeline = pipelines[1];
 
-    for (auto shaderModule : shaderModules) vkDestroyShaderModule(device, shaderModule, NULL);
+    for (auto shaderModule : shaderModules)
+      vkDestroyShaderModule(device, shaderModule, NULL);
     if (result != VK_SUCCESS) {
-      if (downsweepPipeline) vkDestroyPipeline(device, downsweepPipeline, NULL);
-      if (downsweepKeyValuePipeline) vkDestroyPipeline(device, downsweepKeyValuePipeline, NULL);
+      if (downsweepPipeline)
+        vkDestroyPipeline(device, downsweepPipeline, NULL);
+      if (downsweepKeyValuePipeline)
+        vkDestroyPipeline(device, downsweepKeyValuePipeline, NULL);
       vkDestroyPipeline(device, spinePipeline, NULL);
       vkDestroyPipeline(device, upsweepPipeline, NULL);
       cleanup();
@@ -2602,7 +2612,8 @@ VkResult vrdxCreateSorter(const VrdxSorterCreateInfo* pCreateInfo, VrdxSorter* p
 }
 
 void vrdxDestroySorter(VrdxSorter sorter) {
-  if (!sorter) return;
+  if (!sorter)
+    return;
   vkDestroyPipeline(sorter->device, sorter->upsweepPipeline, NULL);
   vkDestroyPipeline(sorter->device, sorter->spinePipeline, NULL);
   vkDestroyPipeline(sorter->device, sorter->downsweepPipeline, NULL);
@@ -2614,7 +2625,7 @@ void vrdxDestroySorter(VrdxSorter sorter) {
 }
 
 void vrdxGetSorterStorageRequirements(VrdxSorter sorter, uint32_t maxElementCount,
-                                      VrdxSorterStorageRequirements* requirements) {
+                                      VrdxSorterStorageRequirements *requirements) {
   VkDevice device = sorter->device;
 
   auto align = sorter->minStorageBufferOffsetAlignment;
@@ -2631,7 +2642,7 @@ void vrdxGetSorterStorageRequirements(VrdxSorter sorter, uint32_t maxElementCoun
 }
 
 void vrdxGetSorterKeyValueStorageRequirements(VrdxSorter sorter, uint32_t maxElementCount,
-                                              VrdxSorterStorageRequirements* requirements) {
+                                              VrdxSorterStorageRequirements *requirements) {
   VkDevice device = sorter->device;
 
   auto align = sorter->minStorageBufferOffsetAlignment;
@@ -2741,7 +2752,7 @@ void gpuSort(VkCommandBuffer commandBuffer, VrdxSorter sorter, uint32_t elementC
     buffers[0] = {storageBuffer, elementCountOffset, sizeof(elementCount)};
     buffers[1] = {storageBuffer, histogramOffset, sizeof(uint32_t) * 4 * RADIX};
     buffers[2] = {storageBuffer, histogramOffset + sizeof(uint32_t) * 4 * RADIX,
-                  VK_WHOLE_SIZE};  // TODO: get exact buffer size
+                  VK_WHOLE_SIZE}; // TODO: get exact buffer size
     buffers[3] = {keysBuffer, keysOffset, inoutSize};
     buffers[4] = {storageBuffer, inoutOffset, inoutSize};
     if (valuesBuffer) {
@@ -2842,4 +2853,4 @@ void gpuSort(VkCommandBuffer commandBuffer, VrdxSorter sorter, uint32_t elementC
   }
 }
 
-#endif  // VRDX_IMPLEMENTATION
+#endif // VRDX_IMPLEMENTATION

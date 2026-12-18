@@ -50,7 +50,6 @@ fn cosf(x: f32) -> f32 {
     }
 }
 
-/// Gain while the filter initializes.
 const INITIAL_GAIN: f32 = 10.0;
 /// Length of the initialization in seconds.
 const INITIALISATION_PERIOD: f32 = 3.0;
@@ -232,7 +231,6 @@ impl Ahrs {
 
     fn update(&mut self, gyr: Vector, acc: Vector, dt: f32) {
         self.acc = acc;
-        // Reinitialise if the gyroscope range is exceeded.
         if gyr.x.abs() > GYROSCOPE_RANGE
             || gyr.y.abs() > GYROSCOPE_RANGE
             || gyr.z.abs() > GYROSCOPE_RANGE
@@ -242,7 +240,6 @@ impl Ahrs {
             self.quaternion = quaternion;
             self.angular_rate_recovery = true;
         }
-        // Ramp the gain down during the initialization.
         if self.initialising {
             self.ramped_gain -= self.ramped_gain_step * dt;
             if self.ramped_gain < GAIN || GAIN == 0.0 {

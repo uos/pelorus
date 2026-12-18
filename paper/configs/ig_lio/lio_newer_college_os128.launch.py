@@ -17,25 +17,27 @@ def generate_launch_description():
     with open(config_path, "r") as config_file:
         params = yaml.safe_load(config_file)
 
-    return LaunchDescription([
-        DeclareLaunchArgument(
-            "rviz",
-            default_value="true",
-            description="Start RViz2",
-        ),
-        Node(
-            package="ig_lio",
-            executable="ig_lio_node",
-            name="ig_lio_node",
-            output="screen",
-            parameters=[params],
-        ),
-        Node(
-            package="rviz2",
-            executable="rviz2",
-            name="rviz2",
-            arguments=["-d", rviz_path],
-            output="screen",
-            condition=IfCondition(LaunchConfiguration("rviz")),
-        ),
-    ])
+    return LaunchDescription(
+        [
+            DeclareLaunchArgument(
+                "rviz",
+                default_value="true",
+                description="Start RViz2",
+            ),
+            Node(
+                package="ig_lio",
+                executable="ig_lio_node",
+                name="ig_lio_node",
+                output="screen",
+                parameters=[params],
+            ),
+            Node(
+                package="rviz2",
+                executable="rviz2",
+                name="rviz2",
+                arguments=["-d", rviz_path],
+                output="screen",
+                condition=IfCondition(LaunchConfiguration("rviz")),
+            ),
+        ]
+    )

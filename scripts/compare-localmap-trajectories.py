@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Evaluate a local-map change with Sounding, requiring identical scan coverage.
 
 Usage: python3 scripts/compare-localmap-trajectories.py BASELINE CANDIDATE REFERENCE
@@ -14,7 +13,6 @@ import math
 from pathlib import Path
 import subprocess
 import sys
-
 
 METRICS = (
     "ape_trans_rmse",
@@ -42,7 +40,6 @@ def timestamps(path):
 
 
 def evaluate(estimate, reference):
-    # Sounding expects ESTIMATED_FILE first, REFERENCE_FILE second.
     completed = subprocess.run(
         ["sounding", "trajectory", str(estimate), str(reference), "--delta", "1", "--json"],
         check=True,
@@ -64,7 +61,9 @@ def main():
     parser.add_argument("reference", type=Path)
     parser.add_argument("--output", type=Path, help="Also save the JSON report here")
     parser.add_argument(
-        "--max-timestamp-shift", type=float, default=0.0,
+        "--max-timestamp-shift",
+        type=float,
+        default=0.0,
         help="Allow bounded per-scan timestamp shifts for resolution trials (default: exact)",
     )
     args = parser.parse_args()
@@ -81,8 +80,7 @@ def main():
         )
     shifts = [abs(a - b) for a, b in zip(baseline_stamps, candidate_stamps)]
     minimum_interval = min(
-        b - a for stamps in (baseline_stamps, candidate_stamps)
-        for a, b in zip(stamps, stamps[1:])
+        b - a for stamps in (baseline_stamps, candidate_stamps) for a, b in zip(stamps, stamps[1:])
     )
     if tolerance >= minimum_interval / 2:
         raise ValueError("Timestamp shift limit must be less than half the minimum scan interval")

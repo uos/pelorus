@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """\
 Example using Pelorus Python bindings with MCAP bagfile data (async callback).
 
@@ -94,7 +93,7 @@ def main() -> None:
                 target_scan_id = previous_scan_id
                 previous_scan_id = scan_id
                 lidar_count += 1
-                
+
                 if lidar_count >= max_lidar_scans:
                     break
 
@@ -119,6 +118,7 @@ def main() -> None:
     print(f"  IMU messages processed: {imu_count}")
     print(f"  Lidar scans processed: {lidar_count}")
     print(f"  Odometry results received: {final_odom_count}")
+
 
 if __name__ == "__main__":
     main()

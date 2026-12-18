@@ -864,7 +864,6 @@ mod tests {
         assert_eq!(recorded.transforms[0].child_frame_id, "hesai_lidar");
         assert_eq!(messages[0].log_time, 7_000_000_000);
 
-        // Latched for playback, both in the channel and in metadata.yaml.
         let qos = messages[0]
             .channel
             .metadata
@@ -905,7 +904,6 @@ mod tests {
             filtered_imu: Some("/imu_out".to_string()),
         };
         let mut writer = McapOutputWriter::create(&path, &topics, Some(metadata_path.clone()))?;
-        // Only one topic carries traffic.
         let mut odom = Odometry::default();
         odom.header.stamp = Time { sec: 5, nanosec: 0 };
         writer.write_odom(&odom)?;
@@ -934,7 +932,6 @@ mod tests {
         Ok(())
     }
 
-    /// A raw run records only the sensors it drives.
     #[test]
     fn a_raw_bag_holds_only_the_topics_it_registered() -> Result<()> {
         let nonce = nonce()?;

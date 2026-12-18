@@ -15,74 +15,73 @@ shared uint shared_data[512];
 shared uint carry;
 
 void main() {
-    uint lid = gl_LocalInvocationID.x;
-    uint group_size = gl_WorkGroupSize.x;
-    uint chunk = 2u * group_size;
+  uint lid = gl_LocalInvocationID.x;
+  uint group_size = gl_WorkGroupSize.x;
+  uint chunk = 2u * group_size;
 
-    // exclusive_scan.comp covers `chunk` elements per workgroup, so this many of its
-    // block sums are meaningful. Entries past that are never read by
-    // add_block_prefix.comp: those workgroups fall entirely beyond `unique_count`.
-    uint block_count = (unique_count + chunk - 1u) / chunk;
+  // exclusive_scan.comp covers `chunk` elements per workgroup, so this many of its
+  // block sums are meaningful. Entries past that are never read by
+  // add_block_prefix.comp: those workgroups fall entirely beyond `unique_count`.
+  uint block_count = (unique_count + chunk - 1u) / chunk;
 
-    if (lid == 0u) {
-        carry = 0u;
-    }
+  if (lid == 0u) {
+    carry = 0u;
+  }
+  barrier();
+
+  for (uint base = 0u; base < block_count; base += chunk) {
+    uint idx1 = base + lid;
+    uint idx2 = base + lid + group_size;
+
+    shared_data[lid] = (idx1 < block_count) ? block_sums[idx1] : 0u;
+    shared_data[lid + group_size] = (idx2 < block_count) ? block_sums[idx2] : 0u;
+
     barrier();
 
-    for (uint base = 0u; base < block_count; base += chunk) {
-        uint idx1 = base + lid;
-        uint idx2 = base + lid + group_size;
-
-        shared_data[lid] = (idx1 < block_count) ? block_sums[idx1] : 0u;
-        shared_data[lid + group_size] = (idx2 < block_count) ? block_sums[idx2] : 0u;
-
-        barrier();
-
-        // Upsweep
-        uint offset = 1u;
-        for (uint d = group_size; d > 0u; d >>= 1u) {
-            if (lid < d) {
-                uint ai = offset * (2u * lid + 1u) - 1u;
-                uint bi = offset * (2u * lid + 2u) - 1u;
-                shared_data[bi] += shared_data[ai];
-            }
-            barrier();
-            offset *= 2u;
-        }
-
-        // Total for this chunk, then clear the last element
-        uint chunk_total = 0u;
-        if (lid == 0u) {
-            chunk_total = shared_data[chunk - 1u];
-            shared_data[chunk - 1u] = 0u;
-        }
-
-        barrier();
-
-        // Downsweep
-        for (uint d = 1u; d < chunk; d *= 2u) {
-            offset >>= 1u;
-            barrier();
-            if (lid < d) {
-                uint ai = offset * (2u * lid + 1u) - 1u;
-                uint bi = offset * (2u * lid + 2u) - 1u;
-                uint t = shared_data[ai];
-                shared_data[ai] = shared_data[bi];
-                shared_data[bi] += t;
-            }
-        }
-
-        barrier();
-
-        uint chunk_base = carry;
-        if (idx1 < block_count) block_sums[idx1] = shared_data[lid] + chunk_base;
-        if (idx2 < block_count) block_sums[idx2] = shared_data[lid + group_size] + chunk_base;
-
-        barrier();
-
-        if (lid == 0u) {
-            carry = chunk_base + chunk_total;
-        }
-        barrier();
+    uint offset = 1u;
+    for (uint d = group_size; d > 0u; d >>= 1u) {
+      if (lid < d) {
+        uint ai = offset * (2u * lid + 1u) - 1u;
+        uint bi = offset * (2u * lid + 2u) - 1u;
+        shared_data[bi] += shared_data[ai];
+      }
+      barrier();
+      offset *= 2u;
     }
+
+    uint chunk_total = 0u;
+    if (lid == 0u) {
+      chunk_total = shared_data[chunk - 1u];
+      shared_data[chunk - 1u] = 0u;
+    }
+
+    barrier();
+
+    for (uint d = 1u; d < chunk; d *= 2u) {
+      offset >>= 1u;
+      barrier();
+      if (lid < d) {
+        uint ai = offset * (2u * lid + 1u) - 1u;
+        uint bi = offset * (2u * lid + 2u) - 1u;
+        uint t = shared_data[ai];
+        shared_data[ai] = shared_data[bi];
+        shared_data[bi] += t;
+      }
+    }
+
+    barrier();
+
+    uint chunk_base = carry;
+    if (idx1 < block_count)
+      block_sums[idx1] = shared_data[lid] + chunk_base;
+    if (idx2 < block_count)
+      block_sums[idx2] = shared_data[lid + group_size] + chunk_base;
+
+    barrier();
+
+    if (lid == 0u) {
+      carry = chunk_base + chunk_total;
+    }
+    barrier();
+  }
 }

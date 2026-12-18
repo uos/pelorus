@@ -103,7 +103,6 @@ impl Drop for State {
 
 static STATE: OnceLock<Mutex<Option<State>>> = OnceLock::new();
 
-/// Replaces `buffer` by a larger one when it holds fewer than `n` elements.
 fn grow(
     buffer: &mut VulkanBuffer,
     stream: &Stream,

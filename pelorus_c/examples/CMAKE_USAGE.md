@@ -1,21 +1,18 @@
-# Example CMakeLists.txt for using Pelorus C library
+# CMake integration
 
-This directory demonstrates how to use the Pelorus C library in your own CMake project.
-
-## Method 1: Using find_package (after installation)
+## Installed package
 
 ```cmake
 cmake_minimum_required(VERSION 3.12)
 project(my_pelorus_app)
 
-# Find the Pelorus library
 find_package(pelorus REQUIRED)
 
 add_executable(my_app main.c)
 target_link_libraries(my_app pelorus::pelorus)
 ```
 
-## Method 2: Using pkg-config
+## pkg-config
 
 ```cmake
 cmake_minimum_required(VERSION 3.12)
@@ -29,7 +26,7 @@ target_include_directories(my_app PRIVATE ${PELORUS_INCLUDE_DIRS})
 target_link_libraries(my_app ${PELORUS_LIBRARIES})
 ```
 
-## Method 3: Direct subdirectory inclusion (development)
+## Source subdirectory
 
 If you haven't installed the library, you can include it as a subdirectory:
 
@@ -37,7 +34,6 @@ If you haven't installed the library, you can include it as a subdirectory:
 cmake_minimum_required(VERSION 3.12)
 project(my_pelorus_app)
 
-# Add pelorus_c as a subdirectory
 add_subdirectory(path/to/pelorus/pelorus_c)
 
 add_executable(my_app main.c)
@@ -64,7 +60,6 @@ For C++ projects, include `pelorus.hpp` instead:
 
 int main() {
     pelorus::Pelorus pelorus;
-    // Use the C++ wrapper...
     return 0;
 }
 ```

@@ -58,15 +58,12 @@ public:
   // Copy for assignment of same MemT
   MemoryView<DataT, MemT> &operator=(const MemoryView<DataT, MemT> &o);
 
-  // Copy for assignment of different MemT
-  template <typename MemT2>
-  MemoryView<DataT, MemT> &operator=(const MemoryView<DataT, MemT2> &o);
+  template <typename MemT2> MemoryView<DataT, MemT> &operator=(const MemoryView<DataT, MemT2> &o);
 
   // TODO: Check HIP usage (in kernels)
   // RMAGINE_FUNCTION
   DataT *raw();
 
-  // RMAGINE_FUNCTION
   const DataT *raw() const;
 
   RMAGINE_FUNCTION
@@ -100,7 +97,6 @@ public:
     return MemoryView<DataT, MemT>(m_mem + idx_start, idx_end - idx_start);
   }
 
-  // problem solved: just dont write to it
   const MemoryView<DataT, MemT> slice(size_t idx_start, size_t idx_end) const {
     return MemoryView<DataT, MemT>(m_mem + idx_start, idx_end - idx_start);
   }
@@ -109,8 +105,7 @@ public:
     return slice(idx_start, idx_end);
   }
 
-  const MemoryView<DataT, MemT> operator()(size_t idx_start,
-                                           size_t idx_end) const {
+  const MemoryView<DataT, MemT> operator()(size_t idx_start, size_t idx_end) const {
     return slice(idx_start, idx_end);
   }
 
@@ -119,17 +114,14 @@ protected:
   size_t m_size = 0;
 };
 
-template <typename DataT, typename MemT = RAM>
-using MemView = MemoryView<DataT, MemT>;
+template <typename DataT, typename MemT = RAM> using MemView = MemoryView<DataT, MemT>;
 
-template <typename DataT, typename MemT = RAM>
-class Memory : public MemoryView<DataT, MemT> {
+template <typename DataT, typename MemT = RAM> class Memory : public MemoryView<DataT, MemT> {
 public:
   using Base = MemoryView<DataT, MemT>;
 
   Memory();
   Memory(size_t N);
-  // Copy Constructor
   Memory(const MemoryView<DataT, MemT> &o);
   Memory(const Memory<DataT, MemT> &o);
 
@@ -154,12 +146,9 @@ public:
     return operator=(c);
   }
 
-  // Copy for assignment of different MemT
-  template <typename MemT2>
-  Memory<DataT, MemT> &operator=(const MemoryView<DataT, MemT2> &o);
+  template <typename MemT2> Memory<DataT, MemT> &operator=(const MemoryView<DataT, MemT2> &o);
 
-  template <typename MemT2>
-  inline Memory<DataT, MemT> &operator=(const Memory<DataT, MemT2> &o) {
+  template <typename MemT2> inline Memory<DataT, MemT> &operator=(const Memory<DataT, MemT2> &o) {
     const MemoryView<DataT, MemT2> &c = o;
     return operator=(c);
   }
@@ -171,15 +160,11 @@ protected:
 
 template <typename DataT, typename MemT = RAM> using Mem = Memory<DataT, MemT>;
 
-// RAM specific
-
-// RAM Type
 struct RAM {
 
   template <typename DataT> static DataT *alloc(size_t N);
 
-  template <typename DataT>
-  static DataT *realloc(DataT *mem, size_t Nold, size_t Nnew);
+  template <typename DataT> static DataT *realloc(DataT *mem, size_t Nold, size_t Nnew);
 
   template <typename DataT> static void free(DataT *mem, size_t N);
 };
@@ -193,13 +178,11 @@ void copy(const MemoryView<DataT, RAM> &from, MemoryView<DataT, RAM> &to) {
   std::memcpy(to.raw(), from.raw(), sizeof(DataT) * from.size());
 }
 
-template <typename DataT>
-void copy(const DataT &from, MemoryView<DataT, RAM> &to) {
+template <typename DataT> void copy(const DataT &from, MemoryView<DataT, RAM> &to) {
   std::memcpy(to.raw(), &from, sizeof(DataT));
 }
 
-template <typename DataT>
-void copy(const MemoryView<DataT, RAM> &from, DataT &to) {
+template <typename DataT> void copy(const MemoryView<DataT, RAM> &from, DataT &to) {
   std::memcpy(&to, from.raw(), sizeof(DataT));
 }
 
@@ -235,25 +218,20 @@ void copy(const MemoryView<DataT, RAM> &from, DataT &to) {
 //     return MemoryView<DataT, MemT>(m_mem + idx_start, idx_end - idx_start);
 // }
 
-// -- IMPLEMENTATION --
-
 namespace rmagine {
 
 //// MEMORY VIEW
 template <typename DataT, typename MemT>
-MemoryView<DataT, MemT>::MemoryView(DataT *mem, size_t N)
-    : m_mem(mem), m_size(N) {
+MemoryView<DataT, MemT>::MemoryView(DataT *mem, size_t N) : m_mem(mem), m_size(N) {
   // std::cout << "[MemoryView::MemoryView(DataT*, size_t)]" << std::endl;
 }
 
-template <typename DataT, typename MemT>
-MemoryView<DataT, MemT>::~MemoryView() {
+template <typename DataT, typename MemT> MemoryView<DataT, MemT>::~MemoryView() {
   // Do nothing on destruction
 }
 
 template <typename DataT, typename MemT>
-MemoryView<DataT, MemT> &
-MemoryView<DataT, MemT>::operator=(const MemoryView<DataT, MemT> &o) {
+MemoryView<DataT, MemT> &MemoryView<DataT, MemT>::operator=(const MemoryView<DataT, MemT> &o) {
 // std::cout << "[MemoryView::operator=(MemoryView)]" << std::endl;
 #if !defined(NDEBUG)
   if (o.size() != this->size()) {
@@ -266,8 +244,7 @@ MemoryView<DataT, MemT>::operator=(const MemoryView<DataT, MemT> &o) {
 
 template <typename DataT, typename MemT>
 template <typename MemT2>
-MemoryView<DataT, MemT> &
-MemoryView<DataT, MemT>::operator=(const MemoryView<DataT, MemT2> &o) {
+MemoryView<DataT, MemT> &MemoryView<DataT, MemT>::operator=(const MemoryView<DataT, MemT2> &o) {
 #if !defined(NDEBUG)
   if (o.size() != this->size()) {
     throw std::runtime_error("MemoryView MemT2 assignment of different sizes");
@@ -277,51 +254,36 @@ MemoryView<DataT, MemT>::operator=(const MemoryView<DataT, MemT2> &o) {
   return *this;
 }
 
-template <typename DataT, typename MemT> DataT *MemoryView<DataT, MemT>::raw() {
-  return m_mem;
-}
+template <typename DataT, typename MemT> DataT *MemoryView<DataT, MemT>::raw() { return m_mem; }
 
-template <typename DataT, typename MemT>
-const DataT *MemoryView<DataT, MemT>::raw() const {
+template <typename DataT, typename MemT> const DataT *MemoryView<DataT, MemT>::raw() const {
   return m_mem;
 }
 
 /// MEMORY
-template <typename DataT, typename MemT>
-Memory<DataT, MemT>::Memory() : Base(nullptr, 0) {
-  // std::cout << "[Memory::Memory()]" << std::endl;
-}
+template <typename DataT, typename MemT> Memory<DataT, MemT>::Memory() : Base(nullptr, 0) {}
 
 template <typename DataT, typename MemT>
-Memory<DataT, MemT>::Memory(size_t N)
-    : Base(MemT::template alloc<DataT>(N), N) {
-  // std::cout << "[Memory::Memory(size_t)]" << std::endl;
-}
+Memory<DataT, MemT>::Memory(size_t N) : Base(MemT::template alloc<DataT>(N), N) {}
 
 template <typename DataT, typename MemT>
-Memory<DataT, MemT>::Memory(const MemoryView<DataT, MemT> &o)
-    : Memory(o.size()) {
+Memory<DataT, MemT>::Memory(const MemoryView<DataT, MemT> &o) : Memory(o.size()) {
   copy(o, *this);
 }
 
 template <typename DataT, typename MemT>
 Memory<DataT, MemT>::Memory(const Memory<DataT, MemT> &o) : Memory(o.size()) {
-  // std::cout << "[Memory] Copy" << std::endl;
   copy(o, *this);
 }
 
 template <typename DataT, typename MemT>
 template <typename MemT2>
-Memory<DataT, MemT>::Memory(const MemoryView<DataT, MemT2> &o)
-    : Memory(o.size()) {
+Memory<DataT, MemT>::Memory(const MemoryView<DataT, MemT2> &o) : Memory(o.size()) {
   copy(o, *this);
 }
 
 template <typename DataT, typename MemT>
-Memory<DataT, MemT>::Memory(Memory<DataT, MemT> &&o) noexcept
-    : Base(o.m_mem, o.m_size) {
-  // std::cout << "[Memory] Move" << std::endl;
-  // move
+Memory<DataT, MemT>::Memory(Memory<DataT, MemT> &&o) noexcept : Base(o.m_mem, o.m_size) {
   o.m_mem = nullptr;
   o.m_size = 0;
 }
@@ -331,21 +293,17 @@ template <typename DataT, typename MemT> Memory<DataT, MemT>::~Memory() {
   MemT::free(m_mem, m_size);
 }
 
-template <typename DataT, typename MemT>
-void Memory<DataT, MemT>::resize(size_t N) {
+template <typename DataT, typename MemT> void Memory<DataT, MemT>::resize(size_t N) {
   if (m_mem != nullptr) {
-    // initialized -> resize
     m_mem = MemT::realloc(m_mem, m_size, N);
   } else {
-    // not initialized -> make new buffer of size N
     m_mem = MemT::template alloc<DataT>(N);
   }
   m_size = N;
 }
 
 template <typename DataT, typename MemT>
-Memory<DataT, MemT> &
-Memory<DataT, MemT>::operator=(const MemoryView<DataT, MemT> &o) {
+Memory<DataT, MemT> &Memory<DataT, MemT>::operator=(const MemoryView<DataT, MemT> &o) {
   // std::cout << "[Memory::operator=(MemoryView)]" << std::endl;
   if (o.size() != this->size()) {
     this->resize(o.size());
@@ -356,8 +314,7 @@ Memory<DataT, MemT>::operator=(const MemoryView<DataT, MemT> &o) {
 
 template <typename DataT, typename MemT>
 template <typename MemT2>
-Memory<DataT, MemT> &
-Memory<DataT, MemT>::operator=(const MemoryView<DataT, MemT2> &o) {
+Memory<DataT, MemT> &Memory<DataT, MemT>::operator=(const MemoryView<DataT, MemT2> &o) {
   if (o.size() != this->size()) {
     this->resize(o.size());
   }
@@ -378,17 +335,14 @@ template <typename DataT> DataT *RAM::alloc(size_t N) {
   return ret;
 }
 
-template <typename DataT>
-DataT *RAM::realloc(DataT *mem, size_t Nold, size_t Nnew) {
+template <typename DataT> DataT *RAM::realloc(DataT *mem, size_t Nold, size_t Nnew) {
   DataT *ret = static_cast<DataT *>(::realloc(mem, Nnew * sizeof(DataT)));
 
   if constexpr (!std::is_trivially_constructible<DataT>::value) {
-    // construct new elements
     size_t id_b = Nold;
     size_t id_e = Nnew;
 
     if (ret != mem) {
-      // beginnings differ: recall all constructors
       id_b = 0;
     }
 
@@ -410,7 +364,6 @@ template <typename DataT> void RAM::free(DataT *mem, size_t N) {
   }
 
   if (N > 0) {
-    // std::cout << "Free " << mem << std::endl;
     ::free(mem);
   }
 }

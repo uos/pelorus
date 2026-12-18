@@ -22,7 +22,6 @@ const DOWNSAMPLE: &str = concat!(
     include_str!("radix.wgsl")
 );
 const WORKGROUP: u32 = 64;
-// Pairs per workgroup of the radix sort, see downsample.wgsl.
 const TILE: u32 = 1024;
 
 /// Header words of the photometric parameter block, see
@@ -463,7 +462,6 @@ impl Preprocessing {
             )
         };
         let groups_of_pass: Vec<_> = (0..4).map(group).collect();
-        // The keys write the first buffer, as `sort_out` of an odd pass.
         let keys = group(1);
         let k = &self.downsample;
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -472,7 +470,6 @@ impl Preprocessing {
             pass.set_bind_group(0, &keys, &[]);
             pass.set_pipeline(&k.keys);
             pass.dispatch_workgroups(groups, 1, 1);
-            // The sort by voxel.
             for group in &groups_of_pass {
                 pass.set_bind_group(0, group, &[]);
                 for (pipeline, count) in k.radix.iter().zip([tiles, 1, tiles]) {
@@ -785,7 +782,6 @@ fn evaluate(@builtin(global_invocation_id) id: vec3<u32>) {{
             parameters.offset_lut.clear();
             parameters.window = [5, 1];
             assert_photometric_matches(&mut gpu, &synthetic_scan(512), &parameters).await;
-            // Buffers shrink back to a smaller scan.
             let parameters = photometric_parameters(false);
             assert_photometric_matches(&mut gpu, &synthetic_scan(200), &parameters).await;
             let organized = photometric_parameters(true);
@@ -807,7 +803,6 @@ fn evaluate(@builtin(global_invocation_id) id: vec3<u32>) {{
         });
     }
 
-    /// The CPU downsampling of pelorus_sync without its sort by time.
     fn cpu_downsample(points: &[PointXYZIT], point_skip: usize, voxel: f32) -> Vec<PointXYZIT> {
         pelorus_sync::downsample_points(points, point_skip, voxel, false)
     }
@@ -835,7 +830,6 @@ fn evaluate(@builtin(global_invocation_id) id: vec3<u32>) {{
         ]
     }
 
-    /// 4096 voxels of 16 jittered points each, voxels interleaved in time.
     fn dense_cloud() -> Vec<PointXYZIT> {
         let voxels = 4096usize;
         let per_voxel = 16usize;
@@ -863,7 +857,6 @@ fn evaluate(@builtin(global_invocation_id) id: vec3<u32>) {{
         points
     }
 
-    /// A cloud without point times, as from a lidar without them.
     fn untimed(points: &[PointXYZIT]) -> Vec<PointXYZIT> {
         points
             .iter()
@@ -893,7 +886,6 @@ fn evaluate(@builtin(global_invocation_id) id: vec3<u32>) {{
             .collect()
     }
 
-    /// The voxel of `p` as the downsampling keys it.
     fn voxel_of(p: &PointXYZIT, voxel: f32) -> [i32; 3] {
         let inverse = 1.0 / voxel;
         [p.x, p.y, p.z].map(|v| (v * inverse).floor() as i32)

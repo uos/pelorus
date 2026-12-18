@@ -1,3 +1,5 @@
+//! Local distribution maps. See [Pelorus](https://arxiv.org/abs/2611.22850).
+
 #![cfg_attr(not(feature = "std"), no_std)]
 
 #[cfg(all(feature = "os-rng-seed", target_arch = "wasm32", target_os = "unknown"))]
@@ -149,17 +151,7 @@ impl VoxelDistribution {
         }
     }
 
-    /// Creates a VoxelDistribution from a slice of 3D points.
-    ///
-    /// This function calculates the mean and covariance of the provided points
-    /// to create a statistical representation of their distribution.
-    ///
-    /// # Arguments
-    /// * `points` - A slice of `Point3<f32>` to be included in the distribution.
-    ///
-    /// # Returns
-    /// A `VoxelDistribution` representing the provided points. Returns an empty
-    /// distribution if the input slice is empty.
+    /// Mean and covariance of `points`, or an empty distribution for empty input.
     pub fn from_points(points: &[(Point3<f32>, i32)], current_scan_number: usize) -> Self {
         let point_count = points.len();
 
@@ -258,7 +250,6 @@ impl VoxelDistribution {
         let maturity_decay = (self.point_count as f32).ln().max(1.0);
         let effective_sensitivity = sensitivity / maturity_decay;
 
-        // A large distance results in a weight close to 0.
         let alpha = (-mahalanobis_sq / (2.0 * effective_sensitivity)).exp();
 
         if alpha < 1e-5 {
@@ -405,15 +396,8 @@ impl Iterator for EncompassingVoxelIter {
     }
 }
 
-/// Creates an iterator that yields all the smaller voxels that constitute
-/// a larger voxel defined by a scaling `factor`.
-///
-/// # Arguments
-/// * `grid_key` - The coordinate of any small voxel within the desired larger block.
-/// * `factor` - The scaling factor (e.g., 2 for a 2x2x2 block).
-///
-/// # Returns
-/// An `EncompassingVoxelIter` that iterates over the `factor`^3 voxels.
+/// Iterates over the `factor^3` voxels of the block containing `grid_key`.
+/// Panics if `factor` is not positive.
 pub fn encompassing_voxel_iter(grid_key: (i32, i32, i32), factor: i32) -> EncompassingVoxelIter {
     assert!(factor > 0, "Factor must be positive.");
 
@@ -576,7 +560,7 @@ impl IVoxHashMap {
             .filter(|image| image.is_observed() && image.cell() == *cell)
     }
 
-    /// Whether the map holds a voxel at the level intensity images live at.
+    /// True if the image level contains this voxel.
     pub fn holds_image_voxel(&self, cell: [i32; 3]) -> bool {
         match &self.multiresolution {
             Some(map) => map.holds_image_cell(&cell),
@@ -587,7 +571,7 @@ impl IVoxHashMap {
         }
     }
 
-    /// What the selection sees of the image of a voxel at the image level.
+    /// Image geometry and texture for a voxel.
     pub fn intensity_view(&self, cell: [i32; 3]) -> Option<ImageView> {
         self.observed_image(&cell)
             .map(intensity::IntensityImage::view)
@@ -788,38 +772,6 @@ impl IVoxHashMap {
         sort_unstable_by_key(&mut keyed_points, |(_, key)| *key, execution_mode);
         let mut adaptive_nanos = sort_started.elapsed().as_nanos() as pelorus_core::Real;
 
-        // TODO chunk by seems extremely fast on M3 Pro
-        // #[cfg(feature = "parallel")]
-        // {
-        // if keyed_points.len() > PAR_SORT_BOUNDARY {
-
-        // use rayon::{iter::ParallelIterator, slice::ParallelSlice};
-        // keyed_points
-        //     .par_chunk_by(|a, b| a.0 == b.0)
-        //     .map(|group_slice| {
-        //         let dist = VoxelDistribution::from_points(group_slice, current_scan_number);
-        //         let grid = self.pos2grid(&PointXYZ {
-        //             x: dist.mean.x,
-        //             y: dist.mean.y,
-        //             z: dist.mean.z,
-        //         });
-        //         let voxel_key = Self::hash_grid(&grid);
-        //         (dist, voxel_key)
-        //     })
-        //     .collect::<Vec<_>>()
-        //     .into_iter()
-        //     .for_each(|(dist, voxel_key)| {
-        //         self.livodish.add(dist, voxel_key, self.scan_number);
-        //     });
-        // } else {
-        //     keyed_points
-        //         .chunk_by(|a, b| a.0 == b.0)
-        //         .map(|group_slice| find_medoid_in_slice(group_slice))
-        //         .collect()
-        // }
-        // }
-        // #[cfg(not(feature = "parallel"))]
-        // {
         keyed_points
             .chunk_by(|a, b| a.1 == b.1)
             .for_each(|group_slice| {
@@ -839,9 +791,7 @@ impl IVoxHashMap {
                     images.evicted(index);
                 }
             });
-        // }
 
-        // Re-arranges the map to be ready for new inserts.
         let build_started = pelorus_core::Instant::now();
         self.livodish.build(self.scan_number, execution_mode);
         adaptive_nanos += build_started.elapsed().as_nanos() as pelorus_core::Real;
@@ -988,11 +938,8 @@ impl IVoxHashMap {
         let two_sqrt_neg_a_div_3 = 2.0 * (-a_cub / 3.0).sqrt();
         let p_div_3 = p / 3.0;
 
-        // Root 1
         let e1 = two_sqrt_neg_a_div_3 * cosf(angle / 3.0) - p_div_3;
-        // Root 2
         let e2 = two_sqrt_neg_a_div_3 * cosf((angle + 2.0 * core::f32::consts::PI) / 3.0) - p_div_3;
-        // Root 3
         let e3 = two_sqrt_neg_a_div_3 * cosf((angle + 4.0 * core::f32::consts::PI) / 3.0) - p_div_3;
 
         Vector3::new(e1, e2, e3)
@@ -1304,18 +1251,9 @@ impl IVoxHashMap {
         self.livodish.get_distributions_with_lru_scores()
     }
 
-    /// All distributions tagged with the multiresolution level they live at
-    /// (0 = finest, 3 = coarsest) and a relevance score in `[0, 1]`. The
-    /// score ranks each cell by recency *within its level*
-    /// (see [`rank_scores_by_recency`]) rather than a raw age-based decay:
-    /// a lidar scan does not revisit every voxel every tick, so a raw
-    /// `1/(1+age)` decay would make almost the entire map read as
-    /// "irrelevant" within one or two scans. Ranking spreads scores evenly
-    /// across `[0, 1]` regardless of scan cadence, matching how
-    /// [`Self::get_distributions_with_lru_scores`]'s rank-based score
-    /// behaves for the flat map. Unlike [`Self::get_distributions`], this
-    /// does not collapse the pyramid to a single layer. The flat (non
-    /// multiresolution) map reports level 0 for everything.
+    /// All pyramid distributions with levels (0 finest, 3 coarsest) and recency
+    /// scores in `[0, 1]`, ranked within each level by [`rank_scores_by_recency`].
+    /// Flat maps report level 0.
     #[must_use]
     pub fn get_distributions_with_levels(&self) -> Vec<(localmap::VoxelDistributionLru, u8)> {
         if let Some(map) = &self.multiresolution {
@@ -1444,7 +1382,6 @@ mod intensity_tests {
     use nalgebra::Isometry3;
     use pelorus_core::PointXYZIT;
 
-    /// A floor patch with intensity stripes along x.
     fn floor(offset: f32) -> Vec<PointXYZIT> {
         let mut points = Vec::new();
         for i in 0..80 {
@@ -1534,14 +1471,12 @@ mod intensity_tests {
     #[test]
     fn sampling_follows_texture_along_the_weak_directions() {
         for map in maps() {
-            // A floor leaves x and y unconstrained, and the stripes texture x.
             let samples = map.sample_intensity(&floor(0.002), &Isometry3::identity());
             assert!(samples.len() > 100);
             assert!(samples.iter().all(|s| s.intensity >= 0.0));
         }
     }
 
-    /// A 10 x 10 patch of a wall inside the voxel at `origin`.
     fn patch(origin: [f32; 3]) -> Vec<PointXYZIT> {
         (0..100)
             .map(|k| PointXYZIT {

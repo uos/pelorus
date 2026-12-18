@@ -1,13 +1,13 @@
 # Configuration
 
-Pelorus is configured with a single [Ratslang](https://ratslang.steado.tech/docs/) file. The binary ships the complete default configuration, so a file of your own only has to carry what differs from it.
+Configure Pelorus with a [Ratslang](https://ratslang.steado.tech/docs/) file. The binary includes all defaults, so your file only needs overrides.
 
 ```mermaid
 flowchart LR
     A["built-in defaults<br/>pelorus_core/default.rl"] --> B["your pelorus.rl<br/>-c / --config-path"] --> C["-o KEY=VALUE<br/>on the command line"] --> D["effective configuration"]
 ```
 
-Each stage wins over the one to its left. Anything you leave out keeps its default, so most configuration files are short.
+Later layers override earlier ones. Omitted values keep their defaults.
 
 ## Generating a file
 
@@ -40,7 +40,7 @@ pelorus offline my_bag -c pelorus.rl \
   -o output.odometry_rate=ImuAndLidar
 ```
 
-Overrides are applied after the file, so they win over both the file and the defaults. This is the right way to sweep a parameter without editing the file between runs.
+Command-line overrides take precedence over the file and defaults.
 
 ## Writing values
 

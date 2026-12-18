@@ -139,7 +139,6 @@ fn fnv1a(values: impl Iterator<Item = u64>) -> u64 {
     })
 }
 
-/// One line of a `run` output.
 struct ScanRecord {
     line: String,
     position: [f64; 3],

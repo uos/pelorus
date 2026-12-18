@@ -9,47 +9,48 @@ layout(std430, set = 0, binding = 7) writeonly buffer RunEnds { uint run_ends[];
 layout(std430, set = 0, binding = 15) buffer StartFlags { uint start_flags[]; };
 layout(std430, set = 0, binding = 16) readonly buffer StartOffsets { uint start_offsets[]; };
 layout(std430, set = 0, binding = 10) buffer Counters {
-    uint unique_count;
-    uint add_cursor;
-    uint lru_cursor;
+  uint unique_count;
+  uint add_cursor;
+  uint lru_cursor;
 };
 
 void main() {
-    uint i = gl_GlobalInvocationID.x;
-    if (i >= pc.n) return;
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.n)
+    return;
 
-    int key = int(uint(sorted_keys[i]) ^ 0x80000000u); // Convert back from unsigned-order
+  int key = int(uint(sorted_keys[i]) ^ 0x80000000u); // Convert back from unsigned-order
 
-    bool is_start = (i == 0) || (int(uint(sorted_keys[i - 1]) ^ 0x80000000u) != key);
+  bool is_start = (i == 0) || (int(uint(sorted_keys[i - 1]) ^ 0x80000000u) != key);
 
-    if (pc.j == 0u) {
-        start_flags[i] = (is_start && key != EMPTY_KEY) ? 1u : 0u;
-        return;
+  if (pc.j == 0u) {
+    start_flags[i] = (is_start && key != EMPTY_KEY) ? 1u : 0u;
+    return;
+  }
+
+  if (pc.j == 1u) {
+    if (i == pc.n - 1u) {
+      unique_count = start_offsets[i] + start_flags[i];
+    }
+    if (!is_start || key == EMPTY_KEY) {
+      return;
     }
 
-    if (pc.j == 1u) {
-        if (i == pc.n - 1u) {
-            unique_count = start_offsets[i] + start_flags[i];
-        }
-        if (!is_start || key == EMPTY_KEY) {
-            return;
-        }
-
-        uint left = i;
-        uint right = pc.n;
-        while (left < right) {
-            uint mid = left + (right - left) / 2;
-            if (int(uint(sorted_keys[mid]) ^ 0x80000000u) <= key) {
-                left = mid + 1;
-            } else {
-                right = mid;
-            }
-        }
-        uint end = left;
-
-        uint idx = start_offsets[i];
-        run_starts[idx] = i;
-        run_ends[idx] = end;
-        unique_keys[idx] = key;
+    uint left = i;
+    uint right = pc.n;
+    while (left < right) {
+      uint mid = left + (right - left) / 2;
+      if (int(uint(sorted_keys[mid]) ^ 0x80000000u) <= key) {
+        left = mid + 1;
+      } else {
+        right = mid;
+      }
     }
+    uint end = left;
+
+    uint idx = start_offsets[i];
+    run_starts[idx] = i;
+    run_ends[idx] = end;
+    unique_keys[idx] = key;
+  }
 }

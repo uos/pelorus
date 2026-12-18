@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-
 import os
 import struct
 import sys
@@ -48,9 +46,13 @@ def read_records(path):
 
 def main():
     print("Version:", pelorus.__version__)
-    examples_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "pelorus_c", "examples"))
+    examples_dir = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "..", "pelorus_c", "examples")
+    )
     config_path = os.path.join(examples_dir, "no-accum.rl")
-    dataset_path = sys.argv[1] if len(sys.argv) >= 2 else os.path.join(examples_dir, "synthetic_dataset.bin")
+    dataset_path = (
+        sys.argv[1] if len(sys.argv) >= 2 else os.path.join(examples_dir, "synthetic_dataset.bin")
+    )
     lio = pelorus.Handle(config_path=config_path, device_specific_pointcloud2=False)
 
     completion = threading.Condition()
@@ -127,9 +129,7 @@ def main():
     pos = matched_odom["position"]
     lv = matched_odom["linear_velocity"]
     print(f"Callback invoked! Odometry #1 received (scan_id={matched_odom['scan_id']})")
-    print(
-        f"  Timestamp: {matched_odom['timestamp_sec']}.{matched_odom['timestamp_nanosec']:09d}"
-    )
+    print(f"  Timestamp: {matched_odom['timestamp_sec']}.{matched_odom['timestamp_nanosec']:09d}")
     print(f"  Position: [{pos[0]:.6f}, {pos[1]:.6f}, {pos[2]:.6f}]")
     print(f"  Linear velocity: [{lv[0]:.6f}, {lv[1]:.6f}, {lv[2]:.6f}]")
     print(f"  Point cloud: {len(pts)} points")
@@ -137,15 +137,9 @@ def main():
     for i in range(limit):
         p = pts[i]
         if DUMP_ALL:
-            print(
-                "    Point %d: [%.6g, %.6g, %.6g] I=%.6g"
-                % (i, p[0], p[1], p[2], p[3])
-            )
+            print("    Point %d: [%.6g, %.6g, %.6g] I=%.6g" % (i, p[0], p[1], p[2], p[3]))
         else:
-            print(
-                "    Point %d: [%.2f, %.2f, %.2f] I=%.1f"
-                % (i, p[0], p[1], p[2], p[3])
-            )
+            print("    Point %d: [%.2f, %.2f, %.2f] I=%.1f" % (i, p[0], p[1], p[2], p[3]))
     print()
     print("Matched odom:")
     print(matched_odom)

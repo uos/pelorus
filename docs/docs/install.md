@@ -165,11 +165,17 @@ If the only device is `llvmpipe` with `PHYSICAL_DEVICE_TYPE_CPU`, Vulkan is runn
 
 ### Building from source
 
-Building the GPU features needs the CUDA toolkit for `cuda` and the Vulkan headers and shader compiler for `vulkan`:
+Building `cuda` needs the CUDA toolkit. Building `vulkan` needs Vulkan headers and a shader compiler:
 
 ```sh
 sudo apt install build-essential pkg-config libshaderc-dev libvulkan-dev
 ```
+
+### ROCm
+
+ROCm runs on supported AMD GPUs on Linux. It is built from source and needs an
+installed ROCm runtime. The prebuilt Linux packages and wheels include CUDA and
+Vulkan, not ROCm. The Cargo `gpu` feature also enables only CUDA and Vulkan.
 
 The `rocm` feature builds the ROCm backend for AMD GPUs. It needs the HIP
 compiler and runtime, hipCUB and rocPRIM of ROCm 7.2.4 or later. Install
@@ -201,7 +207,7 @@ Don't use the ROCm 7.1 packages in the Ubuntu 26.04 archive (`hipcc`,
 `libamdhip64-dev` and the rest). Their HIP runtime leaks host memory and HSA
 signals in long-running processes, so Pelorus on ROCm grows by a few megabytes
 per second. If they are installed, remove them. Their `libamdhip64.so.7` has
-the same name as the one of the AMD packages and can be loaded in its place.
+the same filename as AMD's runtime and may be loaded instead.
 
 Without root, install AMD's self-contained tarball into any directory instead,
 and point the build and the runtime at it:
@@ -226,5 +232,19 @@ Check that ROCm sees the GPU:
 ```
 
 A binary built with `rocm` links the HIP runtime, so it only starts where ROCm
-is installed. Select the backend with `parallelism.backend = ROCm`. `Auto`
-prefers Vulkan on AMD GPUs and takes ROCm only when Vulkan is not available.
+is installed. Build the CLI and select ROCm explicitly:
+
+```sh
+cargo build --release --bin pelorus --features rocm
+target/release/pelorus offline path/to/recording.mcap -c pelorus.rl \
+  -o parallelism.backend=ROCm
+```
+
+Or set `parallelism.backend = ROCm` in the configuration file. `Auto` prefers
+Vulkan on AMD GPUs when both are available. An unavailable named backend is an
+error rather than a CPU fallback.
+
+For other interfaces, use `--features rocm` with Cargo or Maturin,
+`-DPELORUS_FEATURE_ROCM=ON` for the C/C++ library and GLIM plugin, or
+`-DPELORUS_ROCM=ON` for the ROS 2 node. These builds use the same ROCm installation
+and `parallelism.backend` setting.

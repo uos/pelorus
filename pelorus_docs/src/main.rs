@@ -151,7 +151,6 @@ fn orphan_pages(docs_dir: &Path, targets: &[(PathBuf, String)]) -> Result<Vec<Pa
     let reference = docs_dir.join("configuration/reference");
     let entries = match std::fs::read_dir(&reference) {
         Ok(entries) => entries,
-        // Nothing generated yet, so nothing can be orphaned.
         Err(_) => return Ok(Vec::new()),
     };
 

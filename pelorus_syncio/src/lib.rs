@@ -172,7 +172,6 @@ pub fn laser_scan_cloud(
     Ok(cloud)
 }
 
-/// The header of a laser scan for its cloud.
 #[cfg(any(feature = "ros2-client", feature = "r2r", feature = "hiroz"))]
 fn laser_scan_header(sec: i32, nanosec: u32, frame_id: &str) -> ros_pointcloud2::ros::HeaderMsg {
     ros_pointcloud2::ros::HeaderMsg {
@@ -182,8 +181,6 @@ fn laser_scan_header(sec: i32, nanosec: u32, frame_id: &str) -> ros_pointcloud2:
     }
 }
 
-/// The lidar input of the ros2-client backend: a cloud, or a laser scan that
-/// arrives already turned into one.
 #[cfg(feature = "ros2-client")]
 enum Ros2CloudSubscriber {
     Cloud(ros2_client::Subscription<PointCloud2>),
@@ -219,8 +216,6 @@ impl Ros2CloudSubscriber {
 type HirozSub<T> =
     <hiroz::pubsub::ZSubBuilder<T, hiroz::msg::NativeCdrSerdes<T>> as hiroz::Builder>::Output;
 
-/// The lidar input of the hiroz backend: a cloud, or a laser scan that arrives
-/// already turned into one.
 #[cfg(feature = "hiroz")]
 enum HirozCloudSubscriber {
     Cloud(HirozSub<PointCloud2>),
@@ -389,7 +384,6 @@ pub use pelorus_sync::ImuInitCallback;
 mod laser_scan_tests {
     use super::*;
 
-    /// The scan fields as every backend's message type has them.
     struct LaserScanFields {
         angle_min: f32,
         angle_increment: f32,
@@ -468,7 +462,7 @@ mod startup_tf_tests {
         assert!(gate.resolve(None, None));
     }
 }
-/// How long a replayed scan waits for its sensor TF before it is dropped.
+/// Sensor TF timeout for replayed scans.
 #[cfg(any(
     feature = "ros2-client",
     feature = "mt_pubsub",
@@ -578,8 +572,6 @@ const MINOT_IMU_INIT_TICK: &str = "imu_init_tick";
 #[cfg(feature = "rat")]
 const MINOT_LIO_START_TICK: &str = "lio_start_tick";
 
-/// The Minot bootstrap tick an IMU message triggers: the next initialization
-/// message while the window collects, and the start of the LIO once it closes.
 #[cfg(feature = "rat")]
 fn minot_init_tick(progress: pelorus_sync::ImuInitProgress) -> Option<&'static str> {
     match progress {
@@ -652,7 +644,7 @@ pub struct State {
     #[cfg(feature = "rerun")]
     pub rec: Option<Arc<rerun::RecordingStream>>,
 
-    /// Which clouds the odometry takes, shared by every cloud and IMU ingress.
+    /// Scan admission shared by cloud and IMU ingress.
     /// It has its own lock because the IMU initialization it runs locks the map.
     pub admission: Arc<Mutex<ScanAdmission>>,
 }
@@ -702,7 +694,6 @@ impl State {
     }
 }
 
-/// Subscribe to the configured cloud topic in its configured encoding.
 #[cfg(feature = "mt_pubsub")]
 async fn mt_cloud_subscriber(
     node: &Node,
@@ -767,7 +758,6 @@ async fn next_mt_cloud(
     }
 }
 
-/// The header and preprocessing source of a received mt_pubsub cloud.
 #[cfg(feature = "mt_pubsub")]
 fn mt_cloud_source(
     msg: IncomingMtPointCloud,
@@ -839,7 +829,6 @@ fn mt_odom_to_sync(msg: Odometry, frame_to_imu: nalgebra::Matrix3<f64>) -> pelor
     }
 }
 
-/// The odometry-to-IMU rotation of a wheel-odometry message.
 #[cfg(feature = "mt_pubsub")]
 fn wheel_to_imu_rotation(params: &SyncParameters) -> nalgebra::Matrix3<f64> {
     let ext = nalgebra::Isometry3::from_parts(
@@ -1011,7 +1000,6 @@ fn cloud_callback(
                         .unwrap_or(nalgebra::geometry::Isometry3::identity())
                 };
 
-                // dbg!(imu_tf);
                 (imu_tf, sensor_tf)
             }
         };
@@ -1197,7 +1185,6 @@ impl ReplayInputs {
         self.close_when_complete(&mut state);
     }
 
-    /// Minot replayed `clouds` clouds and `imus` IMU samples in total.
     fn expect(&self, clouds: u64, imus: u64) {
         let mut state = self.state.lock().unwrap();
         // Without IMU ingress nobody counts IMU samples, and none are needed.
@@ -1456,7 +1443,6 @@ fn split_namespace_topic(input: &str) -> (String, String) {
     let parts: Vec<&str> = input.split('/').collect();
 
     if parts.is_empty() {
-        // Handle empty string case
         (String::from(""), String::from(""))
     } else {
         let last_part = parts.last().unwrap(); // Safe because we checked is_empty()
@@ -1651,7 +1637,6 @@ impl SyncNode {
             }
         };
 
-        // A laser scan arrives already turned into a cloud.
         #[cfg(feature = "r2r")]
         let cloud_subscriber: futures_lite::stream::Boxed<PointCloud2> = if laser_scan {
             node.subscribe::<r2r::sensor_msgs::msg::LaserScan>(
@@ -1909,7 +1894,6 @@ impl SyncNode {
                 }
             });
         }
-        // let state_clone = state.clone();
 
         #[cfg(feature = "mt_pubsub")]
         {
@@ -1923,14 +1907,6 @@ impl SyncNode {
                         else {
                             break;
                         };
-                        // #[cfg(not(feature = "no-imu-sync"))]
-                        // {
-                        //     let b = lidar_imu_init_buffer.lock().unwrap();
-                        //     if b.is_some() {
-                        //         continue;
-                        //     }
-                        // }
-                        // debug!("received cloud");
                         let imu_tf_frame_lidar_inner =
                             imu_tf_frame_lidar_inner.clone().lock().unwrap().clone();
 
@@ -2044,7 +2020,6 @@ impl SyncNode {
                 .map_err(|e| anyhow!("Failed to create Hiroz IMU subscriber: {e}"))?
         };
 
-        // do not publish filtered imu if no topic is provided
         #[cfg(feature = "ros2-client")]
         let imu_filtered_publisher = if node_params.imu_filtered_topic.is_empty() {
             None
@@ -2110,7 +2085,6 @@ impl SyncNode {
                         std::thread::sleep(std::time::Duration::from_millis(1));
                     }
                     Ok(Some((msg, _msg_info))) => {
-                        // debug!("received imu message");
                         imu_tf_frame_lidar_inner
                             .clone()
                             .lock()
@@ -2170,7 +2144,6 @@ impl SyncNode {
             let imu_replay_inputs = Arc::clone(&replay_inputs);
             std::thread::spawn(move || {
                 while let Some(msg) = imu_sub_rt.block_on(imu_sub.next()) {
-                    // debug!("received imu");
                     let sync = {
                         let state = state_clone.lock().unwrap();
                         imu_tf_frame_lidar_inner
@@ -2347,7 +2320,6 @@ impl Drop for SyncNode {
     }
 }
 
-// only used with r2r
 #[cfg(any(feature = "r2r", feature = "hiroz"))]
 fn odom_to_sync(msg: Odometry) -> OdomMsg {
     OdomMsg {

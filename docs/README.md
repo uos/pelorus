@@ -2,8 +2,7 @@
 
 ## Building
 
-The tasks run zensical through `uvx`, the same version as the CI. Install uv if you
-don't have it already:
+The build uses the CI's Zensical version through `uvx`. Install uv if needed:
 
 ```sh
 curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -16,9 +15,8 @@ mask docs
 mask docs-serve
 ```
 
-Both run `cargo run -p pelorus_docs` first. Running `zensical` on its own skips
-that step and leaves the configuration pages missing or stale, so use the two
-tasks above.
+Both generate the configuration pages with `cargo run -p pelorus_docs` before
+running Zensical.
 
 ## Configuration schema
 

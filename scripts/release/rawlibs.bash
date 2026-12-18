@@ -35,7 +35,7 @@ fi
 set_deb_metadata() {
   local manifest=$1 key=$2 value=$3 tmp
   tmp=$(mktemp)
-  toml set "$manifest" "package.metadata.deb.$key" "$value" >"$tmp"
+  toml set "$manifest" "package.metadata.deb.$key" "$value" > "$tmp"
   mv "$tmp" "$manifest"
 }
 
@@ -59,8 +59,8 @@ set_deb_metadata pelorus_c/deb-dev/Cargo.toml name libpelorus-dev
 set_takeover pelorus_c/deb-dev/Cargo.toml 'libpelorus-%s-dev'
 # shaderc-sys can either bundle shaderc or link the system library. Export
 # that library to static consumers only when Cargo linked it dynamically.
-shaderc_library=$(readelf -d "dist/${ARCH}/libpelorus.so" |
-  sed -nE 's/.*Shared library: \[lib(shaderc[^.]*)\.so[^]]*\].*/\1/p')
+shaderc_library=$(readelf -d "dist/${ARCH}/libpelorus.so" \
+  | sed -nE 's/.*Shared library: \[lib(shaderc[^.]*)\.so[^]]*\].*/\1/p')
 dev_depends="libpelorus ( = ${VERSION} )"
 if [[ -n "$shaderc_library" ]]; then
   dev_depends+=", libshaderc-dev"

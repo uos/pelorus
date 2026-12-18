@@ -1,5 +1,5 @@
 //! Raw-scan intensity projection and brightness normalization.
-//! Image filtering follows COIN-BIEVR's published preprocessing order.
+//! See [COIN-BIEVR](https://icra2026-rigorous-perception.github.io/pdf/pfreundschuh2026.pdf), §II-A.
 use alloc::{vec, vec::Vec};
 use pelorus_core::{PhotometricParameters, PointXYZIT};
 
@@ -358,7 +358,6 @@ mod tests {
             })
             .collect();
         normalize(&mut points, &config()).unwrap();
-        // Reflected neighborhoods are [2,2,0], [2,0,8], and [0,8,8].
         let expected = [
             140.0 * 2.0 / (4.0 / 3.0 + 1.0),
             0.0,

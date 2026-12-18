@@ -11,7 +11,7 @@ unsafe impl Send for Stream {}
 unsafe impl Sync for Stream {}
 
 impl Stream {
-    /// Whether CPU and GPU can access the same physical memory.
+    /// Shared physical memory support for CPU and GPU.
     pub fn has_unified_memory(&self) -> bool {
         self.device.hasUnifiedMemory()
     }

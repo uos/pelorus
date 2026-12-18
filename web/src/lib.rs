@@ -32,14 +32,11 @@ pub use pelorus_wasm;
 const MAX_TRAJECTORY_POINTS: usize = 10_000;
 /// Scans the sensor rate is measured over.
 const RATE_WINDOW: usize = 100;
-/// Processing times the average and maximum are taken over.
 const TIMING_WINDOW: usize = 1000;
-/// A pose change below this does not extend the drawn trajectory.
 const MIN_TRAJECTORY_STEP_M: f64 = 0.01;
 
 /// Background of the page, which the view is drawn on.
 const PAGE_BACKGROUND: Color = Color::Rgb(11, 12, 15);
-/// Text without a colour of its own.
 const PAGE_TEXT: Color = Color::Rgb(200, 202, 207);
 const FONT_FAMILIES: [&str; 5] = [
     "JetBrains Mono",
@@ -109,14 +106,12 @@ struct State {
     quit: bool,
 }
 
-/// What a key press asks the page to do.
 enum PageAction {
     None,
     Quit,
     Restart,
 }
 
-/// The page's callbacks for [`PageAction`].
 struct PageCallbacks {
     on_quit: Option<js_sys::Function>,
     on_restart: Option<js_sys::Function>,
@@ -138,7 +133,6 @@ impl PageCallbacks {
 }
 
 impl State {
-    /// Forget the replay so far. The view keeps its tab and zoom.
     fn reset(&mut self) {
         self.stats = self.initial_stats.clone();
         self.started_ms = now_ms();

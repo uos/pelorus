@@ -102,7 +102,6 @@ pub struct pelorus_imu_bias {
     pub gyro_bias: [f64; 3],
 }
 
-// Status codes used by the C API.
 #[allow(non_camel_case_types)]
 #[repr(i32)]
 pub enum PelorusStatus {
@@ -206,16 +205,10 @@ fn map_error(e: &pelorus::Error) -> i32 {
     }
 }
 
-/// Create a new Pelorus instance with full LIO pipeline
+/// Creates an instance from a `.rl` path, or defaults for NULL. Returns null on error.
 ///
 /// # Safety
 /// This function is safe to call from C, but the returned handle must be freed with `pelorus_destroy`.
-///
-/// # Parameters
-/// - `config_path`: Optional path to a `.rl` configuration file. Pass NULL to use default configuration.
-///
-/// # Returns
-/// Opaque handle to Pelorus instance, or null on error
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pelorus_create(config_path: *const c_char) -> *mut PelorusHandle {
     let config_path_opt = if config_path.is_null() {
@@ -494,12 +487,6 @@ pub unsafe extern "C" fn pelorus_add_points_xyzit_f32(
 
 /// Try to receive odometry from Pelorus (non-blocking)
 ///
-/// This function retrieves the latest odometry estimate including:
-/// - Position and orientation (pose)
-/// - Linear and angular velocity (twist)
-/// - Covariance matrices
-/// - Registered point cloud
-///
 /// # Safety
 /// - `handle` must be a valid pointer returned from `pelorus_create`
 /// - `result` must be a valid pointer to write the result
@@ -561,9 +548,6 @@ pub unsafe extern "C" fn pelorus_try_recv_with_bias(
 }
 
 /// Blocking receive odometry from Pelorus (synchronous)
-///
-/// This function blocks until odometry data is available or an error occurs.
-/// Use this for synchronous processing where you want to wait for each result.
 ///
 /// # Safety
 /// - `handle` must be a valid pointer returned from `pelorus_create`

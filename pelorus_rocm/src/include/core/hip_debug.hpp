@@ -38,10 +38,10 @@
 #include <core/exceptions.hpp>
 #include <hip/hip_runtime.h>
 
-#define RM_HIP_CHECK(call)                                                    \
-  {                                                                            \
-    hipError_t code = call;                                                   \
-    hipAssert(code, __FILE__, __PRETTY_FUNCTION__, __LINE__);                 \
+#define RM_HIP_CHECK(call)                                                                         \
+  {                                                                                                \
+    hipError_t code = call;                                                                        \
+    hipAssert(code, __FILE__, __PRETTY_FUNCTION__, __LINE__);                                      \
   }
 
 void hipAssert(hipError_t code, const char *file, const char *func, int line);

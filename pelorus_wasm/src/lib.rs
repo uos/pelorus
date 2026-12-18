@@ -59,7 +59,6 @@ fn js_error(error: impl core::fmt::Display) -> JsError {
     JsError::new(&format!("{error:#}"))
 }
 
-/// `values` as a fixed-size array, or an error naming `what`.
 fn exact<const N: usize>(values: &[f64], what: &str) -> Result<[f64; N], JsError> {
     values
         .try_into()

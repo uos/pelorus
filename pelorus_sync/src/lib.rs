@@ -1278,7 +1278,6 @@ mod tests {
             sync.queue_preprocessed(finished);
             assert_eq!(sync.pending_scans(), 1);
         }
-        // Clouds the caller leaves are preprocessed by next_synced.
         let mut sync = create();
         sync.defer_preprocessing(true);
         sync.add_pointcloud(cloud(&points));
@@ -1394,7 +1393,6 @@ mod tests {
     #[test]
     fn vulkan_medoid_order_matches_cpu_with_infinite_timestamps() {
         let mut points = dense_downsample_cloud();
-        // dense_downsample_cloud lists one point of every voxel per sample.
         for (i, point) in points.iter_mut().enumerate() {
             match (i % 4096) % 7 {
                 0 => point.timestamp = f32::INFINITY,
@@ -1408,13 +1406,9 @@ mod tests {
         assert_same_bits(&actual, &expected, "Vulkan");
     }
 
-    /// The downsampled cloud of point skip 1 and 1 m voxels, and with
-    /// `sort_full` the whole cloud sorted by time.
     #[cfg(any(feature = "rocm", feature = "vulkan"))]
     type DownsampleAndSort = fn(&[PointXYZIT], bool) -> (Vec<PointXYZIT>, Option<Vec<PointXYZIT>>);
 
-    /// The device sorts the full scan exactly like the CPU, and sorting it
-    /// leaves the medoids unchanged.
     #[cfg(any(feature = "rocm", feature = "vulkan"))]
     fn assert_full_scan_sort_matches_cpu(downsample_and_sort: DownsampleAndSort, backend: &str) {
         // Negative and signed-zero values in every field, repeated timestamps
@@ -1670,7 +1664,6 @@ fn hash(point: &Point3<f32>, voxel_size: f32) -> i32 {
     hash
 }
 
-/// Helper function to find the medoid within a slice of points.
 fn find_medoid_in_slice(points: &[(i32, PointXYZIT)]) -> PointXYZIT {
     if points.len() == 1 {
         return points[0].1;
@@ -2384,15 +2377,12 @@ enum Decoded {
     Filtered,
 }
 
-/// Medoids sorted by time, the full scan sorted by time if the device did
-/// that too, and the phase timings.
 type NativeDownsample = (
     Vec<PointXYZIT>,
     Option<Vec<PointXYZIT>>,
     DownsamplePhaseTimings,
 );
 
-/// The downsampled scan of a device.
 enum DeviceDownsample {
     /// The native backends, which sort by time on the device.
     #[cfg_attr(not(device_backend), expect(dead_code))]
@@ -2637,8 +2627,6 @@ fn filter_projected(
     not(any(feature = "vulkan", feature = "rocm")),
     expect(unused_variables)
 )]
-/// With `sort_full`, the device may also sort the whole scan by time for the
-/// full-scan output.
 fn native_downsample(
     filtered: &[PointXYZIT],
     sync_params: &SyncParameters,
@@ -2686,7 +2674,6 @@ fn native_downsample(
     None
 }
 
-/// The scan of a preprocessing step in flight.
 struct DownsampleInput<'a> {
     sync_params: &'a SyncParameters,
     eval: &'a mut RuntimeEvaluator,
@@ -2698,9 +2685,6 @@ struct DownsampleInput<'a> {
     mode: ExecutionMode,
 }
 
-/// Downsample the filtered scan in `buffers.filtered_cloud` on the CPU,
-/// unless `device` did, and finish it. The second value tells whether the
-/// CPU downsampled.
 fn downsample_filtered(
     input: DownsampleInput<'_>,
     device: Option<DeviceDownsample>,
@@ -2741,7 +2725,6 @@ fn downsample_filtered(
         }
         if bypass_output_downsample {
             raw_out = Some(match sorted_full {
-                // The device sorted it: keep the filtered buffer for the next scan.
                 Some(sorted) if sort_by_timestamp => sorted,
                 _ => {
                     if sort_by_timestamp {
@@ -2841,13 +2824,6 @@ fn downsample_filtered(
     )))
 }
 
-/// Applies the configured IMU calibration to incoming samples.
-///
-/// The parameters are Kalibr's, so `imu_calib::ImuCorrector` holds the inverted
-/// matrices and correcting one sample is two matrix-vector products.
-///
-/// With `imu.calibration.gyroscope` enabled, startup samples are used to update
-/// the gyroscope bias and are withheld until calibration completes.
 #[cfg(feature = "std")]
 struct ImuIntrinsicCorrection {
     corrector: imu_calib::ImuCorrector,
@@ -2867,7 +2843,6 @@ impl ImuIntrinsicCorrection {
     }
 }
 
-/// Running mean of the first stationary samples.
 #[cfg(feature = "std")]
 struct GyroBiasWarmup {
     remaining: usize,
@@ -2918,7 +2893,6 @@ impl ImuIntrinsicCorrection {
             let n = warmup.count as f64;
             let mean_accel = warmup.accel_sum.map(|sum| sum / n);
             let mean_gyro = warmup.gyro_sum.map(|sum| sum / n);
-            // Include g-sensitivity when estimating the gyroscope bias.
             let bias = self.corrector.gyro_bias_from_static(mean_accel, mean_gyro);
             log::info!(
                 "Gyro calibration complete! (bias = [{}, {}, {}])",
@@ -3075,7 +3049,6 @@ impl Synchronizer {
             )
         });
 
-        // preprocessing worker
         let mut preprocessor = Preprocessor::new(params, lidar_vendor);
         thread::spawn(move || {
             while let Ok(labeled) = preproc_rx.recv() {
@@ -3220,7 +3193,6 @@ impl Synchronizer {
         self.runtime_eval.start("imu_pre").unwrap();
         let imu = self.imu_filter.filter(imu)?;
 
-        // Add to buffer
         let imu_data = imu.clone();
         match self.imu_sender.as_ref() {
             Some(sender) if self.lossless_replay => match sender.send(imu_data) {
@@ -3472,7 +3444,6 @@ impl ImuFilter {
             imu.linear_acceleration[2],
         ];
 
-        // apply calibration if available
         if let Some(imu_calib) = &mut self.imu_calibration_apply {
             // The intrinsics come from a file, so they exist only with std, in f64.
             let (corrected_accel, corrected_gyro) =
@@ -3481,7 +3452,6 @@ impl ImuFilter {
             gyro = corrected_gyro.map(real);
         }
 
-        // Madgwick filter for global orientation
         match self.madgwick_filter {
             MadgwickSetting::CreateOrientationOnly => {
                 self.imu_filter_fusion
@@ -3502,7 +3472,6 @@ impl ImuFilter {
                 let filtered_acc = self.imu_filter_fusion.get_linear_acceleration_ros();
                 imu.orientation = self.imu_filter_fusion.get_quaternion();
 
-                // Update imu message
                 imu.linear_acceleration[0] = filtered_acc[0];
                 imu.linear_acceleration[1] = filtered_acc[1];
                 imu.linear_acceleration[2] = filtered_acc[2];
@@ -3672,7 +3641,6 @@ impl SteppedSynchronizer {
         self.scans.extend(filtered);
     }
 
-    /// Preprocess the clouds the caller left.
     fn process_unprocessed(&mut self) {
         while let Some(labeled) = self.unprocessed.pop_front() {
             if let Some(filtered) = self.preprocessor.process(labeled) {
@@ -3740,7 +3708,7 @@ impl SteppedSynchronizer {
     }
 }
 
-/// Where the IMU initialization stands after an IMU message.
+/// IMU initialization status after an input message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImuInitProgress {
     /// The message went into the initialization window.
@@ -3815,7 +3783,7 @@ impl ImuInitWindow {
     }
 }
 
-/// Which clouds a [`SteppedIngress`] takes, and the scan id each one gets.
+/// Scan admission and ID assignment for [`SteppedIngress`].
 ///
 /// A cloud is taken once the IMU initialization is complete, unless it is empty
 /// or older than the previous cloud taken. A cloud before the initialization
@@ -3859,7 +3827,7 @@ impl ScanAdmission {
         self.imu_init.observe(imu)
     }
 
-    /// Whether the IMU initialization is complete, or not needed.
+    /// True if IMU initialization is complete or disabled.
     pub fn imu_initialized(&self) -> bool {
         self.imu_init.is_complete()
     }
@@ -3930,7 +3898,7 @@ impl SteppedIngress {
         self.sync.add_imu(imu)
     }
 
-    /// Whether the IMU initialization is complete, or not needed.
+    /// True if IMU initialization is complete or disabled.
     pub fn imu_initialized(&self) -> bool {
         self.admission.imu_initialized()
     }
@@ -4214,7 +4182,6 @@ impl Preprocessor {
     }
 }
 
-/// What a scan in preprocessing carries from step to step.
 struct ScanInFlight {
     scan_id: u64,
     received_at: Instant,
@@ -4259,7 +4226,7 @@ impl FilteredScan {
 pub struct DeviceDownsampled {
     /// The medoids in the order of [`downsample_points`] without its sort by time.
     pub points: Vec<PointXYZIT>,
-    /// How long the device took.
+    /// Device processing time, in milliseconds.
     pub milliseconds: Real,
 }
 
@@ -4274,7 +4241,6 @@ pub enum ScanStart {
     CollectingImu,
 }
 
-/// Scan held by [`SyncCore`] while it collects the IMU messages of its interval.
 struct PendingScan {
     cloud_downsampled: Vec<PointXYZIT>,
     cloud_output: Option<Vec<PointXYZIT>>,
@@ -4634,7 +4600,6 @@ impl SyncCore {
                 .frame_id
                 .clone();
 
-            // Deskewing cloud with synced data
             let deskew = self
                 .imu_process
                 .process(meas, &self.imu_pose_prediction_undistort);
@@ -4648,7 +4613,6 @@ impl SyncCore {
                         lidar_begin_time,
                         imu_span_end_time,
                     ),
-                    // Without a predictor, the gyro rotation is the only guess.
                     None => ImuPosePrediction {
                         pose: Isometry3::from_parts(
                             Translation::identity(),

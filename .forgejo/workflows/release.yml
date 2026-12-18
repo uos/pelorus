@@ -900,7 +900,6 @@ jobs:
 
           echo "=== Uploading $(ls release/*.tar.gz 2>/dev/null | wc -l) assets ==="
 
-          # Create release with all assets in one call
           # tea will fail if the release already exists, so handle that
           if ! tea release create \
             --login codeberg \
@@ -1056,7 +1055,6 @@ jobs:
             bash << 'EOF'
             set -euo pipefail
 
-            # Set git identity
             git config --global user.email "$(git log -1 --pretty=format:'%ae')"
             git config --global user.name "$(git log -1 --pretty=format:'%an')"
 

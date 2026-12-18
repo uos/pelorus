@@ -30,7 +30,6 @@ extern "C" {
 // The C API is the only part of the library visible outside it, see build.rs.
 #pragma GCC visibility push(default)
 
-// ------------------- Types -------------------
 typedef enum { Center, Nearby6, Nearby18, Nearby26 } NearbyType;
 
 typedef struct MY_ALIGN(4) {
@@ -90,7 +89,6 @@ typedef struct {
   double data[3][3];
 } Matrix3;
 
-// Intensity images of the multiresolution map, see multiresolution.cu.
 typedef struct {
   int32_t x;
   int32_t y;
@@ -145,100 +143,95 @@ typedef struct {
 } IntensityRow;
 
 void PELORUS_GPU_FN(intensity_init)(void *stream, uint32_t max_images, uint32_t side,
-                         double pixel_size, double tolerance);
+                                    double pixel_size, double tolerance);
 // Upload a scan for the next downsampling and grouping and normalize its
 // intensities on the device. The host points stay as they are.
 uint32_t PELORUS_GPU_FN(intensity_upload)(void *stream, const Point *points, uint32_t n,
-                               ScanNormalization normalization);
+                                          ScanNormalization normalization);
 // Copy the uploaded scan as the device holds it to out. Returns its size.
 uint32_t PELORUS_GPU_FN(intensity_scan)(void *stream, Point *out, uint32_t capacity);
 // Index and device intensity of the point nearest the centre of each
 // downsampling voxel of edge step of the uploaded scan. Sorted by the
 // image-level cell each falls in at pose, with cells of edge 1 / inverse, then
 // by index. Returns their count.
-uint32_t PELORUS_GPU_FN(intensity_downsample)(void *stream, double step, Pose pose,
-                                   double inverse, IntensityDown *out,
-                                   uint32_t capacity);
+uint32_t PELORUS_GPU_FN(intensity_downsample)(void *stream, double step, Pose pose, double inverse,
+                                              IntensityDown *out, uint32_t capacity);
 // The image-level cells of the uploaded scan at pose that the map holds, in
 // cell order. Returns their count.
 uint32_t PELORUS_GPU_FN(intensity_groups)(void *stream, Pose pose, IntensityGroup *out,
-                               uint32_t capacity);
-void PELORUS_GPU_FN(intensity_apply)(void *stream, const uint32_t *evicted,
-                          uint32_t n_evicted, const IntensityAssign *assigned,
-                          uint32_t n_assigned);
+                                          uint32_t capacity);
+void PELORUS_GPU_FN(intensity_apply)(void *stream, const uint32_t *evicted, uint32_t n_evicted,
+                                     const IntensityAssign *assigned, uint32_t n_assigned);
 // The views after the last apply, one per group. Returns their count, 0 when
 // they were taken already.
-uint32_t PELORUS_GPU_FN(intensity_take_views)(void *stream, IntensityView *out,
-                                   uint32_t capacity);
+uint32_t PELORUS_GPU_FN(intensity_take_views)(void *stream, IntensityView *out, uint32_t capacity);
 uint32_t PELORUS_GPU_FN(intensity_take_freed)(uint32_t *out, uint32_t capacity);
 // The samples of the next rows.
-void PELORUS_GPU_FN(intensity_samples)(void *stream, const IntensitySample *samples,
-                            uint32_t n);
+void PELORUS_GPU_FN(intensity_samples)(void *stream, const IntensitySample *samples, uint32_t n);
 // One row per sample of the last intensity_samples call.
 void PELORUS_GPU_FN(intensity_rows)(void *stream, uint32_t n, Pose pose, double weight,
-                         double huber, IntensityRow *out);
+                                    double huber, IntensityRow *out);
 void PELORUS_GPU_FN(intensity_cleanup)();
 
 void *PELORUS_GPU_FN(create_stream)();
 float *PELORUS_GPU_FN(create_pointcloud)(void *stream, Point *point_buffer_cpu,
-                               unsigned int n_points);
-void *PELORUS_GPU_FN(create_buffer)(void *stream, void *buffer_cpu,
-                          unsigned int element_size, unsigned int n_points);
-void *PELORUS_GPU_FN(create_empty_buffer)(void *stream, unsigned int element_size,
-                                unsigned int n);
+                                         unsigned int n_points);
+void *PELORUS_GPU_FN(create_buffer)(void *stream, void *buffer_cpu, unsigned int element_size,
+                                    unsigned int n_points);
+void *PELORUS_GPU_FN(create_empty_buffer)(void *stream, unsigned int element_size, unsigned int n);
 void PELORUS_GPU_FN(upload_buffer)(void *stream, void *gpu_buffer, void *cpu_buffer,
-                         unsigned int element_size, unsigned int n);
+                                   unsigned int element_size, unsigned int n);
 void PELORUS_GPU_FN(free_buffer)(void *buffer);
 Point *PELORUS_GPU_FN(create_empty_pointcloud)(void *stream, unsigned int n_points);
 void PELORUS_GPU_FN(free_pointcloud)(Point *cloud);
 void PELORUS_GPU_FN(sync_stream)(void *stream);
 void PELORUS_GPU_FN(destroy_stream)(void *stream);
 void PELORUS_GPU_FN(download_buffer)(void *stream, void *cpu_buffer, void *gpu_buffer,
-                           unsigned int element_size, unsigned int n);
-void PELORUS_GPU_FN(copy_buffer)(void *stream, void *src, void *target,
-                       unsigned int element_size, unsigned int n);
+                                     unsigned int element_size, unsigned int n);
+void PELORUS_GPU_FN(copy_buffer)(void *stream, void *src, void *target, unsigned int element_size,
+                                 unsigned int n);
 
 u_int32_t PELORUS_GPU_FN(planes)(void *stream, Point *cloud, uint32_t cloud_size,
-                 Pose ekf_lidar_to_imu, Pose ekf_pose, PointNormal *out_buff);
+                                 Pose ekf_lidar_to_imu, Pose ekf_pose, PointNormal *out_buff);
 
 uint32_t PELORUS_GPU_FN(downsample_points)(void *stream, const Point *points_cpu,
-                           uint32_t cloud_size, uint32_t point_skip,
-                           float voxel_size, Point *out_cpu,
-                           uint32_t out_capacity,
-                           GpuDownsampleTimings *timings_out);
+                                           uint32_t cloud_size, uint32_t point_skip,
+                                           float voxel_size, Point *out_cpu, uint32_t out_capacity,
+                                           GpuDownsampleTimings *timings_out);
 /* As downsample_points, and with full_cpu not null also the whole
  * cloud sorted by (t, x, y, z, i) in numeric order into full_cpu, which holds
  * cloud_size points. */
 uint32_t PELORUS_GPU_FN(downsample_and_sort_points)(void *stream, const Point *points_cpu,
-                                         uint32_t cloud_size, uint32_t point_skip,
-                                         float voxel_size, Point *out_cpu,
-                                         uint32_t out_capacity, Point *full_cpu,
-                                         GpuDownsampleTimings *timings_out);
+                                                    uint32_t cloud_size, uint32_t point_skip,
+                                                    float voxel_size, Point *out_cpu,
+                                                    uint32_t out_capacity, Point *full_cpu,
+                                                    GpuDownsampleTimings *timings_out);
 uint32_t PELORUS_GPU_FN(downsample_points_device)(void *stream, const Point *points_cpu,
-                                  uint32_t cloud_size, uint32_t point_skip,
-                                  float voxel_size, Point *out_gpu,
-                                  uint32_t out_capacity,
-                                  GpuDownsampleTimings *timings_out);
+                                                  uint32_t cloud_size, uint32_t point_skip,
+                                                  float voxel_size, Point *out_gpu,
+                                                  uint32_t out_capacity,
+                                                  GpuDownsampleTimings *timings_out);
 
-void PELORUS_GPU_FN(add_to_map)(void *stream, Point *points, u_int32_t size,
-                Pose registered_pose, uint32_t scan_id);
+void PELORUS_GPU_FN(add_to_map)(void *stream, Point *points, u_int32_t size, Pose registered_pose,
+                                uint32_t scan_id);
 
 uint32_t PELORUS_GPU_FN(get_map_capacity)();
 void PELORUS_GPU_FN(get_map)(Point *points, uint32_t *points_size);
 uint32_t PELORUS_GPU_FN(get_map_size)();
 
 void PELORUS_GPU_FN(init_map)(void *stream, uint32_t map_capacity, float sensitivity,
-              float min_dist, float map_resolution, NearbyType nbtype);
+                              float min_dist, float map_resolution, NearbyType nbtype);
 
-void PELORUS_GPU_FN(init_multiresolution_map)(void *stream, uint32_t capacity, float resolution, float sensitivity);
+void PELORUS_GPU_FN(init_multiresolution_map)(void *stream, uint32_t capacity, float resolution,
+                                              float sensitivity);
 /* Tests only: ranks n valid cells (keys as x,y,z triples) for eviction of
  * `excess` at `scan` with the map's selection. Writes the cell indices of the
  * candidates in rank order to `ranked` (n entries) and returns their count.
  * Needs an initialized multiresolution map. */
 uint32_t PELORUS_GPU_FN(rank_eviction_for_test)(void *stream, const int32_t *keys,
-                                     const uint32_t *scans, const uint64_t *counts,
-                                     uint32_t n, uint32_t excess, uint32_t scan,
-                                     uint32_t *ranked);
+                                                const uint32_t *scans, const uint64_t *counts,
+                                                uint32_t n, uint32_t excess, uint32_t scan,
+                                                uint32_t *ranked);
 
 void PELORUS_GPU_FN(cleanup_map)();
 

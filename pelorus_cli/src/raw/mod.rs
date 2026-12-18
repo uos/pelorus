@@ -57,8 +57,7 @@ pub struct RawOptions {
     pub yes: bool,
 }
 
-/// What a raw run publishes, once configuration and the selected sensor have
-/// been reconciled.
+/// Raw sensor publication plan after configuration validation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawPlan {
     pub drivers: SensorDriverConfig,

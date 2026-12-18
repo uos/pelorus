@@ -201,7 +201,6 @@ fn xyzit_cloud(sec: i32, nanosec: u32, num_points: usize, data: Vec<u8>) -> Poin
     })
 }
 
-/// Fill a Python dict with an odometry result.
 fn fill_odom_dict(dict: &Bound<'_, PyDict>, odom: &Odometry) -> PyResult<()> {
     dict.set_item("timestamp_sec", odom.timestamp_sec)?;
     dict.set_item("timestamp_nanosec", odom.timestamp_nanosec)?;
@@ -244,19 +243,10 @@ struct PelorusHandle {
 impl PelorusHandle {
     #[new]
     #[pyo3(signature = (config_path=None, device_specific_pointcloud2=true))]
-    /// Create a new Pelorus instance.
-    ///
-    /// - `config_path`: optional path or HTTP(S) URL to a `.rl` config file. If omitted, embedded
-    ///   defaults are used.
-    /// - `device_specific_pointcloud2`: when true (default) Pelorus will use device-specific parsing
-    ///   for PointCloud2 inputs (field meanings and timestamps are vendor/device-dependent). When
-    ///   false, Pelorus uses the generic parsing path where per-point `t` is interpreted as a
-    ///   header-relative nanoseconds offset (see README for the recommended layout).
-    ///
-    /// Inputs are processed in call order on a worker thread with the odometry of
-    /// `pelorus offline`, so the same input sequence produces the same results.
+    /// Creates an instance from a `.rl` path/URL, or embedded defaults if omitted.
+    /// Device parsing is on by default. Generic parsing reads `t` as nanoseconds from the header.
+    /// A worker processes inputs in call order with the odometry of `pelorus offline`.
     fn new(config_path: Option<&str>, device_specific_pointcloud2: bool) -> PyResult<Self> {
-        // Ensure Rust logging works when used from Python (RUST_LOG env var)
         let _ = env_logger::try_init();
         let inner =
             ::pelorus::Handle::new_with_options(config_path, device_specific_pointcloud2)
@@ -428,24 +418,10 @@ impl PelorusHandle {
         self.add_odom(sec, nanosec, twist_linear, twist_angular, twist_covariance)
     }
 
-    /// Add a point cloud
-    ///
-    /// Accepts multiple input formats:
-    /// 1. PointCloud2 dict (ROS2 format)
-    /// 2. NumPy float32/float64 array (Nx3/Nx4/Nx5)
-    ///    - Nx3: [x, y, z]
-    ///    - Nx4: [x, y, z, t] where `t` is `uint32` nanoseconds offset (relative to header timestamp)
-    ///    - Nx5: [x, y, z, intensity, t]
-    /// 3. Python sequence of point sequences with the same shapes as above
-    ///
-    /// Timestamp semantics:
-    /// - For dict/ROS2 PointCloud2: uses `header.stamp` as the scan reference time.
-    /// - For numpy/list inputs: you must provide `timestamp_sec`/`timestamp_nanosec` which become the
-    ///   scan header timestamp (absolute), and optional per-point `t` values are interpreted as
-    ///   nanoseconds offset relative to that header time.
-    ///
-    /// Returns the scan id, or 0 for a cloud the odometry drops because it is older than the
-    /// previous one.
+    /// Adds a PointCloud2 dict, NumPy float32/float64 array, or sequence of points.
+    /// Arrays/sequences use [x,y,z], [x,y,z,t], or [x,y,z,intensity,t] and require
+    /// `timestamp_sec`/`timestamp_nanosec`. `t` is a uint32 nanosecond offset from that time.
+    /// Dicts use `header.stamp`. Returns the scan id, or 0 for an older cloud dropped.
     #[pyo3(signature = (cloud, timestamp_sec=None, timestamp_nanosec=None))]
     fn add_pointcloud(
         &mut self,
@@ -532,7 +508,6 @@ impl PelorusHandle {
         Ok((sec, nanosec, frame_id))
     }
 
-    /// Point cloud from a PointCloud2 dict
     fn cloud_from_dict(cloud_dict: &Bound<'_, PyDict>) -> PyResult<PointCloud2Msg> {
         let item = |name: &str| -> PyResult<Bound<'_, PyAny>> {
             cloud_dict
@@ -570,7 +545,6 @@ impl PelorusHandle {
         })
     }
 
-    /// Point cloud from a ROS2 `sensor_msgs/msg/PointCloud2` Python object
     fn cloud_from_ros_msg(cloud_msg: &Bound<'_, PyAny>) -> PyResult<PointCloud2Msg> {
         let (sec, nanosec, frame_id) = Self::extract_header_stamp_frame_id(cloud_msg)?;
 
@@ -601,7 +575,6 @@ impl PelorusHandle {
         })
     }
 
-    /// Point cloud from a NumPy array.
     fn cloud_from_numpy<T: NumpyPointScalar>(
         array: ndarray::ArrayView2<'_, T>,
         timestamp_sec: i32,
@@ -653,7 +626,6 @@ impl PelorusHandle {
         ))
     }
 
-    /// Point cloud from a sequence of point sequences.
     fn cloud_from_sequence(
         points: &Bound<'_, PySequence>,
         timestamp_sec: i32,
@@ -664,7 +636,6 @@ impl PelorusHandle {
             return Err(PyValueError::new_err("Point cloud cannot be empty"));
         }
 
-        // The first point determines the format.
         let first_point = points.get_item(0)?;
         let first_point_sequence = first_point.cast::<PySequence>().map_err(|_| {
             PyValueError::new_err("Each point must be a list, tuple, or other sequence")

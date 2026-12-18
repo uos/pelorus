@@ -398,7 +398,7 @@ pub enum OnlineMode {
 
 #[derive(Debug, Clone, Parser)]
 pub struct RawArgs {
-    /// Which sensor to publish. Defaults to every configured native driver.
+    /// Sensor selection. Defaults to all configured native drivers.
     #[arg(value_enum, default_value_t = RawSensor::All)]
     pub sensor: RawSensor,
 
@@ -641,7 +641,7 @@ pub struct TestArgs {
 
 #[derive(Debug, Clone, Parser)]
 pub struct GenerateArgs {
-    /// Which configuration to generate: 'recommended' or 'full'
+    /// Configuration preset: recommended or full.
     #[arg(value_enum)]
     pub kind: GenerateKind,
 }
@@ -1241,8 +1241,6 @@ fn log_multires_snapshot_to_rerun(
     }
 }
 
-/// Publishes the CPU registration map to Rerun as ellipsoids.
-/// Color goes from warm (evicted soon) to cool (most relevant), by LRU score.
 #[cfg(feature = "rerun")]
 fn log_map_snapshot_to_rerun(
     rec: &rerun::RecordingStream,
@@ -1463,7 +1461,7 @@ fn drain_filtered_imu_mcap(
     Ok(())
 }
 
-/// What a driver still has to do after [`LioCore::step`] and its outputs.
+/// Driver action after [`LioCore::step`] and output publication.
 #[cfg(any(
     feature = "mt_pubsub",
     feature = "ros2-client",
@@ -1487,7 +1485,6 @@ impl ScanOutcome {
     fn of(step: &LioStep) -> Self {
         match step {
             LioStep::Registered(scan) => Self::Registered(scan.scan_id),
-            // A coasted scan publishes nothing, like a map-only one.
             LioStep::MapOnly { scan_id } | LioStep::Coasted { scan_id, .. } => {
                 Self::MapOnly(*scan_id)
             }
@@ -1522,7 +1519,6 @@ struct SequentialInput {
     ingress: pelorus_sync::SteppedIngress,
 }
 
-/// Runtime, hooks and CLI setup of the sequential mode.
 #[cfg(feature = "mt_pubsub")]
 struct SequentialSetup {
     rt: Arc<tokio::runtime::Runtime>,
@@ -1614,7 +1610,6 @@ fn run_sequential(
     use pelorus_syncio::sequential::SequentialMessage;
 
     let imu_enabled = !core.config().imu_params.lidar_only;
-    // Without IMU the Minot program plays the first cloud on its own.
     let mut lio_started = !imu_enabled;
     let mut clouds_requested = u64::from(!imu_enabled);
     let mut clouds_received = 0_u64;
@@ -1748,7 +1743,6 @@ fn run_sequential(
     Ok(())
 }
 
-/// Everything [`lio_with_ready_signal`] needs besides the [`LioConfig`].
 struct LioRunOptions {
     ready_signal: Option<std::sync::mpsc::Sender<()>>,
     export_trajectory: Option<String>,
@@ -2125,8 +2119,7 @@ fn lio_with_ready_signal(
     // Gate replay on consumer attachment and per-frame completion.
     #[cfg(feature = "mt_pubsub")]
     if replay_tick_owner.is_downstream() {
-        // What this build and configuration can offer. The consumer may not be
-        // able to decode it, in which case the gate downgrades to the baseline.
+        // The gate downgrades encoding if the consumer cannot decode it.
         let preferred_cloud_encoding = match config.cloud_publisher_mode {
             #[cfg(feature = "compressed-pointcloud")]
             PointCloudMode::Compressed => pelorus_protocol::CloudEncoding::CompressedPointCloud2,
@@ -2388,7 +2381,6 @@ fn lio_with_ready_signal(
         UnitQuaternion::from_matrix(&config.sync_params.wheel_to_imu_rotation),
     );
 
-    // Set lidar vendor in shared stats if present
     if let Some(ref stats) = shared_stats {
         stats.set_lidar_vendor(config.sync_params.lidar_vendor);
     }
@@ -2398,7 +2390,6 @@ fn lio_with_ready_signal(
         if config.rerun.enabled {
             let rerun_server_addr = &config.rerun.server_addr;
 
-            // First check if the server is reachable via TCP
             let is_reachable = match rerun_server_addr.parse() {
                 Ok(rerun_socket_addr) => std::net::TcpStream::connect_timeout(
                     &rerun_socket_addr,
@@ -2421,7 +2412,6 @@ fn lio_with_ready_signal(
                 );
                 None
             } else {
-                // Server is reachable, try to connect
                 match rerun::RecordingStreamBuilder::new("pelorus")
                     .connect_grpc_opts(format!("rerun+http://{rerun_server_addr}/proxy"))
                 {
@@ -2622,8 +2612,7 @@ fn lio_with_ready_signal(
         (Some(Arc::new(sync_node)), Some(synced_rx))
     };
     let drain_on_shutdown = Arc::new(AtomicBool::new(false));
-    // What Minot reports to have replayed, for the sequential mode to know
-    // when every replayed message is processed.
+    // Reported message counts determine when replay processing is complete.
     let replay_expected: Arc<std::sync::Mutex<Option<(u64, u64)>>> = Arc::default();
     if let Some(stop_rx) = shutdown_request_rx {
         let node_for_stop = sync_node.clone();
@@ -3032,7 +3021,6 @@ fn lio_with_ready_signal(
             minot_replay_mode && !downstream_owns_replay && mcap_writer.is_some();
         let relay_minot_replay_on_registration = minot_replay_mode && mcap_writer.is_none();
         let mut minot_prefill_requested = false;
-        // Initialize Synchronizer prediction
         let mut ready_for_next_tx = Some(ready_for_next_tx);
         let mut registration_ready_tx = None;
         let mut ready_relay_handle = None;
@@ -3124,10 +3112,7 @@ fn lio_with_ready_signal(
                     }
                 }
             }
-            None => {
-                // No export
-                None
-            }
+            None => None,
         };
         let mut trajectory_samples = if config.odometry_rate == OdometryRate::ImuAndLidar {
             trajectory_file.as_ref().map(|_| Vec::new())
@@ -3286,15 +3271,7 @@ fn lio_with_ready_signal(
             }
 
             if !static_tf_published && config.base_link_frame.is_some() {
-                // Republish the base_link <-> lidar extrinsic on /tf_static. Internally
-                // `config.base_to_lidar` already carries this transform (manual config or
-                // just overridden from TF above), but until now it was never re-emitted:
-                // pelorus published `map_frame -> child_frame` (== base_link_frame here)
-                // dynamically, while the cloud stayed stamped with `orig_frame` (the lidar
-                // frame). A consumer with no other path from base_link to the lidar frame
-                // (e.g. scope, which insists on a fully resolvable TF chain per message)
-                // could never complete `map_frame -> base_link_frame -> orig_frame` and
-                // silently dropped every cloud as a stale pending TF lookup.
+                // Publish the extrinsic so TF consumers can resolve map -> base_link -> lidar.
                 let base_to_lidar_tf = TransformStamped {
                     header: Header {
                         frame_id: child_frame.clone(),
@@ -3473,7 +3450,6 @@ fn lio_with_ready_signal(
                 }
             }
 
-            // publish paths but only add new poses if the robot moved enough
             #[cfg(not(feature = "no-viz"))]
             let changed_lidar_path = {
                 match lidar_path_poses.back() {
@@ -3495,7 +3471,6 @@ fn lio_with_ready_signal(
                             ),
                         );
 
-                        // Check rotational difference
                         let last_quat = UnitQuaternion::from_quaternion(nalgebra::Quaternion::new(
                             last_pose.orientation.w,
                             last_pose.orientation.x,
@@ -3583,7 +3558,6 @@ fn lio_with_ready_signal(
 
                         out
                     }
-                    // ignore downsampled one if we have the raw
                     (Some(items), _) => {
                         let msg = PointCloud2Msg::try_from_vec(in_child_frame(items.to_vec()))
                             .expect("msg");
@@ -3702,7 +3676,6 @@ fn lio_with_ready_signal(
                 std::io::Write::write_all(file, line.as_bytes())?;
             }
 
-            // -- TF --
             let tf = TransformStamped {
                 header: Header {
                     frame_id: config.sync_params.map_frame.clone(),
@@ -3739,7 +3712,6 @@ fn lio_with_ready_signal(
             tf_broadcaster
                 .send_transform(tf)
                 .expect("Failed to send transform");
-            // -- --
 
             if let Some(writer) = mcap_writer.as_mut() {
                 // Record the exact corrected odometry message published on
@@ -3895,14 +3867,7 @@ fn lio_with_ready_signal(
                         ActiveBackend::Vulkan(_) => Some(pelorus_vulkan::get_map_with_recency()),
                     };
                     if let Some(total_map) = device_map {
-                        // GPU backends have no true LRU list, but every backend's map
-                        // cell carries the scan it was last touched on. A raw age-based
-                        // decay would make almost the entire map read as "irrelevant"
-                        // within a scan or two (a lidar does not revisit every voxel
-                        // every tick), so relevance is ranked by recency *within each
-                        // level* instead, same as the CPU multires path
-                        // (see `rank_scores_by_recency`). Each level gets its own
-                        // entity path so it can be toggled independently in Rerun.
+                        // Rank recency per level, as in rank_scores_by_recency.
                         const LEVELS: usize = 4;
                         let current_scan = scan_id;
                         let mut positions: [Vec<glam::Vec3>; LEVELS] = Default::default();
@@ -4023,7 +3988,6 @@ fn lio_with_ready_signal(
             if changed_lidar_path {
                 #[cfg(all(not(feature = "no-viz"), feature = "rerun"))]
                 if let Some(ref rec) = rec {
-                    // Visualize the lidar path as a line strip
                     let lidar_path_strip =
                         rerun::LineStrip3D::from_iter(lidar_path_poses.iter().map(|p| {
                             glam::Vec3::new(
@@ -4105,7 +4069,6 @@ fn lio_with_ready_signal(
 
             const NAME: &str = "Pelorus";
 
-            // Update shared stats if TUI is active
             if let Some(ref stats) = shared_stats {
                 let pos = t_world.translation.vector;
                 let q = t_world.rotation.quaternion();
@@ -4119,12 +4082,10 @@ fn lio_with_ready_signal(
                     [av.x, av.y, av.z],
                 );
 
-                // Update bias values
                 let ab = ekf_state.accel_bias;
                 let gb = ekf_state.gyro_bias;
                 stats.update_bias([ab.x, ab.y, ab.z], [gb.x, gb.y, gb.z]);
 
-                // Record computation time for this scan iteration
                 stats.record_comp_time(iteration_time_ms);
                 stats.record_scan_fate(
                     current_cloud_time.as_secs(),
@@ -4146,7 +4107,6 @@ fn lio_with_ready_signal(
                     .block_on(async { stats_publisher.async_publish(&msg).await });
             }
 
-            // Debug output (non-TUI timing metrics)
             if let Some(debug_interval) = debug_render_interval
                 && last_render.elapsed() > debug_interval
             {
@@ -4254,7 +4214,6 @@ fn lio_with_ready_signal(
                     Err(_) => break,
                 },
             };
-            // Record scan arrival for measuring actual sensor rate
             if let Some(ref stats) = shared_stats {
                 record_scan_arrival(stats, &processed);
             }
@@ -4319,7 +4278,6 @@ fn lio_with_ready_signal(
                     if gate_minot_replay_on_mcap {
                     } else {
                         if downstream_owns_replay {
-                            // The failed registration still consumed one scan.
                             release_unpublished_scan_tick()?;
                         } else if !minot_replay_mode {
                             release_minot_tick(
@@ -4424,7 +4382,6 @@ fn lio_with_ready_signal(
                 .as_ref()
                 .is_some_and(|flag| flag.load(Ordering::Relaxed))
         };
-        // The bag ran out, as opposed to a shutdown request or a failure.
         let replay_finished = processed.is_ok()
             && processing_drain_on_shutdown.load(Ordering::SeqCst)
             && !shut_down();
@@ -4586,7 +4543,7 @@ fn lio_with_ready_signal(
 enum OfflineRuntimeEvent {
     TuiShutdownRequested,
     MinotReady,
-    /// What Minot reports to have replayed, when it does.
+    /// Replayed message counts, if reported by Minot.
     MinotEndOfBag(Option<ReplayedCounts>),
     MinotExited(std::io::Result<std::process::ExitStatus>),
     LioExited(Result<(), String>),
@@ -4601,7 +4558,6 @@ enum OfflineShutdownRequest {
     DrainAfterEndOfBag(ReplayedCounts),
 }
 
-/// Messages Minot replayed, by topic.
 type ReplayedCounts = alloc::collections::BTreeMap<String, u64>;
 
 /// Minot's `stream TOPIC ended after N messages` line.
@@ -4616,7 +4572,6 @@ fn parse_minot_stream_end(line: &str) -> Option<(String, u64)> {
     Some((topic.to_owned(), count.parse().ok()?))
 }
 
-/// The `replayed` list of Minot's end-of-bag line: `...; replayed /a=1 /b=2`.
 #[cfg_attr(not(feature = "rat"), allow(dead_code))]
 fn parse_minot_replayed(line: &str) -> Option<ReplayedCounts> {
     let (_, list) = line.split_once("; replayed")?;
@@ -4845,7 +4800,6 @@ fn effective_cpu_cores(_config: &LioConfig) -> usize {
 }
 
 fn set_backend_from_config(shared_stats: &SharedStats, config: &LioConfig) {
-    // An unavailable named backend is reported when the run starts.
     if ActiveBackend::check(config).is_ok() {
         set_backend_from_runtime(shared_stats, config, &ActiveBackend::detect(config));
     }
@@ -4910,8 +4864,6 @@ fn log_active_backend(config: &LioConfig, active_backend: &ActiveBackend) {
     info!("Backend: {active} (compiled backends: {compiled})");
 }
 
-/// The runtime version, the driver version when it differs, and the device
-/// name of a CUDA or ROCm device.
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 fn format_runtime_details<V: core::fmt::Display + PartialEq>(
     runtime_version: Option<V>,
@@ -5028,13 +4980,8 @@ fn build_offline_minot_config_with_topics(
         ));
         extra_ids.push_str(&format!(", x{index}"));
     }
-    // TF from the bag is always forwarded so configs that use the TF tree resolve their
-    // frames offline. A bag without these topics simply never matches them.
-    //
-    // TF and forwarded topics are passive: they travel with the IMU in bag order
-    // but never keep Minot's IMU query alive. A bag whose IMU stream ends before
-    // its camera or TF streams would otherwise keep answering with only those,
-    // never reach its end, and leave the last scan waiting for IMU for ever.
+    // Forward TF for offline frame resolution. Forwarded topics are passive:
+    // they must not keep the IMU query alive after the IMU stream ends.
     let tf_sensors = r#"
   tf.{
     _topic = "/tf"
@@ -5177,7 +5124,6 @@ mod offline_minot_config_tests {
                 "pf! [i, t, s, x0, x1], l 1 tick_end"
             };
             assert!(config.contains(tick), "{config}");
-            // Nothing forwarded: byte for byte the established schedule.
             assert_eq!(
                 build_offline_minot_config(
                     "/tmp/input.mcap",
@@ -5262,7 +5208,6 @@ fn run_raw(
     let config = ast_to_config(default_ast, user_ast)?;
 
     update_log_level();
-    // Raw mode leaves the terminal available for driver logs.
     set_tui_active(false);
 
     let options = pelorus_cli::raw::RawOptions {
@@ -5300,7 +5245,6 @@ const SCHEMA_URL: &str = ratslang::release_schema_url!();
 fn main() -> Result<(), Box<dyn CoreError>> {
     completions::activate_dynamic_completions(Args::command, "pelorus");
 
-    // Initialize our custom logger that works with both TUI and console
     init_logger();
 
     #[cfg(feature = "r2r")]
@@ -5329,7 +5273,6 @@ fn main() -> Result<(), Box<dyn CoreError>> {
                 completions::install("pelorus").map_err(Into::into)
             }
         }
-        /* `run` wrapper removed; `online`/`offline` are top-level commands */
         Command::Online(online_args) => {
             #[cfg(feature = "mt_pubsub")]
             if let Some(OnlineMode::Raw(raw_args)) = online_args.mode {
@@ -5374,7 +5317,6 @@ fn main() -> Result<(), Box<dyn CoreError>> {
                 );
             }
 
-            // Update log level after config has set RUST_LOG
             update_log_level();
 
             let mut show_tui = config.show_tui;
@@ -5384,7 +5326,6 @@ fn main() -> Result<(), Box<dyn CoreError>> {
             }
 
             if !show_tui {
-                // TUI won't be used — restore stderr logging suppressed by init_logger
                 set_tui_active(false);
             }
 
@@ -5462,16 +5403,13 @@ fn main() -> Result<(), Box<dyn CoreError>> {
                     .map_err(|e| e.to_string())
                 });
 
-                // Wait for either TUI shutdown or LIO completion
                 loop {
                     if shutdown_rx.try_recv().is_ok() {
-                        // TUI requested shutdown -> request LIO to stop
                         lio_shutdown_flag.store(true, Ordering::SeqCst);
                         info!("received shutdown from TUI");
                         break;
                     }
                     if lio_handle.is_finished() {
-                        // LIO terminated -> request TUI to stop
                         let _ = tui_stop_tx.send(());
                         info!("lio finished, stopping tui");
                         break;
@@ -5479,17 +5417,14 @@ fn main() -> Result<(), Box<dyn CoreError>> {
                     std::thread::sleep(Duration::from_millis(100));
                 }
 
-                // Ensure both threads are asked to stop
                 let _ = tui_stop_tx.send(());
                 lio_shutdown_flag.store(true, Ordering::SeqCst);
 
-                // Join TUI thread first (should be quick)
                 let tui_join_result = tui_thread.join();
                 if tui_join_result.is_err() {
                     warn!("TUI thread panicked");
                 }
 
-                // Get LIO result
                 match lio_handle.join() {
                     Ok(Ok(())) => Ok(()),
                     Ok(Err(e)) => Err(anyhow!("{}", e).into()),
@@ -5556,7 +5491,6 @@ fn main() -> Result<(), Box<dyn CoreError>> {
             let shared_stats = Arc::new(SharedStats::new());
             shared_stats.set_mode("Offline");
             let stats_for_tui = shared_stats.clone();
-            // Set default target rate, will be updated by measured rate
             shared_stats.set_target_lidar_rate(10.0);
 
             let default_ast = ratslang::compile_code(DEFAULT_CONFIG_STR)
@@ -5606,11 +5540,9 @@ fn main() -> Result<(), Box<dyn CoreError>> {
             let show_tui = config.show_tui && std::io::stdout().is_terminal();
 
             if !show_tui {
-                // TUI won't be used so restore stderr logging suppressed by init_logger
                 set_tui_active(false);
             }
 
-            // Update log level after config has set RUST_LOG
             update_log_level();
 
             let lidar_topic = &config.sync_node_params.cloud_src_topic;
@@ -5645,7 +5577,6 @@ fn main() -> Result<(), Box<dyn CoreError>> {
                 &offline_args.forward_topics,
             );
 
-            // Start TUI immediately so we can see what's happening
             let (tui_stop_tx, tui_stop_rx) = std::sync::mpsc::channel();
             let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
 
@@ -5661,7 +5592,6 @@ fn main() -> Result<(), Box<dyn CoreError>> {
                 None
             };
 
-            // Define the main logic as a closure/block to easily handle errors and cleanup
             let export_trajectory_path =
                 resolve_export_trajectory_path(config.export.trajectory.clone());
             #[cfg(feature = "processing-time-export")]
@@ -5708,7 +5638,6 @@ fn main() -> Result<(), Box<dyn CoreError>> {
                     (runtime, node)
                 };
 
-                // Per process: replays running side by side each have their own.
                 let mt_file_path =
                     std::env::temp_dir().join(format!("pelorus_offline_{}.mt", std::process::id()));
                 fs::write(&mt_file_path, mt_content)
@@ -5733,7 +5662,6 @@ fn main() -> Result<(), Box<dyn CoreError>> {
                 if !config.offline.cache_stream {
                     minot_command.arg("--no-cache-stream");
                 }
-                // Request structured child-process log records from Minot.
                 for (key, value) in mt_log::child_env("Minot") {
                     minot_command.env(key, value);
                 }
@@ -5794,7 +5722,6 @@ fn main() -> Result<(), Box<dyn CoreError>> {
 
                 let (runtime_tx, runtime_rx) = std::sync::mpsc::channel::<OfflineRuntimeEvent>();
                 let ready_notified = Arc::new(AtomicBool::new(false));
-                // Ends of the forwarded streams, for the downstream consumer.
                 let forwarded_topics: Arc<alloc::collections::BTreeSet<String>> = Arc::new(
                     offline_args
                         .forward_topics
@@ -6078,12 +6005,7 @@ fn main() -> Result<(), Box<dyn CoreError>> {
                     match recv_offline_runtime_event(&runtime_rx, &mut signal_handled)? {
                         OfflineRuntimeEvent::TuiShutdownRequested => {
                             user_shutdown_requested = true;
-                            // User interrupt path:
-                            // 1) request internal shutdown,
-                            // 2) finish current in-flight frame,
-                            // 3) terminate Minot only after LIO exits.
-                            // Also after the end of the bag: a drain or a
-                            // kept-open Pelorus must still stop on request.
+                            // Minot must outlive the in-flight LIO frame, including during drain.
                             lio_shutdown_flag.store(true, Ordering::SeqCst);
                             lio_shutdown_requested = true;
                         }
@@ -6205,7 +6127,6 @@ fn main() -> Result<(), Box<dyn CoreError>> {
                 let default_ast = ratslang::compile_code(DEFAULT_CONFIG_STR)
                     .map_err(|e| anyhow!("Failed to compile embedded default config: {}", e))?;
 
-                // Verify the effective configuration, including global overrides.
                 let user_ast = if args.config_path.as_os_str() == "-" {
                     use std::io::Read;
                     let mut buffer = String::new();
@@ -6226,7 +6147,6 @@ fn main() -> Result<(), Box<dyn CoreError>> {
                     ast_to_config_with_user_usage(default_ast, user_ast)?;
                 reject_unknown_overrides(&cli_overrides, &evaluated_vars)?;
 
-                // Check for unused variables in user config
                 let mut has_warnings = false;
                 for var in assigned_vars.iter() {
                     if !evaluated_vars.contains(var) {
@@ -6363,7 +6283,6 @@ fn main() -> Result<(), Box<dyn CoreError>> {
                     None
                 };
 
-                // --- imu.from_lidar_transform ---
                 if let (Some(lf), Some(imuf)) = (&lidar_frame, &imu_frame) {
                     match tf_listener.lookup_transform(imuf, lf, t0.clone()) {
                         Ok(tf) => {
@@ -6393,7 +6312,6 @@ fn main() -> Result<(), Box<dyn CoreError>> {
                                 m[(2, 2)],
                             );
 
-                            // Find imu block
                             if let Some(imu_pos) = config_content.find("imu ") {
                                 if let Some((imu_start, imu_end)) =
                                     find_block_range(&config_content, imu_pos)
@@ -6418,7 +6336,6 @@ fn main() -> Result<(), Box<dyn CoreError>> {
                                     }
                                 }
                             } else {
-                                // imu block doesn't exist, append it
                                 config_content
                                     .push_str(&format!("\nimu {{\n  {}\n}}\n", new_block));
                             }
@@ -6427,7 +6344,6 @@ fn main() -> Result<(), Box<dyn CoreError>> {
                     }
                 }
 
-                // --- output.base_link.from_lidar_transform ---
                 if let (Some(lf), Some(blf)) = (&lidar_frame, &lio_config.base_link_frame) {
                     match tf_listener.lookup_transform(blf, lf, t0) {
                         Ok(tf) => {
@@ -6457,7 +6373,6 @@ fn main() -> Result<(), Box<dyn CoreError>> {
                                 m[(2, 2)],
                             );
 
-                            // replacement for output.base_link.from_lidar_transform
                             if let Some(out_pos) = config_content.find("output ") {
                                 if let Some((out_start, out_end)) =
                                     find_block_range(&config_content, out_pos)

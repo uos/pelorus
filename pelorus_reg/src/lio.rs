@@ -47,7 +47,7 @@ pub struct LioScan {
     pub t_world: Isometry3<Real>,
     /// IMU-predicted lidar pose the registration started from.
     pub init_guess_lidar: Isometry3<Real>,
-    /// Where the computation frame of this scan's poses sits in the world.
+    /// Computation-frame origin in world coordinates.
     pub origin: Origin,
     /// Row-major 6x6 pose covariance of `t_world`.
     pub pose_covariance: [Real; 36],
@@ -103,7 +103,7 @@ pub struct LioCore {
     webgpu: Option<pelorus_wgpu::Correspondence>,
     t_world: Isometry3<Real>,
     t_last_current: Isometry3<Real>,
-    /// Whether `t_world` holds a registered pose yet.
+    /// True after the first registered pose.
     t_world_registered: bool,
     /// The computation frame `t_world` is in.
     origin: Origin,
@@ -584,7 +584,6 @@ impl LioCore {
         self.last_registered = Some(current_cloud_time);
         if self.config.imu_params.standstill.enabled {
             let mut map = self.map.lock();
-            // How far the registration moved the IMU prediction.
             let correction_translation = pelorus_core::double(
                 (init_guess_lidar.inverse() * register_pose.pose)
                     .translation
@@ -709,12 +708,10 @@ impl LioCore {
             }
         } else {
             let translation = Translation3::new(position.x, position.y, position.z);
-            // init_guess from sync is IMU pose T_W_I. Convert to lidar pose T_W_L.
             Isometry3::from_parts(translation, rotation()) * self.pipeline.ext()
         }
     }
 
-    /// Scan time ran backwards: start over with an empty map.
     fn reset_map(&mut self) {
         let mut map = self.map.lock();
         map.clear_localmap(&self.active_backend);

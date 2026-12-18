@@ -63,9 +63,9 @@ layout(std430, set = 0, binding = 9) buffer Records { double records[]; };
 layout(std430, set = 0, binding = 12) buffer OutInts { int out_i[]; };
 layout(std430, set = 0, binding = 13) readonly buffer Params { double params[]; };
 
-#if defined(SC_CLEAR) || defined(SC_GROUP_KEYS) || defined(SC_GROUP_INSERT) ||                  \
-    defined(SC_GROUP_GATHER) || defined(SC_GROUP_LIST) || defined(SC_DOWN_KEYS) ||            \
-    defined(SC_DOWN_INSERT) || defined(SC_DOWN_LO) || defined(SC_DOWN_INDEX) ||                \
+#if defined(SC_CLEAR) || defined(SC_GROUP_KEYS) || defined(SC_GROUP_INSERT) ||                     \
+    defined(SC_GROUP_GATHER) || defined(SC_GROUP_LIST) || defined(SC_DOWN_KEYS) ||                 \
+    defined(SC_DOWN_INSERT) || defined(SC_DOWN_LO) || defined(SC_DOWN_INDEX) ||                    \
     defined(SC_DOWN_EMIT) || defined(SC_ORDER_KEYS) || defined(SC_ORDER_EMIT)
 #define SCAN_LAYOUT
 #endif
@@ -144,7 +144,6 @@ double round_away(double x) {
   precise double r = (a - f >= 0.5LF) ? f + 1.0LF : f;
   return x < 0.0LF ? -r : r;
 }
-// nalgebra's isometry times point: t = 2 (q x v), (t w + q x t) + v, plus t.
 void transform(double x, double y, double z, out double p[3]) {
   precise double qx = params[0], qy = params[1], qz = params[2], qw = params[3];
   precise double tx = (qy * z - qz * y) * 2.0LF, ty = (qz * x - qx * z) * 2.0LF,
@@ -202,7 +201,6 @@ void main() {
 #endif
 
 #ifdef SC_GROUP_KEYS
-// The map point of each scan point and its image cell, as group_scan.
 void main() {
   uint i = gl_GlobalInvocationID.x;
   if (i >= pc.n)
@@ -353,8 +351,7 @@ void main() {
   if (i >= pc.n)
     return;
   uint slot = point_slot[i];
-  if (slot != INVALID && table_a[slot] == distances[2 * i + 1] &&
-      table_b[slot] == distances[2 * i])
+  if (slot != INVALID && table_a[slot] == distances[2 * i + 1] && table_b[slot] == distances[2 * i])
     atomicMin(table_c[slot], i);
 }
 #endif
@@ -395,8 +392,7 @@ void main() {
   uint i = axis == 2u ? k : sort_values[k];
   if (axis == 2u)
     sort_values[k] = k;
-  sort_keys[k] =
-      point_slot[i] == INVALID ? INVALID : uint(point_keys[3 * i + axis]) ^ 0x80000000u;
+  sort_keys[k] = point_slot[i] == INVALID ? INVALID : uint(point_keys[3 * i + axis]) ^ 0x80000000u;
 }
 #endif
 
@@ -591,8 +587,7 @@ bool refit_frame(uint base, ivec3 key, out Frame frame) {
       for (int k = 0; k < 3; k++)
         normal[k] = -normal[k];
     precise double alignment =
-        min(abs((HDR(H_ROTATION + 6) * normal[0] +
-                 HDR(H_ROTATION + 7) * normal[1]) +
+        min(abs((HDR(H_ROTATION + 6) * normal[0] + HDR(H_ROTATION + 7) * normal[1]) +
                 HDR(H_ROTATION + 8) * normal[2]),
             1.0LF);
     changed_frame = !observed || alignment < cos_tolerance;
@@ -603,9 +598,9 @@ bool refit_frame(uint base, ivec3 key, out Frame frame) {
   if (changed_frame) {
     double x[3];
     unit_orthogonal(normal, x);
-    precise double y[3] = double[3](normal[1] * x[2] - normal[2] * x[1],
-                                    normal[2] * x[0] - normal[0] * x[2],
-                                    normal[0] * x[1] - normal[1] * x[0]);
+    precise double y[3] =
+        double[3](normal[1] * x[2] - normal[2] * x[1], normal[2] * x[0] - normal[0] * x[2],
+                  normal[0] * x[1] - normal[1] * x[0]);
     precise double norm = sqrt((y[0] * y[0] + y[1] * y[1]) + y[2] * y[2]);
     for (int k = 0; k < 3; k++)
       y[k] = y[k] / norm;
@@ -630,18 +625,16 @@ bool refit_frame(uint base, ivec3 key, out Frame frame) {
   frame.width = frame.old_width;
   frame.height = frame.old_height;
   if (changed_frame) {
-    // Image bounds from the voxel corners projected into the plane.
-    precise double corner[3] =
-        double[3](double(key.x) * resolution, double(key.y) * resolution, double(key.z) * resolution);
+    precise double corner[3] = double[3](double(key.x) * resolution, double(key.y) * resolution,
+                                         double(key.z) * resolution);
     precise double u_min = 1.0LF / 0.0LF, u_max = -1.0LF / 0.0LF, v_min = 1.0LF / 0.0LF,
                    v_max = -1.0LF / 0.0LF;
     for (int dx = 0; dx < 2; dx++)
       for (int dy = 0; dy < 2; dy++)
         for (int dz = 0; dz < 2; dz++) {
-          precise double d[3] = double[3](
-              (corner[0] + double(dx) * resolution) - frame.origin[0],
-              (corner[1] + double(dy) * resolution) - frame.origin[1],
-              (corner[2] + double(dz) * resolution) - frame.origin[2]);
+          precise double d[3] = double[3]((corner[0] + double(dx) * resolution) - frame.origin[0],
+                                          (corner[1] + double(dy) * resolution) - frame.origin[1],
+                                          (corner[2] + double(dz) * resolution) - frame.origin[2]);
           precise double u = (frame.rot[0] * d[0] + frame.rot[1] * d[1]) + frame.rot[2] * d[2];
           precise double v = (frame.rot[3] * d[0] + frame.rot[4] * d[1]) + frame.rot[5] * d[2];
           u_min = min(u_min, u);
@@ -652,7 +645,8 @@ bool refit_frame(uint base, ivec3 key, out Frame frame) {
     frame.width = min(uint(ceil((u_max - u_min) * inv)) + 1u, uint(SIDE));
     frame.height = min(uint(ceil((v_max - v_min) * inv)) + 1u, uint(SIDE));
     for (int k = 0; k < 3; k++) {
-      precise double shifted = frame.origin[k] +
+      precise double shifted =
+          frame.origin[k] +
           ((frame.rot[k] * u_min + frame.rot[3 + k] * v_min) + frame.rot[6 + k] * 0.0LF);
       frame.origin[k] = shifted;
       HDR(H_ORIGIN + k) = shifted;
@@ -678,10 +672,10 @@ void old_pixel_world(uint base, uint i, uint j, out double world[3]) {
   double pixel_size = params[P_PIXEL_SIZE];
   precise double oc[3] = double[3](double(j) * pixel_size, double(i) * pixel_size, 0.0LF);
   for (int r = 0; r < 3; r++) {
-    precise double w = ((HDR(H_PREVIOUS_ROTATION + r) * oc[0] +
-                         HDR(H_PREVIOUS_ROTATION + 3 + r) * oc[1]) +
-                        HDR(H_PREVIOUS_ROTATION + 6 + r) * oc[2]) +
-                       HDR(H_PREVIOUS_ORIGIN + r);
+    precise double w =
+        ((HDR(H_PREVIOUS_ROTATION + r) * oc[0] + HDR(H_PREVIOUS_ROTATION + 3 + r) * oc[1]) +
+         HDR(H_PREVIOUS_ROTATION + 6 + r) * oc[2]) +
+        HDR(H_PREVIOUS_ORIGIN + r);
     world[r] = w;
   }
 }
@@ -1090,7 +1084,6 @@ void main() {
       if (total > 0)
         smoothed[pix + uint(i) * width + uint(j)] = div_f32(sum, total);
     }
-  // Structure tensor of the smoothed image from central differences.
   precise double sxx = 0, sxy = 0, syy = 0;
   for (uint i = 1; i + 1 < height; i++)
     for (uint j = 1; j + 1 < width; j++) {
@@ -1100,8 +1093,8 @@ void main() {
         continue;
       precise double gx =
           double(smoothed[pix + i * width + j + 1]) - double(smoothed[pix + i * width + j - 1]);
-      precise double gy = double(smoothed[pix + (i + 1) * width + j]) -
-                          double(smoothed[pix + (i - 1) * width + j]);
+      precise double gy =
+          double(smoothed[pix + (i + 1) * width + j]) - double(smoothed[pix + (i - 1) * width + j]);
       sxx = sxx + gx * gx;
       sxy = sxy + gx * gy;
       syy = syy + gy * gy;
@@ -1113,7 +1106,6 @@ void main() {
 #endif
 
 #ifdef IM_VIEWS
-// The view of each integrated image, for the host cache.
 void main() {
   uint i = gl_GlobalInvocationID.x;
   if (i >= pc.n)
@@ -1157,10 +1149,11 @@ bool sample_value_and_gradient(uint pix, int width, int height, double x, double
   precise double ws = ((w0 + w1) + w2) + w3;
   if (ws == 0.0LF)
     return false;
-  precise double center = (((w0 * value_at(pix, width, x0, y0) + w1 * value_at(pix, width, x1, y0)) +
-                            w2 * value_at(pix, width, x0, y1)) +
-                           w3 * value_at(pix, width, x1, y1)) /
-                          ws;
+  precise double center =
+      (((w0 * value_at(pix, width, x0, y0) + w1 * value_at(pix, width, x1, y0)) +
+        w2 * value_at(pix, width, x0, y1)) +
+       w3 * value_at(pix, width, x1, y1)) /
+      ws;
   value = center;
   if (x0 >= 1 && x1 < max_x) {
     int xm = x0 - 1, xp = x1 + 1;
@@ -1170,14 +1163,16 @@ bool sample_value_and_gradient(uint pix, int width, int height, double x, double
                    wp2 = dx1 * dy * v11, wp3 = dx * dy * valid_at(pix, width, xp, y1);
     precise double wms = ((wm0 + wm1) + wm2) + wm3, wps = ((wp0 + wp1) + wp2) + wp3;
     if (wms > 0.0LF && wps > 0.0LF) {
-      precise double vm = (((wm0 * value_at(pix, width, xm, y0) + wm1 * value_at(pix, width, x0, y0)) +
-                            wm2 * value_at(pix, width, xm, y1)) +
-                           wm3 * value_at(pix, width, x0, y1)) /
-                          wms;
-      precise double vp = (((wp0 * value_at(pix, width, x1, y0) + wp1 * value_at(pix, width, xp, y0)) +
-                            wp2 * value_at(pix, width, x1, y1)) +
-                           wp3 * value_at(pix, width, xp, y1)) /
-                          wps;
+      precise double vm =
+          (((wm0 * value_at(pix, width, xm, y0) + wm1 * value_at(pix, width, x0, y0)) +
+            wm2 * value_at(pix, width, xm, y1)) +
+           wm3 * value_at(pix, width, x0, y1)) /
+          wms;
+      precise double vp =
+          (((wp0 * value_at(pix, width, x1, y0) + wp1 * value_at(pix, width, xp, y0)) +
+            wp2 * value_at(pix, width, x1, y1)) +
+           wp3 * value_at(pix, width, xp, y1)) /
+          wps;
       precise double g = 0.5LF * (vp - vm);
       gx = g;
     }
@@ -1192,14 +1187,16 @@ bool sample_value_and_gradient(uint pix, int width, int height, double x, double
                    wp3 = dx * dy * valid_at(pix, width, x1, yp);
     precise double wms = ((wm0 + wm1) + wm2) + wm3, wps = ((wp0 + wp1) + wp2) + wp3;
     if (wms > 0.0LF && wps > 0.0LF) {
-      precise double vm = (((wm0 * value_at(pix, width, x0, ym) + wm1 * value_at(pix, width, x1, ym)) +
-                            wm2 * value_at(pix, width, x0, y0)) +
-                           wm3 * value_at(pix, width, x1, y0)) /
-                          wms;
-      precise double vp = (((wp0 * value_at(pix, width, x0, y1) + wp1 * value_at(pix, width, x1, y1)) +
-                            wp2 * value_at(pix, width, x0, yp)) +
-                           wp3 * value_at(pix, width, x1, yp)) /
-                          wps;
+      precise double vm =
+          (((wm0 * value_at(pix, width, x0, ym) + wm1 * value_at(pix, width, x1, ym)) +
+            wm2 * value_at(pix, width, x0, y0)) +
+           wm3 * value_at(pix, width, x1, y0)) /
+          wms;
+      precise double vp =
+          (((wp0 * value_at(pix, width, x0, y1) + wp1 * value_at(pix, width, x1, y1)) +
+            wp2 * value_at(pix, width, x0, yp)) +
+           wp3 * value_at(pix, width, x1, yp)) /
+          wps;
       precise double g = 0.5LF * (vp - vm);
       gy = g;
     }
@@ -1219,8 +1216,8 @@ void main() {
   double p[3];
   transform(samples[4 * i], samples[4 * i + 1], samples[4 * i + 2], p);
   precise double inverse = 1.0LF / params[P_RESOLUTION];
-  ivec3 key = ivec3(int(floor(p[0] * inverse)), int(floor(p[1] * inverse)),
-                    int(floor(p[2] * inverse)));
+  ivec3 key =
+      ivec3(int(floor(p[0] * inverse)), int(floor(p[1] * inverse)), int(floor(p[2] * inverse)));
   int slot = find_image(key);
   if (!observed_image(slot)) {
     // The neighbour whose centroid lies closest, as IVoxHashMap::image_near.
@@ -1246,8 +1243,9 @@ void main() {
   }
   uint base = uint(slot) * HEADER;
   precise double inv = 1.0LF / params[P_PIXEL_SIZE];
-  precise double d[3] = double[3](p[0] - headers[base + H_ORIGIN], p[1] - headers[base + H_ORIGIN + 1],
-                                  p[2] - headers[base + H_ORIGIN + 2]);
+  precise double d[3] =
+      double[3](p[0] - headers[base + H_ORIGIN], p[1] - headers[base + H_ORIGIN + 1],
+                p[2] - headers[base + H_ORIGIN + 2]);
   precise double r[9];
   for (int k = 0; k < 9; k++)
     r[k] = headers[base + H_ROTATION + k];

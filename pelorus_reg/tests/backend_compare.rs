@@ -1,5 +1,3 @@
-// AI generated for testing equivalency of different backends.
-// The backends other than the CPU exist only in `f64`.
 #![cfg(not(feature = "f32"))]
 
 use nalgebra::Isometry3;
@@ -897,7 +895,6 @@ fn test_planes_direct_equivalency() {
     let map_cloud = create_simple_cloud();
     let query_cloud = create_complex_cloud();
 
-    // ── CPU path ────────────────────────────────────────────────────────────────
     let mut cpu_map =
         pelorus_localmap::IVoxHashMap::new(resolution, 10000, IVoxNearbyType::Nearby26, 0.1);
     cpu_map.add(&map_cloud, &Isometry3::identity(), 1);
@@ -917,7 +914,6 @@ fn test_planes_direct_equivalency() {
         }
     }
 
-    // ── Metal path ──────────────────────────────────────────────────────────────
     let stream = pelorus_metal::Stream::new();
     pelorus_metal::init_map(
         &stream,
@@ -976,7 +972,6 @@ fn test_planes_direct_equivalency() {
 
     pelorus_metal::cleanup_map();
 
-    // ── Compare ─────────────────────────────────────────────────────────────────
     println!(
         "Plane counts — CPU: {}, Metal: {}",
         cpu_planes.len(),
@@ -1046,7 +1041,6 @@ fn test_planes_after_voxel_update() {
     let resolution = 0.5_f32;
     let map_cloud = create_simple_cloud();
 
-    // ── CPU path: add cloud twice ────────────────────────────────────────────────
     let mut cpu_map =
         pelorus_localmap::IVoxHashMap::new(resolution, 10000, IVoxNearbyType::Nearby26, 0.1);
     cpu_map.add(&map_cloud, &Isometry3::identity(), 1);
@@ -1067,7 +1061,6 @@ fn test_planes_after_voxel_update() {
         }
     }
 
-    // ── Metal path: add cloud twice ──────────────────────────────────────────────
     let stream = pelorus_metal::Stream::new();
     pelorus_metal::init_map(
         &stream,
@@ -1112,7 +1105,6 @@ fn test_planes_after_voxel_update() {
     );
     pelorus_metal::cleanup_map();
 
-    // ── Compare ─────────────────────────────────────────────────────────────────
     println!(
         "[update test] Plane counts — CPU: {}, Metal: {}",
         cpu_planes.len(),
@@ -1515,10 +1507,8 @@ fn intensity_scene(scan: usize) -> (Vec<PointXYZIT>, Isometry3<f64>) {
                 -1.9869 + i as f64 * 0.025 + jitter,
                 -1.9923 + j as f64 * 0.025,
             );
-            // Floor with stripes across x and a bump in height.
             let z = 0.21 + 0.01 * (u * 7.0).sin();
             push(nalgebra::Point3::new(u, v, z), 0.5 + 0.4 * (u * 9.0).sin());
-            // Wall at y = 2.13 with a checker.
             let check = ((u * 4.0).floor() + (v * 4.0).floor()) as i64 % 2 == 0;
             push(
                 nalgebra::Point3::new(u, 2.13, v + 2.21),
@@ -1673,17 +1663,7 @@ fn normalization_cases() -> Vec<(
     ]
 }
 
-/// Relative tolerance of a device brightness normalization against the CPU,
-/// zero where both compute the same operations in the same order.
-///
-/// A device cell sums its k positive terms in any order, so the device and
-/// the CPU sum each lie within (k - 1) u of the exact sum, u = 2^-24, and
-/// differ by at most 2 k u relative. The mean then adds nine cell sums and
-/// divides, and the intensity adds, multiplies and divides, which rounds
-/// twelve times in the same order on both. Each of those roundings of
-/// slightly different inputs widens the gap by at most 2 u. k is the largest
-/// cell of the scan, binned as the CPU bins it, with slack for the points
-/// another arc tangent puts across a cell boundary.
+/// Zero for identical operation order. Otherwise allows cell-sum rounding differences.
 #[cfg(device_backend)]
 fn normalization_tolerance(
     points: &[PointXYZIT],
@@ -1873,22 +1853,13 @@ fn assert_views_equal(
     }
 }
 
-/// How far the structure tensor of an image may move, relative to its norm,
-/// when the scan intensities differ by at most `tolerance` relative. Scaling
-/// all pixels alike moves it by 2 `tolerance`, and pixels that move apart
-/// change the central differences as well. With the brightness normalized on
-/// the device it moved by at most 8e-7 relative, so the bound sits at the
-/// intensity tolerance, twenty times above.
+/// Relative structure-tensor tolerance for normalized intensity differences.
 #[cfg(device_backend)]
 fn structure_spread(tolerance: f32) -> f64 {
     f64::from(tolerance)
 }
 
-/// How far photometric rows may move when the scan intensities differ by at
-/// most `tolerance` relative, as residual and gradient bounds. Pixels average
-/// intensities on the 0..255 scale. The residual subtracts two such values
-/// and the gradient two per image axis over a pixel, both scaled by the
-/// weight, while the Huber weight only shrinks them.
+/// Residual and gradient bounds for relative intensity differences.
 #[cfg(device_backend)]
 fn row_spread(tolerance: f32) -> (f64, f64) {
     let settings = pelorus_localmap::IntensitySettings::default();
@@ -2057,7 +2028,6 @@ fn noisy_intensity_scene(scan: usize) -> (Vec<PointXYZIT>, Isometry3<f64>) {
     let (mut points, pose) = intensity_scene(scan);
     let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ scan as u64;
     let mut noise = || {
-        // SplitMix64 to a value in -1..1.
         state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = state;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);

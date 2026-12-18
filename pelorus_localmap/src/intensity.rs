@@ -1,16 +1,5 @@
-//! Intensity images in the voxels of the local map, for photometric
-//! registration along the directions the plane geometry constrains least.
-//!
-//! The photometric model follows COIN-BIEVR. An image belongs to one voxel of
-//! the local map and shares its slot, key, eviction and recentring. It keeps its
-//! own running point sums, since the maturity-weighted voxel distribution
-//! rejects points far from its first observation, which would leave sparsely
-//! seen voxels without an image. From four points on, the sums give the plane
-//! frame of the image, and later scans fill its pixels. The frame is refitted
-//! and the image reprojected when the normal turns by more than the normal
-//! tolerance. Pixels are means weighted by inverse range, updated once per scan
-//! so the result does not depend on the order of the points. A single
-//! observation makes a pixel valid.
+//! Voxel intensity images and photometric registration.
+//! See [COIN-BIEVR](https://icra2026-rigorous-perception.github.io/pdf/pfreundschuh2026.pdf).
 
 use alloc::{boxed::Box, vec, vec::Vec};
 #[allow(unused_imports)]
@@ -502,8 +491,7 @@ pub(crate) fn rank_order<T>(a: &(f64, Cell, T), b: &(f64, Cell, T)) -> core::cmp
     b.0.total_cmp(&a.0).then(a.1.cmp(&b.1))
 }
 
-/// How the intensities of a scan enter photometric registration, see
-/// [`normalize_scan_intensity`].
+/// Scan intensity normalization settings. See [`normalize_scan_intensity`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScanNormalization {
     /// Factor on the raw intensity before the brightness normalization.
@@ -635,7 +623,7 @@ pub fn normalize_scan_intensity<'a>(
     &out.points
 }
 
-/// What the selection needs to know about an observed image.
+/// Image geometry and texture used for point selection.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImageView {
     /// Rows are the plane axes. The last row is the normal.
@@ -658,9 +646,7 @@ impl IntensityImage {
 /// The downsampled scan of one selection, grouped by the voxel it falls in.
 pub struct IntensityCandidates {
     pose: Isometry3<f64>,
-    // (voxel, world point, raw intensity), sorted by voxel.
     entries: Vec<(Cell, Vector3<f64>, f64)>,
-    // Range of each voxel in `entries`.
     groups: Vec<(Cell, core::ops::Range<usize>)>,
 }
 
@@ -787,8 +773,6 @@ impl IntensityCandidates {
         views: &[Option<ImageView>],
     ) -> Vec<IntensitySample> {
         assert_eq!(views.len(), self.groups.len());
-        // H = sum(n n^T) over the observed voxels this scan touches. Directions
-        // that no normal supports are the ones the plane geometry cannot resolve.
         let mut normals = Matrix3::zeros();
         let mut candidates = Vec::new();
         for ((_, range), view) in self.groups.iter().zip(views) {
@@ -820,9 +804,6 @@ impl IntensityCandidates {
             if min_cos > 0.0 && to_voxel.dot(&normal).abs() < min_cos {
                 continue;
             }
-            // a^T S a is the texture along the in-plane part of each degenerate
-            // direction, scored separately and summed since eigenvector signs
-            // are arbitrary.
             let score = order[..degenerate]
                 .iter()
                 .map(|&k| {
@@ -955,7 +936,7 @@ pub struct PoolGroup {
     pub points: usize,
 }
 
-/// What a device does with a scan before it updates the images.
+/// Image slot evictions and assignments for a scan.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PoolPlan {
     /// Slots whose images go. Their voxels lose them.
@@ -1249,7 +1230,6 @@ fn update_image(
 ) {
     let inv = settings.pixel_size.recip();
     if normal_changed {
-        // Image bounds from the voxel corners projected into the plane.
         let plane_origin = voxel.origin;
         let (mut u_min, mut u_max, mut v_min, mut v_max) = (
             f64::INFINITY,
@@ -1380,7 +1360,6 @@ fn update_image(
             image.smoothed[i * width + j] = sum / total;
         }
     }
-    // Structure tensor of the smoothed image from central differences.
     let mut structure = Matrix2::zeros();
     for i in 1..height.saturating_sub(1) {
         for j in 1..width.saturating_sub(1) {

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 Validates that packaging files (PKGBUILD, deb metadata, rpm metadata, pyproject.toml,
 the release workflow)
@@ -51,7 +50,9 @@ def get_workspace_info(root: Path):
             break
 
     if not mt_ver:
-        raise ValueError("Could not find mt_pubsub / minot dependency version in Cargo.toml workspace.dependencies")
+        raise ValueError(
+            "Could not find mt_pubsub / minot dependency version in Cargo.toml workspace.dependencies"
+        )
 
     # Pelorus needs the Minot fixes it is built against, so the minimum is the exact version.
     min_ver, next_ver = compat_range(mt_ver, "minot", exact_min=True)
@@ -67,7 +68,9 @@ def get_workspace_info(root: Path):
         rr_ver = val["version"]
 
     if not rr_ver:
-        raise ValueError("Could not find rerun dependency version in Cargo.toml workspace.dependencies")
+        raise ValueError(
+            "Could not find rerun dependency version in Cargo.toml workspace.dependencies"
+        )
 
     rerun_min_ver, rerun_next_ver = compat_range(rr_ver, "rerun")
 
@@ -81,7 +84,9 @@ def get_workspace_info(root: Path):
         zenoh_ver = val["version"]
 
     if not zenoh_ver:
-        raise ValueError("Could not find zenoh-buffers dependency version in Cargo.toml workspace.dependencies")
+        raise ValueError(
+            "Could not find zenoh-buffers dependency version in Cargo.toml workspace.dependencies"
+        )
 
     return {
         "workspace_ver": workspace_ver,
@@ -166,7 +171,6 @@ def check_pkgbuild(root: Path, info: dict, fix: bool) -> list[str]:
 
     expected_minot = f"'minot>={info['min_ver']}' 'minot<{info['next_ver']}'"
 
-    # Check pkgver
     pkgver_match = re.search(r"^pkgver=(.+)$", content, re.MULTILINE)
     if pkgver_match:
         current_pkgver = pkgver_match.group(1).strip()
@@ -184,8 +188,6 @@ def check_pkgbuild(root: Path, info: dict, fix: bool) -> list[str]:
                     flags=re.MULTILINE,
                 )
 
-    # Check depends for minot
-    # Pattern looks for minot constraints in depends=(...)
     minot_match = re.search(r"'minot[><=][^']*'(?:\s+'minot[><=][^']*')?", content)
     if minot_match:
         current_minot = minot_match.group(0)
@@ -220,12 +222,10 @@ def check_pelorus_cli_cargo(root: Path, info: dict, fix: bool) -> list[str]:
     expected_deb = f'minot (>= {info["min_ver"]}), minot (<< {info["next_ver"]}~)'
     expected_rpm = f'>= {info["min_ver"]}, < {info["next_ver"]}'
 
-    # Check deb depends
     deb_match = re.search(r'\[package\.metadata\.deb\][\s\S]*?depends\s*=\s*"([^"]+)"', content)
     if deb_match:
         current_deb_all = deb_match.group(1)
-        # Extract minot portion
-        minot_deb_match = re.search(r'minot\s*\([^)]+\)(?:,\s*minot\s*\([^)]+\))?', current_deb_all)
+        minot_deb_match = re.search(r"minot\s*\([^)]+\)(?:,\s*minot\s*\([^)]+\))?", current_deb_all)
         if minot_deb_match:
             current_deb_minot = minot_deb_match.group(0)
             if current_deb_minot != expected_deb:
@@ -241,14 +241,16 @@ def check_pelorus_cli_cargo(root: Path, info: dict, fix: bool) -> list[str]:
         errors.append("Could not find [package.metadata.deb].depends in pelorus_cli/Cargo.toml")
 
     # Check rpm requires
-    rpm_match = re.search(r'\[package\.metadata\.generate-rpm\.requires\][\s\S]*?minot\s*=\s*"([^"]+)"', content)
+    rpm_match = re.search(
+        r'\[package\.metadata\.generate-rpm\.requires\][\s\S]*?minot\s*=\s*"([^"]+)"', content
+    )
     if rpm_match:
         current_rpm = rpm_match.group(1)
         if current_rpm != expected_rpm:
             msg = (
                 f"pelorus_cli/Cargo.toml [package.metadata.generate-rpm.requires] mismatch:\n"
-                f"  found:    minot = \"{current_rpm}\"\n"
-                f"  expected: minot = \"{expected_rpm}\""
+                f'  found:    minot = "{current_rpm}"\n'
+                f'  expected: minot = "{expected_rpm}"'
             )
             errors.append(msg)
             if fix:
@@ -256,7 +258,9 @@ def check_pelorus_cli_cargo(root: Path, info: dict, fix: bool) -> list[str]:
                 new_line = f'minot = "{expected_rpm}"'
                 new_content = new_content.replace(old_line, new_line)
     else:
-        errors.append("Could not find [package.metadata.generate-rpm.requires].minot in pelorus_cli/Cargo.toml")
+        errors.append(
+            "Could not find [package.metadata.generate-rpm.requires].minot in pelorus_cli/Cargo.toml"
+        )
 
     if fix and new_content != content:
         cli_cargo_path.write_text(new_content, encoding="utf-8")
@@ -299,7 +303,7 @@ def check_pyproject(root: Path, info: dict, fix: bool) -> list[str]:
 
     expected_py_dep = f"minot-cli>={info['min_ver']},<{info['next_ver']}"
 
-    match = re.search(r'minot-cli[><=0-9.,]+', content)
+    match = re.search(r"minot-cli[><=0-9.,]+", content)
     if match:
         current_py_dep = match.group(0)
         if current_py_dep != expected_py_dep:
@@ -474,8 +478,12 @@ def main():
         sys.exit(1)
 
     print(f"Workspace version: {info['workspace_ver']}")
-    print(f"Minot dependency:  {info['minot_ver']} (expected range: >={info['min_ver']}, <{info['next_ver']})")
-    print(f"Rerun dependency:  {info['rerun_ver']} (expected range: >={info['rerun_min_ver']}, <{info['rerun_next_ver']})")
+    print(
+        f"Minot dependency:  {info['minot_ver']} (expected range: >={info['min_ver']}, <{info['next_ver']})"
+    )
+    print(
+        f"Rerun dependency:  {info['rerun_ver']} (expected range: >={info['rerun_min_ver']}, <{info['rerun_next_ver']})"
+    )
     print("-" * 60)
 
     if docs_only:

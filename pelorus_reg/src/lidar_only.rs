@@ -26,10 +26,8 @@ fn rotation_increment(from: &Rotation3<Real>, to: &Rotation3<Real>) -> Vector3<R
     vector * (2.0 * sine.atan2(scalar) / sine)
 }
 
-/// Longest plausible interval for a roughly 10 Hz scan stream.
 const MAX_INTERVAL: Real = 1.0;
 
-/// Interval assumed when the one on offer makes no sense.
 const NOMINAL_INTERVAL: Real = 0.1;
 
 /// Caps allocation when timestamps are invalid.
@@ -205,7 +203,6 @@ mod tests {
         for (k, message) in messages.iter().enumerate() {
             let omega = message.gyro() - estimates.gyro_bias;
             assert!((omega - Vector3::new(0.0, 0.0, 0.5)).norm() < crate::tolerance(1e-9));
-            // What the filter integrates: the rotated, bias-free reading plus gravity.
             let tau = 0.1 * (k + 1) as Real / messages.len() as Real;
             let attitude = second.rotation.to_rotation_matrix()
                 * pelorus_core::math::rotation_from_scaled_axis(omega * tau);

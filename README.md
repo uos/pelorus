@@ -2,16 +2,20 @@
 
 # Pelorus
 
-**Resource-Aware Lidar-Inertial Odometry**, written in Rust, CUDA, Vulkan and Metal. Developed by the Computer Engineering Group at Osnabrück University.
+**Resource-Aware Lidar-Inertial Odometry**, written in Rust with CUDA, Vulkan, ROCm and Metal backends. Developed by the Computer Engineering Group at Osnabrück University.
 
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
 [![Docs](https://img.shields.io/badge/docs-pelorus.steado.tech-e5c65c)](https://pelorus.steado.tech/docs/)
 [![Demo](https://img.shields.io/badge/demo-in%20your%20browser-e5c65c)](https://pelorus.steado.tech/)
 [![arXiv](https://img.shields.io/badge/arXiv-2611.22850-b31b1b)](https://arxiv.org/abs/2611.22850)
 
-Supporting various 3D lidar sensors, IMUs, odometry sources and kinematic models, Pelorus provides real-time performance on embedded hardware while pushing state-of-the-art accuracy. The online mode reaches more than 20 Hz odometry on a Jetson Orin Nano with a 128-layer Ouster lidar, keeping resource usage low so the rest of your application has room to run.
+Pelorus supports 3D lidar sensors, IMUs, wheel odometry and kinematic constraints. The online mode reaches more than 20 Hz on a Jetson Orin Nano with a 128-layer Ouster lidar.
 
-Scale your compute down to single-core CPU usage or up to full parallel compute on CPU and **GPU**, supporting NVIDIA, AMD, Intel and Apple Silicon.
+Run on one CPU core, multiple cores or a GPU from NVIDIA, AMD, Intel or Apple.
+
+For AMD GPUs on Linux, [build with ROCm](docs/docs/install.md#rocm)
+and select `parallelism.backend=ROCm`. Prebuilt Linux packages include CUDA and
+Vulkan. ROCm requires a source build and an installed ROCm runtime.
 
 Try it in the [browser demo](https://pelorus.steado.tech/): Pelorus runs locally in the tab on public datasets or on your own ROS 2 MCAP bag.
 
@@ -19,7 +23,7 @@ Try it in the [browser demo](https://pelorus.steado.tech/): Pelorus runs locally
 
 ## Ways to use
 
-Pick whichever fits your stack. The prebuilt Linux packages and wheels carry CUDA and Vulkan and fall back to the CPU when no GPU driver is installed. The macOS builds carry Metal:
+Prebuilt Linux packages and wheels include CUDA and Vulkan with CPU fallback. macOS builds include Metal:
 
 - **[ROS 2 package](https://pelorus.steado.tech/docs/ros/)**: drop-in integration for existing ROS 2 systems
 - **[Standalone CLI](https://pelorus.steado.tech/docs/standalone/)**: offline and online modes, no ROS required
@@ -52,10 +56,9 @@ sudo apt update
 # available for Humble, Jazzy and Lyrical
 sudo apt install ros-$ROS_DISTRO-pelorus
 
-# make a config and change the values to your needs, e.g. topic names, frame ids, sensor parameters etc.
+# Set topics, frame IDs and sensor parameters in pelorus.rl.
 ros2 run pelorus pelorus config generate recommended > pelorus.rl
 
-# now launch
 ros2 launch pelorus pelorus.launch.py config_path:=pelorus.rl rviz:=false
 ```
 
@@ -76,10 +79,6 @@ pelorus offline path/to/your.mcap -c pelorus.rl
 See the [standalone docs](https://pelorus.steado.tech/docs/standalone/) for pulling sample bags with [Marina](https://marina.steado.tech/docs/), running Zenoh/ROS-compatible middleware, and visualizing results with Rerun or RViz.
 
 Please see the **[docs](https://pelorus.steado.tech/docs/)** for more info about ROS, standalone usage, libraries, [sensor/IMU calibration](https://pelorus.steado.tech/docs/calibration/) and [configuration](https://pelorus.steado.tech/docs/configuration/).
-
-## Development
-
-See [CONTRIBUTE.md](CONTRIBUTE.md) for setting up a development environment with `mask` and `rerun`.
 
 ## Citation
 

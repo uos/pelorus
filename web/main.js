@@ -4,16 +4,33 @@ import init, { WebApp } from "./pkg/pelorus_web.js";
 import { HEIGHT_ABOVE_M, HEIGHT_BELOW_M, PointCloudView, turboGradient } from "./viewer.js";
 import { ratslangEditor } from "./rl-editor.js";
 
-const SPIRES = { cloud: "/hesai/pandar", imu: "/alphasense_driver_ros/imu", config: "configs/oxford-spires.rl" };
-const GRAND_TOUR = { cloud: "/boxi/hesai/points", imu: "/boxi/stim320/imu", config: "configs/grandtour.rl" };
-const HELIPR = { cloud: "/ouster/points", imu: "/imu/data_raw", config: "configs/helipr-ouster.rl" };
+const SPIRES = {
+  cloud: "/hesai/pandar",
+  imu: "/alphasense_driver_ros/imu",
+  config: "configs/oxford-spires.rl",
+};
+const GRAND_TOUR = {
+  cloud: "/boxi/hesai/points",
+  imu: "/boxi/stim320/imu",
+  config: "configs/grandtour.rl",
+};
+const HELIPR = {
+  cloud: "/ouster/points",
+  imu: "/imu/data_raw",
+  config: "configs/helipr-ouster.rl",
+};
 
 /** The demo recordings, grouped by dataset. */
 const DEMOS = [
   {
     dataset: "Oxford Spires, carried by hand",
     demos: [
-      { title: "Keble College", detail: "30 s, 60 MB", url: "demo/keble_college_02_30s.mcap", ...SPIRES },
+      {
+        title: "Keble College",
+        detail: "30 s, 60 MB",
+        url: "demo/keble_college_02_30s.mcap",
+        ...SPIRES,
+      },
     ],
   },
   {
@@ -21,7 +38,12 @@ const DEMOS = [
     demos: [
       { title: "sbb1", detail: "30 s, 88 MB", url: "demo/grand_tour_sbb1_30s.mcap", ...GRAND_TOUR },
       { title: "eth1", detail: "30 s, 90 MB", url: "demo/grand_tour_eth1_30s.mcap", ...GRAND_TOUR },
-      { title: "snow1", detail: "30 s, 81 MB", url: "demo/grand_tour_snow1_30s.mcap", ...GRAND_TOUR },
+      {
+        title: "snow1",
+        detail: "30 s, 81 MB",
+        url: "demo/grand_tour_snow1_30s.mcap",
+        ...GRAND_TOUR,
+      },
     ],
   },
   {
@@ -66,7 +88,9 @@ const status = (text) => {
 // The demo list is static: build it before the WebAssembly loads, so the page below it (the benchmark)
 // does not move down once the module is ready. A click before that waits for it.
 let markReady;
-const ready = new Promise((resolve) => { markReady = resolve; });
+const ready = new Promise((resolve) => {
+  markReady = resolve;
+});
 {
   const buttons = [];
   for (const group of DEMOS) {
@@ -130,11 +154,11 @@ function showTopics(topics) {
   const clouds = topics.filter((t) => t.type === "sensor_msgs/msg/PointCloud2");
   const imus = topics.filter((t) => t.type === "sensor_msgs/msg/Imu");
   if (clouds.length === 0) throw new Error("the bag has no sensor_msgs/msg/PointCloud2 topic");
-  fillSelect($("cloud-topic"), clouds.map((t) => [label(t), t.topic]));
   fillSelect(
-    $("imu-topic"),
-    [...imus.map((t) => [label(t), t.topic]), ["None (Lidar only)", ""]],
+    $("cloud-topic"),
+    clouds.map((t) => [label(t), t.topic]),
   );
+  fillSelect($("imu-topic"), [...imus.map((t) => [label(t), t.topic]), ["None (Lidar only)", ""]]);
   $("own-options").hidden = false;
   status("Choose the topics and a configuration, then start.");
 }
@@ -276,7 +300,11 @@ async function onWorkerMessage(event) {
         break;
       case "scan":
         app.pushScan(message.values, message.ms);
-        cloudView?.addScan(message.points, [message.values[1], message.values[2], message.values[3]]);
+        cloudView?.addScan(message.points, [
+          message.values[1],
+          message.values[2],
+          message.values[3],
+        ]);
         updateLegend();
         break;
       case "backend":

@@ -10,9 +10,9 @@ layout(std430, set = 0, binding = 4) readonly buffer UniqueKeys { int unique_key
 layout(std430, set = 0, binding = 6) readonly buffer RunStarts { uint run_starts[]; };
 layout(std430, set = 0, binding = 7) readonly buffer RunEnds { uint run_ends[]; };
 layout(std430, set = 0, binding = 10) readonly buffer Counters {
-    uint unique_count;
-    uint add_cursor;
-    uint lru_cursor;
+  uint unique_count;
+  uint add_cursor;
+  uint lru_cursor;
 };
 layout(std430, set = 0, binding = 15) buffer Medoids { Point medoids[]; };
 
@@ -21,19 +21,23 @@ layout(std430, set = 0, binding = 15) buffer Medoids { Point medoids[]; };
 // contracting them into FMAs, which breaks exact distance ties and picks a
 // different point than the CPU.
 float squared_distance_cpu_order(Point p, vec3 center) {
-    precise float dx = p.x - center.x;
-    precise float dy = p.y - center.y;
-    precise float dz = p.z - center.z;
-    precise float dist = (dx * dx + dy * dy) + dz * dz;
-    return dist;
+  precise float dx = p.x - center.x;
+  precise float dy = p.y - center.y;
+  precise float dz = p.z - center.z;
+  precise float dist = (dx * dx + dy * dy) + dz * dz;
+  return dist;
 }
 
 bool point_lexicographically_less(Point lhs, Point rhs) {
-    if (lhs.t != rhs.t) return lhs.t < rhs.t;
-    if (lhs.x != rhs.x) return lhs.x < rhs.x;
-    if (lhs.y != rhs.y) return lhs.y < rhs.y;
-    if (lhs.z != rhs.z) return lhs.z < rhs.z;
-    return lhs.i < rhs.i;
+  if (lhs.t != rhs.t)
+    return lhs.t < rhs.t;
+  if (lhs.x != rhs.x)
+    return lhs.x < rhs.x;
+  if (lhs.y != rhs.y)
+    return lhs.y < rhs.y;
+  if (lhs.z != rhs.z)
+    return lhs.z < rhs.z;
+  return lhs.i < rhs.i;
 }
 
 #ifdef FULL_KEYS
@@ -48,115 +52,119 @@ layout(std430, set = 0, binding = 0) readonly buffer InputBits { uint input_bits
 // the same key as sortable_f32 in pelorus_sync. Only integer operations, since
 // float comparisons need not follow IEEE for NaN on every driver.
 uint sortable_bits(uint bits) {
-    if ((bits & 0x7fffffffu) == 0u) return 0x80000000u;
-    return (bits & 0x80000000u) != 0u ? ~bits : bits | 0x80000000u;
+  if ((bits & 0x7fffffffu) == 0u)
+    return 0x80000000u;
+  return (bits & 0x80000000u) != 0u ? ~bits : bits | 0x80000000u;
 }
 
 void main() {
-    uint idx = gl_GlobalInvocationID.x;
+  uint idx = gl_GlobalInvocationID.x;
 
 #ifdef BUILD_KEYS
-    if (idx >= pc.n) {
-        return;
-    }
+  if (idx >= pc.n) {
+    return;
+  }
 
-    uint src_idx = idx * max(pc.cap, 1u);
-    Point p = input_points[src_idx];
-    selected_points[idx] = p;
+  uint src_idx = idx * max(pc.cap, 1u);
+  Point p = input_points[src_idx];
+  selected_points[idx] = p;
 
-    ivec3 grid = grid_pos(pc.resolution, vec3(p.x, p.y, p.z));
-    keys[idx] = hash_grid(grid) ^ 0x80000000;
-    indices[idx] = idx;
+  ivec3 grid = grid_pos(pc.resolution, vec3(p.x, p.y, p.z));
+  keys[idx] = hash_grid(grid) ^ 0x80000000;
+  indices[idx] = idx;
 #endif
 
 #ifdef MEDOIDS
-    // `dispatch` rounds the grid up to whole workgroups, so invocations run past
-    // `pc.n`. The sentinel store below must not reach them: `medoids` is only
-    // guaranteed to cover `pc.n`, and for a cloud smaller than a workgroup its
-    // whole allocation sits inside the rounded-up range.
-    if (idx >= pc.n) {
-        return;
-    }
+  // `dispatch` rounds the grid up to whole workgroups, so invocations run past
+  // `pc.n`. The sentinel store below must not reach them: `medoids` is only
+  // guaranteed to cover `pc.n`, and for a cloud smaller than a workgroup its
+  // whole allocation sits inside the rounded-up range.
+  if (idx >= pc.n) {
+    return;
+  }
 
-    if (idx >= unique_count) {
-        Point invalid;
-        invalid.x = 0.0;
-        invalid.y = 0.0;
-        invalid.z = 0.0;
-        invalid.i = 0.0;
-        invalid.t = uintBitsToFloat(0x7F800000u);
-        medoids[idx] = invalid;
-        return;
-    }
+  if (idx >= unique_count) {
+    Point invalid;
+    invalid.x = 0.0;
+    invalid.y = 0.0;
+    invalid.z = 0.0;
+    invalid.i = 0.0;
+    invalid.t = uintBitsToFloat(0x7F800000u);
+    medoids[idx] = invalid;
+    return;
+  }
 
-    uint start = run_starts[idx];
-    uint end = run_ends[idx];
-    if (end <= start) {
-        return;
-    }
+  uint start = run_starts[idx];
+  uint end = run_ends[idx];
+  if (end <= start) {
+    return;
+  }
 
-    precise vec3 sum = vec3(0.0);
-    for (uint i = start; i < end; i++) {
-        Point p = selected_points[indices[i]];
-        sum += vec3(p.x, p.y, p.z);
-    }
+  precise vec3 sum = vec3(0.0);
+  for (uint i = start; i < end; i++) {
+    Point p = selected_points[indices[i]];
+    sum += vec3(p.x, p.y, p.z);
+  }
 
-    precise vec3 center = sum / float(end - start);
-    Point best = selected_points[indices[start]];
-    float best_dist = squared_distance_cpu_order(best, center);
-    for (uint i = start + 1u; i < end; i++) {
-        Point p = selected_points[indices[i]];
-        float dist = squared_distance_cpu_order(p, center);
-        if (dist < best_dist || (dist == best_dist && point_lexicographically_less(p, best))) {
-            best_dist = dist;
-            best = p;
-        }
+  precise vec3 center = sum / float(end - start);
+  Point best = selected_points[indices[start]];
+  float best_dist = squared_distance_cpu_order(best, center);
+  for (uint i = start + 1u; i < end; i++) {
+    Point p = selected_points[indices[i]];
+    float dist = squared_distance_cpu_order(p, center);
+    if (dist < best_dist || (dist == best_dist && point_lexicographically_less(p, best))) {
+      best_dist = dist;
+      best = p;
     }
+  }
 
-    medoids[idx] = best;
+  medoids[idx] = best;
 #endif
 
 #ifdef TIMESTAMP_KEYS
-    if (idx >= pc.n) {
-        return;
-    }
+  if (idx >= pc.n) {
+    return;
+  }
 
-    Point p = selected_points[indices[idx]];
-    if (pc.j == 5u) {
-        ivec3 grid = grid_pos(pc.resolution, vec3(p.x, p.y, p.z));
-        keys[idx] = hash_grid(grid) ^ int(0x80000000u);
-        return;
-    }
+  Point p = selected_points[indices[idx]];
+  if (pc.j == 5u) {
+    ivec3 grid = grid_pos(pc.resolution, vec3(p.x, p.y, p.z));
+    keys[idx] = hash_grid(grid) ^ int(0x80000000u);
+    return;
+  }
 
-    float value = p.t;
-    if (pc.j == 1u) value = p.x;
-    if (pc.j == 2u) value = p.y;
-    if (pc.j == 3u) value = p.z;
-    if (pc.j == 4u) value = p.i;
+  float value = p.t;
+  if (pc.j == 1u)
+    value = p.x;
+  if (pc.j == 2u)
+    value = p.y;
+  if (pc.j == 3u)
+    value = p.z;
+  if (pc.j == 4u)
+    value = p.i;
 
-    keys[idx] = int(floatBitsToUint(value));
+  keys[idx] = int(floatBitsToUint(value));
 #endif
 
 #ifdef FULL_KEYS
-    // Orders the whole cloud like the CPU's compare_point_timestamp: one stable
-    // radix pass per field, from the least significant (pc.j == 4, intensity)
-    // to the timestamp (pc.j == 0). The first pass starts from scan order.
-    if (idx >= pc.n) {
-        return;
-    }
-    if (pc.j == 4u) {
-        indices[idx] = idx;
-    }
-    uint src = pc.j == 4u ? idx : indices[idx];
-    // Point is x, y, z, i, t. pc.j is 0 for t and 1 to 4 for x, y, z, i.
-    uint field = pc.j == 0u ? 4u : pc.j - 1u;
-    keys[idx] = int(sortable_bits(input_bits[src * 5u + field]));
+  // Orders the whole cloud like the CPU's compare_point_timestamp: one stable
+  // radix pass per field, from the least significant (pc.j == 4, intensity)
+  // to the timestamp (pc.j == 0). The first pass starts from scan order.
+  if (idx >= pc.n) {
+    return;
+  }
+  if (pc.j == 4u) {
+    indices[idx] = idx;
+  }
+  uint src = pc.j == 4u ? idx : indices[idx];
+  uint field = pc.j == 0u ? 4u : pc.j - 1u;
+  keys[idx] = int(sortable_bits(input_bits[src * 5u + field]));
 #endif
 
 #ifdef GATHER
-    if (idx >= pc.n) {
-        return;
-    }
-    selected_points[idx] = input_points[indices[idx]];
+  if (idx >= pc.n) {
+    return;
+  }
+  selected_points[idx] = input_points[indices[idx]];
 #endif
 }

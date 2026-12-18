@@ -21,7 +21,6 @@ pub(crate) struct DownsampleScratchBuffers {
     selected: VulkanBuffer,
     medoids: VulkanBuffer,
     output_download: VulkanBuffer,
-    // The whole cloud sorted by time, for the full-scan output.
     full_download: VulkanBuffer,
     run_starts: VulkanBuffer,
     run_ends: VulkanBuffer,
@@ -33,7 +32,6 @@ pub(crate) struct DownsampleScratchBuffers {
     counter: VulkanBuffer,
     counter_download: VulkanBuffer,
     sorter_scratch: VulkanBuffer,
-    // See ScratchBuffers::sorter: the driver reclaims this at process exit.
     pub(crate) sorter: VrdxSorter,
     capacity: usize,
 }
@@ -593,7 +591,6 @@ pub fn downsample_and_sort_points_vulkan(
     );
     session.write_timestamp(state.timestamp_pool, 13);
 
-    // Then the whole cloud, into medoids, which is free again.
     let full_n = filtered_cloud.len();
     session.write_timestamp(state.timestamp_pool, 10);
     if sort_full {

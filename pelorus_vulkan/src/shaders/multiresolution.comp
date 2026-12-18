@@ -19,7 +19,6 @@ struct MRFit {
   float extent[2];
   float d;
 };
-// Kernels that read all four levels through their hash tables.
 #if defined(MR_QUERY) || defined(MR_COLLECT) || defined(MR_MISS)
 #define MR_LEVELS
 #endif
@@ -85,21 +84,20 @@ layout(std430, set = 0, binding = 15) buffer Flags { uint flags[]; };
 #ifdef MR_LEVELS
 // One cache for all levels; level l owns the slots after miss_base(l).
 layout(scalar, set = 0, binding = 16) MISS_QUALIFIER buffer MissSlots { MRMissSlot miss[]; };
-// Number of listed misses.
 layout(std430, set = 0, binding = 17) buffer MissCounter { uint miss_work_count; };
 #elif defined(MR_CACHE)
-// Hash table of the previous level version (cells1, fits1).
 layout(std430, set = 0, binding = 16) readonly buffer PreviousTable { uint table_previous[]; };
 #elif defined(MR_SELECT)
-// Cells per eviction bucket, EVICT_BUCKETS entries.
 layout(std430, set = 0, binding = 16) buffer Histogram { uint hist[]; };
 #else
 layout(std430, set = 0, binding = 16) readonly buffer Offsets { uint offsets[]; };
 #endif
 
 #ifdef MR_SELECT
-// The bucket the eviction ends in and the number of listed candidates.
-layout(std430, set = 0, binding = 17) buffer SelectState { uint select_bucket; uint select_count; };
+layout(std430, set = 0, binding = 17) buffer SelectState {
+  uint select_bucket;
+  uint select_count;
+};
 #endif
 
 bool key_less(ivec3 a, ivec3 b) {
@@ -306,7 +304,10 @@ int find_cell(uint l, ivec3 key) {
 #ifdef MR_CACHE
     uint index = table0[slot];
 #else
-    uint index = l == 0 ? table0[slot] : l == 1 ? table1[slot] : l == 2 ? table2[slot] : table3[slot];
+    uint index = l == 0   ? table0[slot]
+                 : l == 1 ? table1[slot]
+                 : l == 2 ? table2[slot]
+                          : table3[slot];
 #endif
     if (index == 0xffffffffu)
       return -1;
@@ -339,7 +340,6 @@ MRFit mr_neighborhood(uint l, ivec3 key) {
 }
 #endif
 #ifdef MR_CACHE
-// Looks a key up in the previous version of the level.
 int find_previous(ivec3 key) {
   if (pc.valid_size == 0)
     return -1;
@@ -393,24 +393,9 @@ bool evict_less(MRCell a, MRCell b) {
            hb = uint64_t(high_b) + uint64_t(age_b) * (a.count >> 32);
   return ha != hb ? ha > hb : low_a != low_b ? low_a > low_b : key_less(a.key, b.key);
 }
-// Eviction selection. A full sort ranks every cell of a level only to drop the
-// few that do not fit. Instead the cells are bucketed by the top 16 bits of
-// their age/support ratio in f32. The bit pattern of a non-negative f32 grows
-// with its value, so the buckets are ordered like evict_less, up to the f32
-// rounding of age, count and the division (about 2^-21 relative).
-//
-// Rounding can move a cell into the next bucket up or down. Buckets are 2^-8
-// wide or wider, so that only happens to a cell whose exact ratio lies within
-// the rounding of a bucket edge, and only across that one edge. Suppose a cell
-// that evict_less ranks among the evicted landed two or more buckets below B,
-// the bucket the eviction ends in. It then crossed the lower edge of its exact
-// bucket, so it sits at the bottom of that bucket. Every cell counted in B or
-// above has an exact ratio in the cell's exact bucket or higher, and in the
-// same bucket only after crossing its upper edge. All of them rank above the
-// cell, and they are at least as many as the evicted ones, which contradicts
-// the cell being evicted. So every evicted cell lies in B or above, or in the
-// bucket right below it. Only those candidates are sorted with the exact
-// comparison, and the result is the same set and order as a full sort.
+// Bucket eviction ratios by their top 16 f32 bits. Rounding can cross at
+// most one bucket edge, so include the bucket below the cutoff as well.
+// Sorting these candidates with evict_less preserves the full-sort result.
 const uint EVICT_BUCKETS = 65536u;
 uint evict_bucket(MRCell c) {
   if (c.count == uint64_t(0))
@@ -620,7 +605,6 @@ void main() {
       atomicAdd(hist[evict_bucket(input_cells[i])], 1u);
     }
   } else if (pc.j == 2u) {
-    // One workgroup. Lane t sums 256 buckets, counting down from the top.
     const uint per_lane = EVICT_BUCKETS / 256u;
     uint lane = gl_LocalInvocationID.x, top = EVICT_BUCKETS - 1u - lane * per_lane, sum = 0u;
     for (uint b = 0u; b < per_lane; b++)
@@ -716,7 +700,6 @@ void main() {
     for (uint probe = 0; probe < MISS_PROBES; probe++) {
       uint state = miss[base + slot].state;
       if ((state >> 1) != pc.scan_number) {
-        // Empty for this map version: claim it, still not ready.
         if (atomicCompSwap(miss[base + slot].state, state, pc.scan_number << 1) == state) {
           miss[base + slot].key = key;
           uint item = atomicAdd(miss_work_count, 1u);
@@ -747,7 +730,6 @@ void main() {
     if (i == 0)
       miss_work_count = 0;
   }
-  // Pass 2: one fit per listed absent cell.
   if (pc.scan_number == 0 || i >= min(miss_work_count, 4 * pc.n))
     return;
   MRMissWork item = miss_work[i];

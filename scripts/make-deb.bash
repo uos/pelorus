@@ -15,10 +15,10 @@ xml_ver=$(grep -Po '<\s*version\s*>\K[^<]+' package.xml)
 package_name=$(grep -Po '<\s*name\s*>\K[^<]+' package.xml)
 
 if [[ "$cargo_ver" != "$xml_ver" ]]; then
-    echo "Versions differ!" >&2
-    echo "   Cargo.toml  : $cargo_ver" >&2
-    echo "   package.xml : $xml_ver" >&2
-    exit 1
+  echo "Versions differ!" >&2
+  echo "   Cargo.toml  : $cargo_ver" >&2
+  echo "   package.xml : $xml_ver" >&2
+  exit 1
 fi
 
 shopt -s dotglob nullglob

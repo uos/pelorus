@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Serve the demo folder for development, with browser caching turned off.
 
 Browsers keep module workers and wasm cached, so after a rebuild a plain

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Fail when Pelorus is not on rerun's latest stable breaking-version line."""
 
 from __future__ import annotations
@@ -11,7 +10,6 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-
 CRATE = "rerun"
 CRATES_IO_URL = f"https://crates.io/api/v1/crates/{CRATE}"
 VERSION_REQUIREMENT = re.compile(
@@ -20,9 +18,7 @@ VERSION_REQUIREMENT = re.compile(
     r"(?:\.(?P<patch>0|[1-9]\d*))?\s*"
 )
 STABLE_VERSION = re.compile(
-    r"(?P<major>0|[1-9]\d*)\."
-    r"(?P<minor>0|[1-9]\d*)\."
-    r"(?P<patch>0|[1-9]\d*)"
+    r"(?P<major>0|[1-9]\d*)\." r"(?P<minor>0|[1-9]\d*)\." r"(?P<patch>0|[1-9]\d*)"
 )
 
 

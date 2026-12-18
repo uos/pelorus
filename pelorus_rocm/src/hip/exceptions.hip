@@ -3,12 +3,9 @@
 
 namespace rmagine {
 
-Exception::Exception(const std::string &msg) : std::runtime_error(msg.c_str()) {
-  m_msg = msg;
-}
+Exception::Exception(const std::string &msg) : std::runtime_error(msg.c_str()) { m_msg = msg; }
 
-Exception::Exception(const std::string &msg, const char *file, const char *func,
-                     int line)
+Exception::Exception(const std::string &msg, const char *file, const char *func, int line)
     : std::runtime_error(msg.c_str()) {
   std::ostringstream ss;
   ss << "\t" << msg << "\n";
@@ -24,8 +21,7 @@ Exception::~Exception() throw() {}
 
 HipException::HipException(const std::string &msg) : Exception(msg) {}
 
-HipException::HipException(const std::string &msg, const char *file,
-                             const char *func, int line)
+HipException::HipException(const std::string &msg, const char *file, const char *func, int line)
     : Exception(msg, file, func, line) {}
 
 HipException::~HipException() throw() {}

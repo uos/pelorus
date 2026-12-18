@@ -3,8 +3,7 @@
 
 #include <memory>
 
-namespace rmagine
-{
+namespace rmagine {
 
 class HipContext;
 class HipStream;

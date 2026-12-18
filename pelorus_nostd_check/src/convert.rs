@@ -12,12 +12,9 @@ use crate::stream::{CLOUD, IMU, MAGIC};
 
 ros_pointcloud2::impl_pointcloud2_for_ros2_interfaces_jazzy_serde!();
 
-/// Channel metadata that marks clouds marina stored compressed. The schema
-/// stays PointCloud2 and the payload is a cloudini `CompressedPointCloud2`.
 const CODEC_KEY: &str = "marina.pointcloud.codec";
 const CLOUDINI_CODEC: &str = "cloudini";
 
-/// The resolved configuration of `config`, postcard-encoded.
 fn resolve(config: &str) -> Result<Vec<u8>, Box<dyn Error>> {
     // The std build resolves the `.rl` file. Both builds then read the same LioConfig.
     let mut config = pelorus::load_config(Some(config))?;
@@ -42,7 +39,6 @@ pub fn convert(
     out: &str,
 ) -> Result<(), Box<dyn Error>> {
     let config = resolve(config)?;
-    // The bag is read as it streams, so its size does not matter.
     let file = std::fs::File::open(bag).map_err(|e| format!("reading {bag}: {e}"))?;
     let messages = mcap::io::MessageReader::new(io::BufReader::with_capacity(1 << 20, file));
     let out: Box<dyn Write> = if out == "-" {

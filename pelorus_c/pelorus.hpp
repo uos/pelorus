@@ -1,10 +1,4 @@
-/**
- * @file pelorus.hpp
- * @brief C++ convenience wrapper for Pelorus Odometry library
- *
- * Provides modern C++ wrapper classes and idioms for easier integration
- * with C++ projects.
- */
+/// C++ wrapper for Pelorus.
 
 #ifndef PELORUS_HPP
 #define PELORUS_HPP
@@ -29,18 +23,12 @@
 
 namespace pelorus {
 
-/**
- * @brief Exception thrown when Pelorus operations fail
- */
+/// Exception thrown when Pelorus operations fail
 class Exception : public std::runtime_error {
 public:
-  explicit Exception(const std::string &message)
-      : std::runtime_error(message) {}
+  explicit Exception(const std::string &message) : std::runtime_error(message) {}
 };
 
-/**
- * @brief Wrapper for pelorus_imu_msg
- */
 struct ImuMsg {
   int32_t timestamp_sec;
   uint32_t timestamp_nanosec;
@@ -52,33 +40,24 @@ struct ImuMsg {
   double linear_acceleration[3] = {0};
   double linear_acceleration_covariance[9] = {0};
 
-  /**
-   * @brief Convert to C struct for API calls
-   */
+  /// Convert to C struct for API calls
   pelorus_imu_msg to_c() const {
     pelorus_imu_msg msg;
     msg.timestamp_sec = timestamp_sec;
     msg.timestamp_nanosec = timestamp_nanosec;
     msg.frame_id = frame_id.c_str();
     std::memcpy(msg.orientation, orientation, sizeof(orientation));
-    std::memcpy(msg.orientation_covariance, orientation_covariance,
-                sizeof(orientation_covariance));
-    std::memcpy(msg.angular_velocity, angular_velocity,
-                sizeof(angular_velocity));
+    std::memcpy(msg.orientation_covariance, orientation_covariance, sizeof(orientation_covariance));
+    std::memcpy(msg.angular_velocity, angular_velocity, sizeof(angular_velocity));
     std::memcpy(msg.angular_velocity_covariance, angular_velocity_covariance,
                 sizeof(angular_velocity_covariance));
-    std::memcpy(msg.linear_acceleration, linear_acceleration,
-                sizeof(linear_acceleration));
-    std::memcpy(msg.linear_acceleration_covariance,
-                linear_acceleration_covariance,
+    std::memcpy(msg.linear_acceleration, linear_acceleration, sizeof(linear_acceleration));
+    std::memcpy(msg.linear_acceleration_covariance, linear_acceleration_covariance,
                 sizeof(linear_acceleration_covariance));
     return msg;
   }
 };
 
-/**
- * @brief Wrapper for pelorus_odom_msg
- */
 struct OdomMsg {
   int32_t timestamp_sec;
   uint32_t timestamp_nanosec;
@@ -86,24 +65,19 @@ struct OdomMsg {
   double twist_angular[3] = {0}; // Angular velocity [wx, wy, wz]
   double twist_covariance[36] = {0};
 
-  /**
-   * @brief Convert to C struct for API calls
-   */
+  /// Convert to C struct for API calls
   pelorus_odom_msg to_c() const {
     pelorus_odom_msg msg;
     msg.timestamp_sec = timestamp_sec;
     msg.timestamp_nanosec = timestamp_nanosec;
     std::memcpy(msg.twist_linear, twist_linear, sizeof(twist_linear));
     std::memcpy(msg.twist_angular, twist_angular, sizeof(twist_angular));
-    std::memcpy(msg.twist_covariance, twist_covariance,
-                sizeof(twist_covariance));
+    std::memcpy(msg.twist_covariance, twist_covariance, sizeof(twist_covariance));
     return msg;
   }
 };
 
-/**
- * @brief Wrapper for pelorus_odometry result
- */
+/// Wrapper for pelorus_odometry result
 class Odometry {
 public:
   Odometry() : valid_(false) {
@@ -124,7 +98,6 @@ public:
     }
   }
 
-  // Move semantics
   Odometry(Odometry &&other) noexcept
       : odom_(other.odom_), bias_(other.bias_), valid_(other.valid_) {
     other.valid_ = false;
@@ -147,105 +120,46 @@ public:
     return *this;
   }
 
-  // Disable copy
   Odometry(const Odometry &) = delete;
   Odometry &operator=(const Odometry &) = delete;
 
-  /**
-   * @brief Check if odometry data is valid
-   */
+  /// Check if odometry data is valid
   bool valid() const { return valid_; }
 
-  /**
-   * @brief Get raw pointer (use with caution)
-   */
+  /// Get raw pointer (use with caution)
   const pelorus_odometry *get() const { return valid_ ? &odom_ : nullptr; }
 
-  /**
-   * @brief Access timestamp (seconds)
-   */
+  /// Access timestamp (seconds)
   int32_t timestamp_sec() const { return valid_ ? odom_.timestamp_sec : 0; }
 
-  /**
-   * @brief Access timestamp (nanoseconds)
-   */
-  uint32_t timestamp_nanosec() const {
-    return valid_ ? odom_.timestamp_nanosec : 0;
-  }
+  /// Access timestamp (nanoseconds)
+  uint32_t timestamp_nanosec() const { return valid_ ? odom_.timestamp_nanosec : 0; }
 
-  /**
-   * @brief Access scan id corresponding to the input pointcloud
-   */
+  /// Access scan id corresponding to the input pointcloud
   uint64_t scan_id() const { return valid_ ? odom_.scan_id : 0; }
 
-  /**
-   * @brief Access position
-   */
   const double *position() const { return valid_ ? odom_.position : nullptr; }
 
-  /**
-   * @brief Access orientation (quaternion: w, x, y, z)
-   */
-  const double *orientation() const {
-    return valid_ ? odom_.orientation : nullptr;
-  }
+  /// Access orientation (quaternion: w, x, y, z)
+  const double *orientation() const { return valid_ ? odom_.orientation : nullptr; }
 
-  /**
-   * @brief Access linear velocity
-   */
-  const double *linear_velocity() const {
-    return valid_ ? odom_.linear_velocity : nullptr;
-  }
+  const double *linear_velocity() const { return valid_ ? odom_.linear_velocity : nullptr; }
 
-  /**
-   * @brief Access angular velocity
-   */
-  const double *angular_velocity() const {
-    return valid_ ? odom_.angular_velocity : nullptr;
-  }
+  const double *angular_velocity() const { return valid_ ? odom_.angular_velocity : nullptr; }
 
-  /**
-   * @brief Access accelerometer bias in the IMU frame
-   */
-  const double *accel_bias() const {
-    return valid_ ? bias_.accel_bias : nullptr;
-  }
+  /// Access accelerometer bias in the IMU frame
+  const double *accel_bias() const { return valid_ ? bias_.accel_bias : nullptr; }
 
-  /**
-   * @brief Access gyroscope bias in the IMU frame
-   */
-  const double *gyro_bias() const {
-    return valid_ ? bias_.gyro_bias : nullptr;
-  }
+  /// Access gyroscope bias in the IMU frame
+  const double *gyro_bias() const { return valid_ ? bias_.gyro_bias : nullptr; }
 
-  /**
-   * @brief Get number of points in the cloud
-   */
+  /// Get number of points in the cloud
   size_t num_points() const { return valid_ ? odom_.num_points : 0; }
 
-  /**
-   * @brief Access point cloud
-   */
-  const pelorus_point_xyzi *points() const {
-    return valid_ ? odom_.points : nullptr;
-  }
+  const pelorus_point_xyzi *points() const { return valid_ ? odom_.points : nullptr; }
 
-  /**
-   * @brief Get point cloud as PCL format (requires PCL headers)
-   * Convenience method that extracts the point cloud.
-   * The optional PCL integration is provided directly by pelorus.hpp when PCL
-   * headers are available.
-   *
-   * Usage:
-   *   auto cloud = odom.get_cloud_pcl<pcl::PointCloud<pcl::PointXYZI>::Ptr>();
-   */
+  /// Copies the cloud into PCL format when PCL headers are available.
   template <typename PointCloudPtr> PointCloudPtr get_cloud_pcl() const;
-
-  // Note: Eigen3 transformation methods are available as free functions when
-  // Eigen headers are available. Usage:
-  //   #include <pelorus.hpp>
-  //   auto transform = pelorus::eigen::to_transform(odom);
-  //   auto state = pelorus::eigen::OdometryState::from_pelorus(odom);
 
 private:
   pelorus_odometry odom_;
@@ -253,21 +167,15 @@ private:
   bool valid_;
 };
 
-/**
- * @brief Modern C++ wrapper for PelorusHandle
- */
+/// C++ wrapper for PelorusHandle
 class Pelorus {
 public:
-  /**
-   * @brief Callback function type for asynchronous odometry
-   */
+  /// Callback function type for asynchronous odometry
   using OdometryCallback = std::function<void(const pelorus_odometry *)>;
   using OdometryWithBiasCallback =
       std::function<void(const pelorus_odometry *, const pelorus_imu_bias *)>;
 
-  /**
-   * @brief Create Pelorus instance with default configuration
-   */
+  /// Create Pelorus instance with default configuration
   Pelorus() : Pelorus(static_cast<const char *>(nullptr)) {}
 
   /**
@@ -275,9 +183,9 @@ public:
    * @param config_path Path to .rl configuration file (nullptr for default)
    */
   explicit Pelorus(const char *config_path)
-      : handle_(pelorus_create(config_path), pelorus_destroy),
-        user_callback_(), callback_wrapper_(nullptr),
-        user_callback_with_bias_(), callback_with_bias_wrapper_(nullptr) {
+      : handle_(pelorus_create(config_path), pelorus_destroy), user_callback_(),
+        callback_wrapper_(nullptr), user_callback_with_bias_(),
+        callback_with_bias_wrapper_(nullptr) {
     if (!handle_) {
       throw Exception("Failed to create Pelorus handle");
     }
@@ -288,38 +196,29 @@ public:
    * @param opts Creation options
    */
   explicit Pelorus(const pelorus_create_options *opts)
-      : handle_(pelorus_create_with_options(opts), pelorus_destroy),
-        user_callback_(), callback_wrapper_(nullptr),
-        user_callback_with_bias_(), callback_with_bias_wrapper_(nullptr) {
+      : handle_(pelorus_create_with_options(opts), pelorus_destroy), user_callback_(),
+        callback_wrapper_(nullptr), user_callback_with_bias_(),
+        callback_with_bias_wrapper_(nullptr) {
     if (!handle_) {
       throw Exception("Failed to create Pelorus handle with options");
     }
   }
 
-  /**
-   * @brief Get library version
-   */
   static std::string version() { return pelorus_version(); }
 
-  /**
-   * @brief Add IMU measurement
-   */
+  /// Add IMU measurement
   void add_imu(const ImuMsg &imu) {
     auto c_msg = imu.to_c();
     pelorus_add_imu(handle_.get(), &c_msg);
   }
 
-  /**
-   * @brief Add odometry measurement
-   */
+  /// Add odometry measurement
   void add_odom(const OdomMsg &odom) {
     auto c_msg = odom.to_c();
     pelorus_add_odom(handle_.get(), &c_msg);
   }
 
-  /**
-   * @brief Add point cloud (PointCloud2 format)
-   */
+  /// Add point cloud (PointCloud2 format)
   uint64_t add_pointcloud(const pelorus_pointcloud2 &cloud) {
     return pelorus_add_pointcloud(handle_.get(), &cloud);
   }
@@ -331,11 +230,10 @@ public:
    * @param timestamp_sec Header timestamp seconds
    * @param timestamp_nanosec Header timestamp nanoseconds
    */
-  uint64_t add_points_xyzt(const float *points, size_t num_points,
-                           int32_t timestamp_sec, uint32_t timestamp_nanosec) {
-    return pelorus_add_points_xyzt_f32(handle_.get(), timestamp_sec,
-                                       timestamp_nanosec, nullptr, points,
-                                       num_points);
+  uint64_t add_points_xyzt(const float *points, size_t num_points, int32_t timestamp_sec,
+                           uint32_t timestamp_nanosec) {
+    return pelorus_add_points_xyzt_f32(handle_.get(), timestamp_sec, timestamp_nanosec, nullptr,
+                                       points, num_points);
   }
 
   /**
@@ -345,16 +243,12 @@ public:
    * @param timestamp_sec Header timestamp seconds
    * @param timestamp_nanosec Header timestamp nanoseconds
    */
-  uint64_t add_points_xyzit(const float *points, size_t num_points,
-                            int32_t timestamp_sec, uint32_t timestamp_nanosec) {
-    return pelorus_add_points_xyzit_f32(handle_.get(), timestamp_sec,
-                                        timestamp_nanosec, nullptr, points,
-                                        num_points);
+  uint64_t add_points_xyzit(const float *points, size_t num_points, int32_t timestamp_sec,
+                            uint32_t timestamp_nanosec) {
+    return pelorus_add_points_xyzit_f32(handle_.get(), timestamp_sec, timestamp_nanosec, nullptr,
+                                        points, num_points);
   }
 
-  /**
-   * @brief Status codes mirror the C `pelorus_status` enum.
-   */
   enum PelorusStatus {
     STATUS_OK = 0,
     STATUS_NO_DATA = 1,
@@ -382,8 +276,7 @@ public:
     pelorus_imu_bias bias_raw;
     std::memset(&odom_raw, 0, sizeof(odom_raw));
     std::memset(&bias_raw, 0, sizeof(bias_raw));
-    int status =
-        pelorus_try_recv_with_bias(handle_.get(), &odom_raw, &bias_raw);
+    int status = pelorus_try_recv_with_bias(handle_.get(), &odom_raw, &bias_raw);
     if (status == STATUS_OK) {
       return RecvResult{status, Odometry(odom_raw, bias_raw)};
     }
@@ -408,16 +301,6 @@ public:
   }
 
   /**
-   * @brief Receive odometry for a specific scan id (blocking)
-   * @param scan_id The scan id to wait for
-   * @return Odometry object (check .valid() for success)
-   */
-  /**
-   * @brief Set callback for asynchronous odometry
-   * @param callback Function to call when odometry is available (nullptr to
-   * disable)
-   */
-  /**
    * @brief Set callback for asynchronous odometry
    * @param callback Function to call when odometry is available (nullptr to
    * disable)
@@ -425,10 +308,8 @@ public:
    */
   int set_callback(OdometryCallback callback) {
     if (callback) {
-      // Store the callback
       user_callback_ = callback;
 
-      // Create a wrapper that bridges C and C++
       callback_wrapper_ = [](const pelorus_odometry *odom, void *user_data) {
         auto *self = static_cast<Pelorus *>(user_data);
         if (self->user_callback_) {
@@ -438,7 +319,6 @@ public:
 
       return pelorus_set_callback(handle_.get(), callback_wrapper_, this);
     } else {
-      // Disable callback
       user_callback_ = nullptr;
       callback_wrapper_ = nullptr;
       return pelorus_set_callback(handle_.get(), nullptr, nullptr);
@@ -454,17 +334,15 @@ public:
   int set_callback_with_bias(OdometryWithBiasCallback callback) {
     if (callback) {
       user_callback_with_bias_ = callback;
-      callback_with_bias_wrapper_ =
-          [](const pelorus_odometry *odom, const pelorus_imu_bias *bias,
-             void *user_data) {
-            auto *self = static_cast<Pelorus *>(user_data);
-            if (self->user_callback_with_bias_) {
-              self->user_callback_with_bias_(odom, bias);
-            }
-          };
+      callback_with_bias_wrapper_ = [](const pelorus_odometry *odom, const pelorus_imu_bias *bias,
+                                       void *user_data) {
+        auto *self = static_cast<Pelorus *>(user_data);
+        if (self->user_callback_with_bias_) {
+          self->user_callback_with_bias_(odom, bias);
+        }
+      };
 
-      return pelorus_set_callback_with_bias(handle_.get(),
-                                            callback_with_bias_wrapper_, this);
+      return pelorus_set_callback_with_bias(handle_.get(), callback_with_bias_wrapper_, this);
     }
 
     user_callback_with_bias_ = nullptr;
@@ -477,13 +355,11 @@ private:
   OdometryCallback user_callback_;
   void (*callback_wrapper_)(const pelorus_odometry *, void *);
   OdometryWithBiasCallback user_callback_with_bias_;
-  void (*callback_with_bias_wrapper_)(const pelorus_odometry *,
-                                      const pelorus_imu_bias *, void *);
+  void (*callback_with_bias_wrapper_)(const pelorus_odometry *, const pelorus_imu_bias *, void *);
 };
 
 } // namespace pelorus
 
-// Optional helpers: enable only when dependencies are present
 #if defined(PELORUS_HAVE_EIGEN) && PELORUS_HAVE_EIGEN
 #include <Eigen/Core>
 #include <Eigen/Geometry>
@@ -535,12 +411,9 @@ inline Eigen::Affine3d to_affine(const Odometry &odom) {
   return transform;
 }
 
-inline Eigen::Matrix4d to_matrix(const Odometry &odom) {
-  return to_transform(odom).matrix();
-}
+inline Eigen::Matrix4d to_matrix(const Odometry &odom) { return to_transform(odom).matrix(); }
 
-inline Eigen::Matrix<double, 6, 6>
-get_pose_covariance(const pelorus_odometry &odom) {
+inline Eigen::Matrix<double, 6, 6> get_pose_covariance(const pelorus_odometry &odom) {
   Eigen::Matrix<double, 6, 6> cov;
   for (int i = 0; i < 6; i++) {
     for (int j = 0; j < 6; j++) {
@@ -550,8 +423,7 @@ get_pose_covariance(const pelorus_odometry &odom) {
   return cov;
 }
 
-inline Eigen::Matrix<double, 6, 6>
-get_twist_covariance(const pelorus_odometry &odom) {
+inline Eigen::Matrix<double, 6, 6> get_twist_covariance(const pelorus_odometry &odom) {
   Eigen::Matrix<double, 6, 6> cov;
   for (int i = 0; i < 6; i++) {
     for (int j = 0; j < 6; j++) {
@@ -565,8 +437,8 @@ struct OdometryState {
   Eigen::Isometry3d transform;           ///< Pose as transformation matrix
   Eigen::Vector3d linear_velocity;       ///< Linear velocity
   Eigen::Vector3d angular_velocity;      ///< Angular velocity
-  Eigen::Vector3d accel_bias;             ///< Accelerometer bias in IMU frame
-  Eigen::Vector3d gyro_bias;              ///< Gyroscope bias in IMU frame
+  Eigen::Vector3d accel_bias;            ///< Accelerometer bias in IMU frame
+  Eigen::Vector3d gyro_bias;             ///< Gyroscope bias in IMU frame
   Eigen::Matrix<double, 6, 6> pose_cov;  ///< Pose covariance
   Eigen::Matrix<double, 6, 6> twist_cov; ///< Twist covariance
   int32_t timestamp_sec;                 ///< Timestamp seconds
@@ -616,21 +488,16 @@ struct EIGEN_ALIGN16 PointXYZIT {
 };
 } // namespace pcl
 
-POINT_CLOUD_REGISTER_POINT_STRUCT(
-    pcl::PointXYZIT,
-    (float, x, x)(float, y, y)(float, z, z)(float, intensity,
-                                            intensity)(uint32_t, t, t))
+POINT_CLOUD_REGISTER_POINT_STRUCT(pcl::PointXYZIT, (float, x, x)(float, y, y)(float, z, z)(
+                                                       float, intensity, intensity)(uint32_t, t, t))
 
 namespace pelorus {
 namespace pcl_helpers {
-inline float timestamp_to_float(uint32_t t_ns) {
-  return static_cast<float>(t_ns);
-}
+inline float timestamp_to_float(uint32_t t_ns) { return static_cast<float>(t_ns); }
 
-inline ::pcl::PointCloud<::pcl::PointXYZI>::Ptr
-to_pcl_cloud(const pelorus_point_xyzi *points, size_t num_points) {
-  auto cloud = ::pcl::PointCloud<::pcl::PointXYZI>::Ptr(
-      new ::pcl::PointCloud<::pcl::PointXYZI>());
+inline ::pcl::PointCloud<::pcl::PointXYZI>::Ptr to_pcl_cloud(const pelorus_point_xyzi *points,
+                                                             size_t num_points) {
+  auto cloud = ::pcl::PointCloud<::pcl::PointXYZI>::Ptr(new ::pcl::PointCloud<::pcl::PointXYZI>());
 
   if (!points || num_points == 0) {
     return cloud;
@@ -651,10 +518,8 @@ to_pcl_cloud(const pelorus_point_xyzi *points, size_t num_points) {
   return cloud;
 }
 
-inline void
-add_pointcloud(Pelorus &pelorus,
-               const ::pcl::PointCloud<::pcl::PointXYZIT>::Ptr &cloud,
-               int32_t timestamp_sec, uint32_t timestamp_nanosec) {
+inline void add_pointcloud(Pelorus &pelorus, const ::pcl::PointCloud<::pcl::PointXYZIT>::Ptr &cloud,
+                           int32_t timestamp_sec, uint32_t timestamp_nanosec) {
   std::vector<float> points;
   points.reserve(cloud->size() * 5);
   for (size_t i = 0; i < cloud->size(); i++) {
@@ -666,8 +531,7 @@ add_pointcloud(Pelorus &pelorus,
     points.push_back(timestamp_to_float(pt.t));
   }
 
-  pelorus.add_points_xyzit(points.data(), cloud->size(), timestamp_sec,
-                           timestamp_nanosec);
+  pelorus.add_points_xyzit(points.data(), cloud->size(), timestamp_sec, timestamp_nanosec);
 }
 
 } // namespace pcl_helpers
@@ -677,17 +541,14 @@ add_pointcloud(Pelorus &pelorus,
 namespace pcl {
 using PointXYZIT = ::pcl::PointXYZIT;
 
-inline void
-add_pointcloud(Pelorus &pelorus,
-               const ::pcl::PointCloud<::pcl::PointXYZIT>::Ptr &cloud,
-               int32_t timestamp_sec, uint32_t timestamp_nanosec) {
+inline void add_pointcloud(Pelorus &pelorus, const ::pcl::PointCloud<::pcl::PointXYZIT>::Ptr &cloud,
+                           int32_t timestamp_sec, uint32_t timestamp_nanosec) {
   pcl_helpers::add_pointcloud(pelorus, cloud, timestamp_sec, timestamp_nanosec);
 }
 
 } // namespace pcl
 
-template <typename PointCloudPtr>
-PointCloudPtr Odometry::get_cloud_pcl() const {
+template <typename PointCloudPtr> PointCloudPtr Odometry::get_cloud_pcl() const {
   if (!valid_) {
     return PointCloudPtr(new typename PointCloudPtr::element_type());
   }

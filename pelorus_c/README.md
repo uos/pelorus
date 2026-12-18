@@ -33,7 +33,8 @@ sudo make install
 - `PELORUS_FEATURE_NO_IMU_SYNC` - Disable IMU synchronization (default: OFF)
 - `PELORUS_FEATURE_LARGE_PROCESSING_QUEUE` - Use larger internal processing queues (default: OFF)
 
-Select at most one GPU backend. Metal is available on macOS. CUDA requires a
+CUDA, Vulkan and ROCm can be built together. Metal cannot be combined with them.
+Metal is available on macOS. CUDA requires a
 supported NVIDIA CUDA installation. Vulkan requires a compatible Vulkan device
 and driver. ROCm requires the HIP compiler and runtime of ROCm and an AMD GPU
 it supports. If no GPU backend is selected, Pelorus uses the CPU backend.
@@ -54,8 +55,15 @@ cargo build --package pelorus_c --release
 # Select one GPU backend when needed:
 cargo build --package pelorus_c --release --features cuda
 cargo build --package pelorus_c --release --features vulkan
+cargo build --package pelorus_c --release --features rocm
 cargo build --package pelorus_c --release --features metal
 ```
+
+For AMD GPUs on Linux, install [ROCm](../docs/docs/install.md#rocm) and build with
+`-DPELORUS_FEATURE_ROCM=ON` in CMake or `--features rocm` in Cargo. Set
+`parallelism.backend = ROCm` in the `.rl` configuration passed to the library.
+`Auto` prefers Vulkan when both are available. ROCm builds need the HIP runtime
+on the machine running the application.
 
 ## Using the Library
 
@@ -79,7 +87,7 @@ gcc my_app.c $(pkg-config --cflags --libs pelorus) -o my_app
 
 ### C++ Wrapper
 
-A modern C++ wrapper is available in `pelorus.hpp`.
+The C++ wrapper is in `pelorus.hpp`.
 
 ```cpp
 #include <pelorus.hpp>
@@ -87,19 +95,17 @@ A modern C++ wrapper is available in `pelorus.hpp`.
 
 int main() {
     pelorus::Pelorus pelorus;
-    
-    // Add measurements
+
     pelorus::ImuMsg imu;
     // ... fill IMU data ...
     pelorus.add_imu(imu);
-    
-    // Receive odometry
+
     auto res = pelorus.try_recv();
     if (res.status == pelorus::Pelorus::STATUS_OK) {
         const auto &odom = res.odom;
         std::cout << "Position: " << odom.position()[0] << "\n";
     }
-    
+
     return 0;
 }
 ```
@@ -115,7 +121,6 @@ For projects using the Point Cloud Library (PCL):
 
 pelorus::Pelorus pelorus;
 
-// Convert and add PCL cloud to Pelorus
 pcl::PointCloud<pelorus::pcl::PointXYZIT>::Ptr cloud(
     new pcl::PointCloud<pelorus::pcl::PointXYZIT>());
 // ... fill cloud ...
@@ -207,35 +212,33 @@ existing `pelorus_odometry` structure. The C++ wrapper uses these APIs
 automatically and exposes `Odometry::accel_bias()` and
 `Odometry::gyro_bias()`.
 
-### 1. Non-blocking (Polling)
+### Polling
 Use `pelorus_try_recv()` for non-blocking checks:
 ```c
 pelorus_odometry odom;
 int status = pelorus_try_recv(pelorus, &odom);
 if (status == PELORUS_STATUS_OK) {
-    // Process odometry
     pelorus_free_odometry(&odom);
 } else if (status == PELORUS_STATUS_NO_DATA) {
     // No data available yet
 } else if (status == PELORUS_STATUS_CALLBACK_SET) {
-    // Callback mode is active; polling APIs are unavailable
+    // Polling is unavailable while a callback is set.
 }
 ```
 
-### 2. Blocking (Synchronous)
+### Blocking
 Use `pelorus_recv()` to wait for results:
 ```c
 pelorus_odometry odom;
 int status = pelorus_recv(pelorus, &odom);  // Blocks until data available
 if (status == PELORUS_STATUS_OK) {
-    // Process odometry
     pelorus_free_odometry(&odom);
 } else if (status == PELORUS_STATUS_CALLBACK_SET) {
-    // Callback mode is active; cannot use blocking APIs
+    // Blocking receive is unavailable while a callback is set.
 }
 ```
 
-### 3. Callback (Asynchronous)
+### Callback
 Use `pelorus_set_callback()` for event-driven processing:
 ```c
 void odometry_callback(const pelorus_odometry *odom, void *user_data) {
@@ -243,10 +246,8 @@ void odometry_callback(const pelorus_odometry *odom, void *user_data) {
     // No need to call pelorus_free_odometry() - handled automatically
 }
 
-// Register callback
 pelorus_set_callback(pelorus, odometry_callback, user_data);
 
-// Disable callback
 pelorus_set_callback(pelorus, NULL, NULL);
 ```
 
@@ -281,7 +282,6 @@ All of these are internally converted into a PointCloud2 with `x,y,z,intensity,t
 
 ## Threading Model
 
-The API is designed to be simple from the caller's perspective:
 - `pelorus_add_imu()`, `pelorus_add_odom()`, and `pelorus_add_pointcloud()` return immediately
 - Processing happens asynchronously in background threads
 - `pelorus_try_recv()` is non-blocking and returns immediately
@@ -296,18 +296,9 @@ The API is designed to be simple from the caller's perspective:
 
 ## Timestamp semantics
 
-Pelorus uses two timestamp levels:
-
-1. **IMU/Odom timestamps** (`timestamp_sec` + `timestamp_nanosec`)
-    - Absolute timestamps (typically epoch / ROS time) used for synchronization.
-
-2. **Lidar timestamps**
-    - `pelorus_pointcloud2.header_timestamp_sec/nanosec`: absolute reference time for the scan.
-    - Per-point field `t` (if provided): `uint32` **nanoseconds offset**, **non-negative** and **forward in time** relative to the scan header timestamp.
-
-The effective point time is:
-
-`point_time_abs = header_time_abs + (t * 1e-9)`
+IMU and odometry use absolute `timestamp_sec`/`timestamp_nanosec` timestamps.
+`pelorus_pointcloud2.header_timestamp_sec/nanosec` gives the scan's absolute time.
+Per-point `t` is a non-negative `uint32` nanosecond offset after that time.
 
 ### Pelorus expects a simplified, single-row (unstructured) little-endian `PointCloud2`.
 

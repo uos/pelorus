@@ -24,7 +24,6 @@ struct Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        // This runs exactly once when the last Arc is dropped.
         unsafe {
             ffi::cuda_destroy_stream(self.raw);
         }
@@ -124,7 +123,6 @@ pub fn get_cuda_metadata() -> Option<CudaMetadata> {
     })
 }
 
-// GPU Timing state
 static TIMING_STATE: std::sync::OnceLock<std::sync::Mutex<CudaTimingState>> =
     std::sync::OnceLock::new();
 
@@ -359,7 +357,6 @@ pub fn init_map(
         "Capacity is not a power of 2"
     );
 
-    // Register cleanup hook on first init
     ensure_cleanup_registered();
 
     let my_stream = stream.stream.raw;
@@ -444,7 +441,6 @@ pub fn get_map_size() -> u32 {
 
 pub fn cleanup_map() {
     unsafe { ffi::cuda_cleanup_map() }
-    // Clean up timing events
     if let Some(state) = TIMING_STATE.get() {
         let mut timing = state.lock().unwrap();
         unsafe {
@@ -473,7 +469,6 @@ static CLEANUP_GUARD: std::sync::Once = std::sync::Once::new();
 
 fn ensure_cleanup_registered() {
     CLEANUP_GUARD.call_once(|| {
-        // Register cleanup to run at program exit, before global destructors
         extern "C" fn cleanup_at_exit() {
             unsafe { ffi::cuda_cleanup_map() }
         }
@@ -746,7 +741,6 @@ fn image_view(view: &ffi::IntensityView) -> Option<pelorus_localmap::ImageView> 
 }
 
 impl IntensityHost {
-    /// Take the views of the last integration into the cache.
     fn settle(&mut self, stream: &Stream) {
         if self.pending.is_empty() {
             return;
@@ -776,7 +770,6 @@ impl IntensityHost {
         self.pending.clear();
     }
 
-    /// The device holds `points` for the selection and the integration.
     fn expect_scan(&self, points: &[PointXYZIT]) {
         assert_eq!(
             self.loaded,
@@ -810,7 +803,6 @@ impl IntensityHost {
         }
     }
 
-    /// Bring the cache up to date with the device.
     fn sync(&mut self, stream: &Stream) {
         self.settle(stream);
         self.release_freed();
@@ -1061,12 +1053,6 @@ impl CudaIntensity {
                 host.down.len() as u32,
             )
         } as usize;
-        // The device hands the points over in the cell order the candidates
-        // sort them into, ascending inside a cell. The stable sort keeps that
-        // order, so the candidates equal those of an ascending input, and the
-        // sort finds the input already sorted.
-        // The intensities are the ones the device holds, normalized there
-        // or on the host.
         let down: Vec<usize> = host.down[..n].iter().map(|d| d.index as usize).collect();
         let intensities: Vec<f32> = host.down[..n].iter().map(|d| d.intensity).collect();
         let candidates = pelorus_localmap::IntensityCandidates::from_device(

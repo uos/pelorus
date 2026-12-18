@@ -24,12 +24,9 @@ ros_pointcloud2::impl_pointcloud2_for_ros2_interfaces_jazzy_serde!();
 
 const POINTCLOUD2: &str = "sensor_msgs/msg/PointCloud2";
 const IMU: &str = "sensor_msgs/msg/Imu";
-/// Channel metadata that marks clouds marina stored compressed. The schema
-/// stays PointCloud2 and the payload is a cloudini `CompressedPointCloud2`.
 const CODEC_KEY: &str = "marina.pointcloud.codec";
 const CLOUDINI_CODEC: &str = "cloudini";
 
-/// How a cloud channel stores its clouds.
 #[derive(Clone, Copy)]
 enum CloudCodec {
     Plain,
@@ -53,7 +50,7 @@ fn decode_cloud(data: &[u8], codec: CloudCodec) -> Result<pelorus::PointCloud2Ms
     }
 }
 
-/// What [`McapBag::next`] stopped at.
+/// Result of [`McapBag::next`].
 #[wasm_bindgen]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BagStep {
@@ -353,7 +350,6 @@ impl McapBag {
         if pending.is_some() {
             return Ok(BagStep::NeedData);
         }
-        // Clouds wait for the IMU initialization, which needs IMU messages.
         if imu_channels.is_empty() && !odometer.inner.imu_initialized() {
             return Err(js_error(
                 "no IMU topic is replayed, but the configuration expects an IMU. \

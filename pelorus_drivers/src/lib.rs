@@ -217,7 +217,6 @@ impl DriverManager {
                 participants: enabled_driver_count,
             })
         });
-        // `unused_mut` when the crate is built without any driver feature.
         #[allow(unused_mut)]
         let mut launchers: Vec<DriverLauncher> = Vec::new();
         #[cfg(feature = "velodyne-driver")]

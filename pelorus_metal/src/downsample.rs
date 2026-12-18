@@ -187,16 +187,9 @@ pub fn downsample_points_metal_impl(
     let download_ms = download_start.elapsed().as_secs_f64() * 1000.0;
 
     let timestamp_sort_start = std::time::Instant::now();
-    // Must be a *total* order over the whole point, matching
-    // `compare_point_timestamp` in pelorus_sync (which is what the CPU and
-    // CUDA/Vulkan paths sort by). Ordering on `timestamp` alone is not enough:
-    // a scan has many points per timestamp tick, and this is an unstable sort,
-    // so tied points would keep whatever order `downsample_rle` happened to
-    // produce — and that order comes from an atomic race, which made the whole
-    // Metal backend nondeterministic run to run. Comparing the remaining
-    // fields makes the result a function of the medoid *set* alone.
-    // The key of `pelorus_sync::sortable_f32`, so -0 equals +0 and NaN has a
-    // fixed place, again matching the CPU comparator.
+    // Break timestamp ties as in pelorus_sync::compare_point_timestamp.
+    // Atomic insertion order is nondeterministic.
+    // sortable_f32 equates signed zeros and gives NaN a fixed position.
     let key = |value: f32| -> u32 {
         if value == 0.0 {
             return 0x8000_0000;

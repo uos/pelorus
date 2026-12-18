@@ -32,7 +32,7 @@ const FRAME_DURATION_SECS: f64 = 0.1;
 /// than reordering. Mirrors `SplitStrategyBySeq::RANGE` in RoboSense rs_driver.
 const SEQUENCE_REWIND_SLACK: u16 = 10;
 
-/// How long the startup clock report samples before it prints.
+/// Sampling duration for the startup clock report.
 const SYNC_REPORT_WINDOW: Duration = Duration::from_secs(3);
 /// Drift measured at startup is projected this far ahead to decide whether it
 /// will exhaust the configured skew budget.
@@ -77,7 +77,6 @@ impl ChannelLayout {
     }
 }
 
-/// Everything about a model that the decoder varies on.
 #[derive(Debug, Clone, Copy)]
 struct ModelSpec {
     packet_size: usize,
@@ -98,7 +97,6 @@ struct ModelSpec {
 impl ModelSpec {
     fn for_model(model: RobosenseModel) -> Self {
         match model {
-            // 32 + 25 * (2 + 5 * 9) + 3 = 1210
             RobosenseModel::M1 => Self {
                 packet_size: 1210,
                 blocks_per_packet: 25,
@@ -110,7 +108,6 @@ impl ModelSpec {
                 minimum_range_m: 0.2,
                 maximum_range_m: 200.0,
             },
-            // 32 + 25 * (2 + 5 * 10) + 4 + 4 + 2 = 1342
             RobosenseModel::M2 => Self {
                 packet_size: 1342,
                 blocks_per_packet: 25,
@@ -122,7 +119,6 @@ impl ModelSpec {
                 minimum_range_m: 0.2,
                 maximum_range_m: 250.0,
             },
-            // 32 + 96 * (2 + 1 * 10) + 16 = 1200
             RobosenseModel::E1 => Self {
                 packet_size: 1200,
                 blocks_per_packet: 96,
@@ -134,7 +130,6 @@ impl ModelSpec {
                 minimum_range_m: 0.0,
                 maximum_range_m: 200.0,
             },
-            // 32 + 50 * (1 + 2 * 13) + 16 + 4 + 2 = 1404
             RobosenseModel::Mx => Self {
                 packet_size: 1404,
                 blocks_per_packet: 50,
@@ -194,7 +189,7 @@ fn parse_sensor_timestamp(header: &[u8]) -> Stamp {
     Stamp(seconds as i64 * 1_000_000_000 + micros as i64 * 1_000)
 }
 
-/// What the sensor clock did against the host clock during startup.
+/// Sensor-to-host clock comparison during startup.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct SyncReport {
     samples: u64,
@@ -700,7 +695,6 @@ mod tests {
         }
     }
 
-    /// Build an MSOP packet whose first channel of the first block is populated.
     fn packet(spec: &ModelSpec, sequence: u16) -> Vec<u8> {
         let mut packet = vec![0u8; spec.packet_size];
         packet[0..4].copy_from_slice(&MSOP_ID);
@@ -846,7 +840,6 @@ mod tests {
         let spec = ModelSpec::for_model(RobosenseModel::M1);
         let mut first = packet(&spec, 100);
         let channel = HEADER_SIZE + spec.block_header_size;
-        // 0.05 m is below the 0.2 m minimum range.
         first[channel..channel + 2].copy_from_slice(&10u16.to_be_bytes());
         first[channel + 2..channel + 4].copy_from_slice(&(ANGLE_OFFSET as u16).to_be_bytes());
         first[channel + 4..channel + 6].copy_from_slice(&(ANGLE_OFFSET as u16).to_be_bytes());
@@ -879,7 +872,6 @@ mod tests {
         // Within the slack window: a late packet, not a new frame.
         assert!(!splitter.is_frame_start(35));
         assert!(!splitter.is_frame_start(41));
-        // Far below: the counter restarted.
         assert!(splitter.is_frame_start(0));
         assert!(!splitter.is_frame_start(1));
     }
@@ -914,7 +906,6 @@ mod tests {
     fn sync_monitor_reports_once_after_the_window_closes() {
         let mut monitor = SyncMonitor::default();
         let start = Instant::now();
-        // Inside the window: sampling, no report yet.
         assert!(
             monitor
                 .observe(Stamp::from_secs(100.0), Stamp::from_secs(100.0), start)

@@ -6,38 +6,40 @@ layout(std430, set = 0, binding = 4) readonly buffer UniqueKeys { int unique_key
 layout(std430, set = 0, binding = 15) readonly buffer IsNew { uint is_new[]; };
 layout(std430, set = 0, binding = 16) readonly buffer NewOffset { uint new_offset[]; };
 layout(std430, set = 0, binding = 10) readonly buffer Counters {
-    uint unique_count;
-    uint add_cursor_in;  // Previous add_cursor value (snapshot before this scan)
-    uint lru_cursor;
+  uint unique_count;
+  uint add_cursor_in; // Previous add_cursor value (snapshot before this scan)
+  uint lru_cursor;
 };
 layout(std430, set = 0, binding = 14) buffer DistKeys { int dist_keys[]; };
 layout(std430, set = 0, binding = 11) readonly buffer LRUMapping { uint lru_mapping[]; };
 layout(std430, set = 0, binding = 5) buffer TargetIndices { uint target_indices[]; };
 
 void main() {
-    uint idx = gl_GlobalInvocationID.x;
-    if (idx >= unique_count) return;
-    if (is_new[idx] == 0u) return; // Only process new keys
+  uint idx = gl_GlobalInvocationID.x;
+  if (idx >= unique_count)
+    return;
+  if (is_new[idx] == 0u)
+    return; // Only process new keys
 
-    int key = unique_keys[idx];
-    uint prev_add = add_cursor_in;
-    uint cum = new_offset[idx];
-    uint abs_pos = prev_add + cum;
+  int key = unique_keys[idx];
+  uint prev_add = add_cursor_in;
+  uint cum = new_offset[idx];
+  uint abs_pos = prev_add + cum;
 
-    if (abs_pos < pc.dist_cap) {
-        // Normal slot within capacity
-        uint slot = abs_pos;
-        dist_keys[slot] = key;
-        target_indices[idx] = slot;
+  if (abs_pos < pc.dist_cap) {
+    // Normal slot within capacity
+    uint slot = abs_pos;
+    dist_keys[slot] = key;
+    target_indices[idx] = slot;
+  } else {
+    // Overflow: use each LRU victim at most once for this scan.
+    uint lru_pos = abs_pos - pc.dist_cap;
+    if (lru_pos < pc.dist_cap) {
+      uint victim = lru_mapping[lru_pos];
+      dist_keys[victim] = key;
+      target_indices[idx] = victim;
     } else {
-        // Overflow: use each LRU victim at most once for this scan.
-        uint lru_pos = abs_pos - pc.dist_cap;
-        if (lru_pos < pc.dist_cap) {
-            uint victim = lru_mapping[lru_pos];
-            dist_keys[victim] = key;
-            target_indices[idx] = victim;
-        } else {
-            target_indices[idx] = 0xFFFFFFFFu;
-        }
+      target_indices[idx] = 0xFFFFFFFFu;
     }
+  }
 }

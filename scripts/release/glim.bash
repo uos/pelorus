@@ -36,7 +36,7 @@ DEB_NAME="libpelorus_glim_odometry"
 set_deb_metadata() {
   local key=$1 value=$2 tmp
   tmp=$(mktemp)
-  toml set "$updatetoml" "package.metadata.deb.$key" "$value" >"$tmp"
+  toml set "$updatetoml" "package.metadata.deb.$key" "$value" > "$tmp"
   mv "$tmp" "$updatetoml"
 }
 

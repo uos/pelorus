@@ -220,8 +220,6 @@ impl GyrInt {
 
 #[derive(Debug)]
 pub struct ImuProcess {
-    // lidar to imu transform
-    //transform_imu_lidar: SE3,
     last_lidar_stamp: Option<Stamp>,
     last_imu: Option<ImuMsg>,
     pub gyr_int: GyrInt,
@@ -288,7 +286,6 @@ impl ImuProcess {
                 .group_mul(transform_imu_lidar)
         }
 
-        // quat from rot mat
         let rot3 = pelorus_core::math::rotation_from_matrix(&t_l_be.rotation().matrix());
         let quat = UnitQuaternion::from_rotation_matrix(&rot3);
         let trans = Translation3::from(t_l_be.translation());

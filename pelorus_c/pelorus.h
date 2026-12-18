@@ -133,16 +133,10 @@ extern "C" {
 #endif // __cplusplus
 
 /**
- * Create a new Pelorus instance with full LIO pipeline
+ * Creates an instance from a `.rl` path, or defaults for NULL. Returns null on error.
  *
  * # Safety
  * This function is safe to call from C, but the returned handle must be freed with `pelorus_destroy`.
- *
- * # Parameters
- * - `config_path`: Optional path to a `.rl` configuration file. Pass NULL to use default configuration.
- *
- * # Returns
- * Opaque handle to Pelorus instance, or null on error
  */
 struct PelorusHandle *pelorus_create(const char *config_path);
 
@@ -237,12 +231,6 @@ uint64_t pelorus_add_points_xyzit_f32(struct PelorusHandle *handle,
 /**
  * Try to receive odometry from Pelorus (non-blocking)
  *
- * This function retrieves the latest odometry estimate including:
- * - Position and orientation (pose)
- * - Linear and angular velocity (twist)
- * - Covariance matrices
- * - Registered point cloud
- *
  * # Safety
  * - `handle` must be a valid pointer returned from `pelorus_create`
  * - `result` must be a valid pointer to write the result
@@ -270,9 +258,6 @@ int32_t pelorus_try_recv_with_bias(struct PelorusHandle *handle,
 
 /**
  * Blocking receive odometry from Pelorus (synchronous)
- *
- * This function blocks until odometry data is available or an error occurs.
- * Use this for synchronous processing where you want to wait for each result.
  *
  * # Safety
  * - `handle` must be a valid pointer returned from `pelorus_create`

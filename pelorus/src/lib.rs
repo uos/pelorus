@@ -363,7 +363,6 @@ fn laser_scan_cloud_msg(scan: &LaserScan<'_>) -> PointCloud2Msg {
     })
 }
 
-/// A laser scan needs the 2D mode its configuration selects.
 fn require_planar(planar: bool) -> Result<(), Error> {
     if planar {
         Ok(())
@@ -600,29 +599,10 @@ fn configure_thread_pool(num_threads: usize) {
     );
 }
 
-// ---------- public API ----------
-
-/// Handle for the Pelorus lidar-inertial odometry pipeline.
-///
-/// Manages the full processing pipeline: IMU pre-integration, point-cloud
-/// undistortion, scan registration, and state estimation.  Dropping the handle
-/// shuts the pipeline down gracefully.
-///
-/// The stages run on their own threads, as in the pipelined driver of
-/// `pelorus offline`: preprocessing, synchronization with the IMU, and
-/// registration. The next scan is preprocessed while the current one registers.
-/// No input is dropped. When the queues are full, the `add_*` calls block until
-/// the threads catch up. The same input sequence therefore produces the same
-/// results as the [`Odometer`] and as `pelorus offline`.
-///
-/// # Callback vs polling
-///
-/// Results can be consumed in two ways (mutually exclusive):
-/// - Polling: [`recv`](Handle::recv) (blocking) or [`try_recv`](Handle::try_recv)
-///   (non-blocking).
-/// - Callback: register a closure with [`set_callback`](Handle::set_callback).
-///   It is called from the processing thread for every result.  While a callback
-///   is registered, `recv`/`try_recv` return [`Error::CallbackActive`].
+/// Threaded odometry. Dropping the handle stops the workers.
+/// Full queues block `add_*` without dropping input.
+/// Results match [`Odometer`] and `pelorus offline`.
+/// Polling while a callback is registered returns [`Error::CallbackActive`].
 #[cfg(feature = "threads")]
 pub struct Handle {
     intake: Mutex<Option<Intake>>,
@@ -699,7 +679,6 @@ impl Handle {
         })
     }
 
-    /// Run `f` on the open intake.
     fn with_intake<T>(&self, f: impl FnOnce(&mut Intake) -> T) -> Result<T, Error> {
         let mut intake = self.intake.lock().unwrap();
         let intake = intake.as_mut().ok_or_else(|| anyhow!("Handle is closed"))?;
@@ -1051,17 +1030,10 @@ impl Scan<'_> {
     }
 }
 
-/// Lidar-inertial odometry that runs every step on the calling thread.
-///
-/// The `add_*` calls preprocess and buffer their input. Each
-/// [`next_scan`](Odometer::next_scan) synchronizes, deskews and registers the
-/// next scan whose IMU interval is complete. No thread is started, so the same
-/// input sequence produces the same output sequence on every run when the CPU
-/// backend is used and the `os-rng-seed` feature is off.
-///
-/// Rayon still splits heavy loops across its global pool unless
-/// `parallelism.execution_mode = SingleCore` or the `rayon` feature is off.
-/// Every call returns only after that work finished.
+/// Calling-thread odometry: `add_*` buffers input and [`next_scan`](Self::next_scan)
+/// processes ready scans. CPU results are deterministic without `os-rng-seed`.
+/// Calls wait for Rayon work, which runs in parallel unless `SingleCore` is set
+/// or the `rayon` feature is disabled.
 pub struct Odometer {
     /// Taken on drop to release the backend.
     core: Option<LioCore>,
@@ -1197,7 +1169,6 @@ impl Odometer {
         self.add_cloud(cloud)
     }
 
-    /// Empty clouds and clouds older than the previous one are dropped.
     fn add_cloud(&mut self, cloud_msg: PointCloud2Msg) -> u64 {
         self.ingress
             .push_cloud(Box::new(cloud_msg), pelorus_core::Instant::now())
@@ -1217,7 +1188,7 @@ impl Odometer {
         self.ingress.pending_scans()
     }
 
-    /// Whether the IMU initialization ran, or none is needed.
+    /// True if IMU initialization is complete or disabled.
     pub fn imu_initialized(&self) -> bool {
         self.ingress.imu_initialized()
     }
@@ -1275,7 +1246,6 @@ impl Odometer {
         self.last_scan = None;
         let core = self.core.as_mut().expect("the core lives until drop");
         loop {
-            // Clouds wait for the device here, see `enable_webgpu`.
             #[cfg(feature = "webgpu")]
             if asynchronous {
                 while let Some(labeled) = self.ingress.next_unprocessed() {

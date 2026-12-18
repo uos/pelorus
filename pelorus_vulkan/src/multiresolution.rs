@@ -86,7 +86,6 @@ pub(crate) struct MultiResolutionMap {
     scratch: Scratch,
     // Fits of absent cells for all levels, valid for one map version.
     miss: VulkanBuffer,
-    // Number of listed misses.
     miss_counter: VulkanBuffer,
     // Map version for the miss cache, advanced after every map update.
     version: u32,
@@ -97,7 +96,7 @@ pub(crate) struct MultiResolutionMap {
     sensitivity: f32,
 }
 
-/// What MR_SORT orders, passed as nbtype.
+/// MR_SORT mode, passed as nbtype.
 #[derive(Clone, Copy)]
 enum SortMode {
     /// Cells by key, identity indices.
@@ -190,7 +189,6 @@ impl MultiResolutionMap {
         }
         let alloc = |size| VulkanBuffer::new_device_local_required(stream, size, cap);
         self.scratch.work = alloc(size_of::<Cell>());
-        // Up to four absent cells per query point.
         self.scratch.miss_work =
             VulkanBuffer::new_device_local_required(stream, MISS_WORK_SIZE, 4 * cap);
         self.scratch.reduced = alloc(size_of::<Cell>());
@@ -442,16 +440,8 @@ impl MultiResolutionMap {
             let mut p = self.params(merged_n, scan);
             let mut session = self.begin();
             if excess > 0 {
-                // Select the evicted cells, then drop them with an
-                // order-preserving compaction: the merge is already key-sorted,
-                // so no second sort is needed. The counter still holds merged_n
-                // for the prefix sum.
-                //
-                // Instead of ranking all merged cells, bucket them by an f32
-                // approximation of the eviction order and rank only the cells
-                // near and above the bucket the eviction ends in. See
-                // evict_bucket in multiresolution.comp for why this evicts the
-                // same cells in the same order.
+                // See evict_bucket. Compaction keeps key order.
+                // The prefix-sum counter still holds merged_n.
                 let (next, candidates) =
                     self.rank_eviction_candidates(stream, session, &b, merged_n, excess, scan);
                 session = next;
@@ -1120,7 +1110,6 @@ mod tests {
                 scan % 2 == 1 || clean > 0,
                 "nothing carried over in scan {scan}"
             );
-            // Independent of the comparison kernels: a full refit of every level.
             for l in &map.levels {
                 let n = l.n as usize;
                 let full = VulkanBuffer::new(&stream, size_of::<Fit>(), n.max(1));

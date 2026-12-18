@@ -15,4 +15,3 @@ cd pelorus_py
 maturin develop
 cd ..
 python3 pelorus_c/examples/compare_async_sync.py
-

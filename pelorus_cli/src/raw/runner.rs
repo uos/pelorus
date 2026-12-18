@@ -29,7 +29,6 @@ use crate::output_target::{normalize_mcap_topic, prepare_output_targets, rosbag_
 const LIDAR_QUEUE_DEPTH: usize = 8;
 const IMU_QUEUE_DEPTH: usize = 512;
 
-/// How often the raw process reports what it has been doing.
 const REPORT_INTERVAL: Duration = Duration::from_secs(5);
 
 /// One measurement on its way from a driver thread to the sink thread.
@@ -50,9 +49,6 @@ struct RawCounters {
     packets_dropped: AtomicU64,
 }
 
-/// The driver-facing end of the raw pipeline.
-///
-/// Passes raw samples to the sink without odometry preprocessing.
 struct RawIngress {
     tx: SyncSender<RawSample>,
     counters: Arc<RawCounters>,
@@ -95,7 +91,6 @@ impl SensorIngress for RawIngress {
 }
 
 impl RawIngress {
-    /// Stores the driver's cumulative packet counters.
     fn record_receive(&self, receive: &ReceiveMetadata) {
         self.counters
             .packets_received
@@ -106,7 +101,6 @@ impl RawIngress {
     }
 }
 
-/// MCAP destination for a raw run, if one was requested.
 struct RawRecording {
     writer: McapWriter<std::io::BufWriter<std::fs::File>>,
     cloud: Option<TopicId>,
@@ -157,7 +151,6 @@ pub fn run(config: LioConfig, options: RawOptions, shutdown: Arc<AtomicBool>) ->
             .as_ref()
             .map(|path| rosbag_mcap_path(path))
     });
-    // Metadata describes an MCAP file, so it only exists alongside one.
     let metadata_path = mcap_path.as_ref().and_then(|_| {
         options.output_rosbag_metadata.clone().or_else(|| {
             options
@@ -312,7 +305,6 @@ pub fn run(config: LioConfig, options: RawOptions, shutdown: Arc<AtomicBool>) ->
     drop(node);
     rt.shutdown_background();
 
-    // Report the sink error first when both the sink and a driver failed.
     result?;
     driver_result.map_err(|error| anyhow!("Native sensor driver failed: {error}"))?;
     Ok(())

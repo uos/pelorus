@@ -1,6 +1,6 @@
 # Pelorus Tasks
 
-Quick commands usually needed for developing or to setup Pelorus.
+Development and setup commands.
 
 ## setup-rust
 

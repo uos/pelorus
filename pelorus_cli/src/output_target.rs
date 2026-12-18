@@ -84,7 +84,6 @@ pub fn prepare_output_targets(
             );
             return Ok(false);
         }
-        // Directory confirmation covers its existing child files.
         rosbag_overwrite_confirmed = rosbag_path.exists();
         std::fs::create_dir_all(rosbag_path).map_err(|e| {
             anyhow!(

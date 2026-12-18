@@ -27,23 +27,19 @@ const FOLLOW_VIEW_RANGE_MIN_M: f64 = 5.0;
 const FOLLOW_VIEW_RANGE_MAX_M: f64 = 200.0;
 const STATS_LEFT_PADDING: u16 = 2;
 
-/// What the status view shows. Filled by the application, read by [`StatsView::render`].
+/// Application statistics displayed by [`StatsView::render`].
 #[derive(Debug, Clone, Default)]
 pub struct TuiStats {
-    // Mode
     pub mode: String,
     pub bagfile: Option<String>,
 
-    // Backend info
     pub backend: String,
     pub accelerator: Option<String>,
     pub accelerator_details: Option<String>,
 
-    // Sensor info
     pub lidar_vendor: Option<LidarVendor>,
     pub target_lidar_rate_hz: f64,
 
-    // State
     pub position: [f64; 3],
     pub orientation: [f64; 4], // [w, x, y, z]
     pub linear_velocity: [f64; 3],
@@ -51,11 +47,9 @@ pub struct TuiStats {
     pub accel_bias: [f64; 3],
     pub gyro_bias: [f64; 3],
 
-    // Distance tracking
     pub distance_traveled: f64,
     pub distance_to_origin: f64,
 
-    // Timing / Performance
     pub last_comp_time_ms: f64,
     pub avg_comp_time_ms: f64,
     pub max_comp_time_ms: f64,
@@ -63,7 +57,6 @@ pub struct TuiStats {
     pub measured_sensor_rate_hz: f64,
     pub real_time_factor: f64,
 
-    // System
     /// Whether CPU and RAM usage are measured. Without them the view leaves
     /// those rows out.
     pub system_stats: bool,
@@ -78,13 +71,11 @@ pub struct TuiStats {
     pub gpu_memory_total_mb: f64,
     pub gpu_utilization: f64,
 
-    // Elapsed
     pub elapsed_secs: f64,
 
-    // Trajectory history
     pub trajectory: Vec<[f64; 3]>,
 
-    /// Which scans the odometry registered and which it skipped.
+    /// Scan registration and skip counts.
     pub scan_rate: ScanRateStats,
 }
 
@@ -92,8 +83,7 @@ pub struct TuiStats {
 /// `GAP_BUCKETS - 1` scan periods, and longer ones in the last bucket.
 pub const GAP_BUCKETS: usize = 11;
 
-/// Which scans the odometry registered, which it let coast on the IMU, and how
-/// the registered ones are spaced.
+/// Scan counts, standstill coasting and registration intervals.
 #[derive(Debug, Clone, Default)]
 pub struct ScanRateStats {
     /// Scans that reached the odometry.
@@ -108,7 +98,7 @@ pub struct ScanRateStats {
     pub rate_history: Vec<u64>,
     /// Mean rate of registered scans over the run, in Hz.
     pub mean_rate_hz: f64,
-    /// How long the current standstill lasts, in seconds. `None` while moving.
+    /// Current standstill duration, in seconds. `None` while moving.
     pub standstill_s: Option<f64>,
     /// Whether zero-velocity updates are enabled.
     pub standstill_enabled: bool,
@@ -135,7 +125,6 @@ struct TrajectoryView<'a> {
     show_rt_stat: bool,
 }
 
-/// Tab state that decides which hints the help bar shows.
 #[derive(Clone, Copy)]
 struct HelpBarContext {
     active_tab: Tab,
@@ -180,7 +169,7 @@ struct TabbedLayout {
     help: Rect,
 }
 
-/// What the caller does after [`StatsView::handle_key`].
+/// Caller action returned by [`StatsView::handle_key`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum KeyAction {
     Continue,
@@ -209,9 +198,8 @@ pub struct KeyPress {
     pub ctrl: bool,
 }
 
-/// What the status view shows and how: active tab, trajectory zoom and log
-/// scroll position. Draw it with [`render`](StatsView::render) and feed it keys
-/// with [`handle_key`](StatsView::handle_key).
+/// Status view state: active tab, trajectory zoom and log scroll position.
+/// Draw with [`render`](StatsView::render) and handle keys with [`handle_key`](StatsView::handle_key).
 pub struct StatsView {
     current_tab: Tab,
     view_mode: ViewMode,
@@ -657,13 +645,11 @@ impl StatsView {
         let left_required = self.estimate_stats_min_width(stats).max(40) as u32;
         let right_required = 36u32;
 
-        // merged split: 42% left / 58% right
         let merged_from_left = Self::div_ceil_u16(left_required * 100, 42);
         let merged_from_right = Self::div_ceil_u16(right_required * 100, 58);
         self.merged_layout_min_width =
             MERGED_TABS_MIN_WIDTH.max(merged_from_left.max(merged_from_right));
 
-        // hybrid split: 60% left / 40% right
         let hybrid_from_left = Self::div_ceil_u16(left_required * 100, 60);
         let hybrid_from_right = Self::div_ceil_u16(right_required * 100, 40);
         self.hybrid_layout_min_width =
@@ -1291,7 +1277,6 @@ impl StatsView {
                     .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
                     .split(area);
 
-                // Left: Top-down view (X-Y)
                 self.render_trajectory_view(
                     f,
                     chunks[0],
@@ -1306,7 +1291,6 @@ impl StatsView {
                     },
                 );
 
-                // Right: Side view (X-Z) + shared top stats overlay
                 self.render_trajectory_view(
                     f,
                     chunks[1],
@@ -1392,7 +1376,6 @@ impl StatsView {
             return;
         }
 
-        // Calculate bounds
         let (min_h, max_h, min_v, max_v) = if self.view_mode == ViewMode::FitAll {
             let mut min_h = f64::MAX;
             let mut max_h = f64::MIN;
@@ -1406,7 +1389,6 @@ impl StatsView {
                 max_v = max_v.max(p[axis_v]);
             }
 
-            // Add padding
             let padding_h = (max_h - min_h).abs() * 0.1 + 1.0;
             let padding_v = (max_v - min_v).abs() * 0.1 + 1.0;
             (
@@ -1416,7 +1398,6 @@ impl StatsView {
                 max_v + padding_v,
             )
         } else {
-            // Follow current position
             let current_h = stats.position[axis_h];
             let current_v = stats.position[axis_v];
             let range = self.follow_view_range_m; // View range around current position
@@ -1428,7 +1409,6 @@ impl StatsView {
             )
         };
 
-        // Collect points for trajectory
         let trajectory_points: Vec<(f64, f64)> = stats
             .trajectory
             .iter()
@@ -1437,38 +1417,32 @@ impl StatsView {
 
         let current_pos = (stats.position[axis_h], stats.position[axis_v]);
 
-        // Calculate orientation axes from quaternion
         // Quaternion: [w, x, y, z]
         let q = stats.orientation;
         let (qw, qx, qy, qz) = (q[0], q[1], q[2], q[3]);
 
         // Rotation matrix columns (forward=X, left=Y, up=Z in body frame)
-        // Forward (X-axis, red)
         let forward = [
             1.0 - 2.0 * (qy * qy + qz * qz),
             2.0 * (qx * qy + qw * qz),
             2.0 * (qx * qz - qw * qy),
         ];
-        // Left (Y-axis, green)
         let left = [
             2.0 * (qx * qy - qw * qz),
             1.0 - 2.0 * (qx * qx + qz * qz),
             2.0 * (qy * qz + qw * qx),
         ];
-        // Up (Z-axis, blue)
         let up = [
             2.0 * (qx * qz + qw * qy),
             2.0 * (qy * qz - qw * qx),
             1.0 - 2.0 * (qx * qx + qy * qy),
         ];
 
-        // Project axes onto 2D view plane and scale
         let axis_len = (max_h - min_h).min(max_v - min_v) * 0.04;
         let forward_2d = (forward[axis_h] * axis_len, forward[axis_v] * axis_len);
         let left_2d = (left[axis_h] * axis_len, left[axis_v] * axis_len);
         let up_2d = (up[axis_h] * axis_len, up[axis_v] * axis_len);
 
-        // View mode indicator
         let mode_str = match self.view_mode {
             ViewMode::FollowCurrent => "Follow",
             ViewMode::FitAll => "Fit All",
@@ -1488,7 +1462,6 @@ impl StatsView {
         let range_h = max_h - min_h;
         let range_v = max_v - min_v;
 
-        // Axis labels
         let axis_h_label = ["X", "Y", "Z"][axis_h];
         let axis_v_label = ["X", "Y", "Z"][axis_v];
 
@@ -1508,7 +1481,6 @@ impl StatsView {
             .y_bounds([min_v, max_v])
             .marker(Marker::Braille)
             .paint(move |ctx| {
-                // Draw trajectory
                 if !trajectory_points.is_empty() {
                     ctx.draw(&Points {
                         coords: &trajectory_points,
@@ -1516,14 +1488,11 @@ impl StatsView {
                     });
                 }
 
-                // Draw current position (larger dot)
                 ctx.draw(&Points {
                     coords: &[current_pos],
                     color: Color::Yellow,
                 });
 
-                // Draw orientation axes at current position
-                // Forward (X) - Red
                 ctx.draw(&CanvasLine {
                     x1: current_pos.0,
                     y1: current_pos.1,
@@ -1531,7 +1500,6 @@ impl StatsView {
                     y2: current_pos.1 + forward_2d.1,
                     color: Color::Red,
                 });
-                // Left (Y) - Green (for top view) or Up (Z) - Blue (contextual)
                 ctx.draw(&CanvasLine {
                     x1: current_pos.0,
                     y1: current_pos.1,
@@ -1539,7 +1507,6 @@ impl StatsView {
                     y2: current_pos.1 + left_2d.1,
                     color: Color::LightGreen,
                 });
-                // Up (Z) - Cyan
                 ctx.draw(&CanvasLine {
                     x1: current_pos.0,
                     y1: current_pos.1,
@@ -1548,13 +1515,10 @@ impl StatsView {
                     color: Color::Cyan,
                 });
 
-                // Draw origin
                 ctx.draw(&Points {
                     coords: &[(0.0, 0.0)],
                     color: Color::Red,
                 });
-
-                // Scale labels on edges
             });
 
         f.render_widget(canvas, area);
@@ -1569,7 +1533,6 @@ impl StatsView {
                 let top_right_w = inner_width.min(30);
                 let top_right_x = area.x + 1 + inner_width.saturating_sub(top_right_w);
 
-                // Left: pose readout
                 let top_left_line = Line::from(vec![
                     Span::styled("X", Style::default().fg(Color::Red)),
                     Span::styled(
@@ -2024,7 +1987,6 @@ impl StatsView {
 
         let left = match active_tab {
             Tab::Stats => {
-                // With a single tab there is nothing to switch to.
                 let mut spans = if show_trajectory_tab || show_logs_tab {
                     vec![
                         Span::styled(

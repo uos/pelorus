@@ -30,8 +30,6 @@ use pelorus_sync::{ImuInitCallback, ImuSyncMode, SteppedSynchronizer, SteppedSyn
 #[cfg(feature = "threads")]
 use pelorus_sync::{Synchronizer, SynchronizerHooks};
 
-/// How densely the constant-twist model is sampled into IMU messages. It only
-/// has to be fine enough that the rotation between two samples stays small.
 const IMU_SYNTHESIS_RATE: Real = 200.0;
 
 pub struct Pipeline {

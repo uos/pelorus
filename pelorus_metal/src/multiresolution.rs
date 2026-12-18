@@ -282,14 +282,12 @@ fn evict_cmp(a: &Cell, b: &Cell, scan: u32) -> Ordering {
     hb.cmp(&ha).then_with(|| key_cmp(&a.key, &b.key))
 }
 
-/// The level whose edge is the configured map resolution, where intensity
-/// images live.
 const IMAGE_LEVEL: usize = 1;
 
 struct Level {
     /// Number of live cells, held in `gpu_cells[level][cur]`.
     len: usize,
-    /// Which of the two cell/fit/table buffers is current.
+    /// Active cell/fit/table buffer.
     cur: usize,
     budget: usize,
 }
@@ -866,7 +864,6 @@ impl MultiResolutionMap {
             enc.dispatchThreads_threadsPerThreadgroup(grid1d(work_cap), group1d());
             enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
 
-            // Pass 3: plane selection, reading absent-cell fits from the cache.
             enc.setComputePipelineState(&pipes.mr_query);
             unsafe {
                 enc.setBuffer_offset_atIndex(Some(cloud.metal_buffer()), 0, 0);
@@ -1034,7 +1031,6 @@ pub(crate) fn add_to_map(
     let mut guard = state();
     let m = guard.as_mut().expect("multiresolution map not initialised");
     m.add(stream, cloud, t, q, scan_id);
-    // Pyramid maintenance is CPU-side. No GPU time to report here.
     0.0
 }
 

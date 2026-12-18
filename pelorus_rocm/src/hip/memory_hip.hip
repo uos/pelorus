@@ -5,7 +5,6 @@
 
 namespace rmagine {
 
-// HIP HELPER
 namespace hip_util {
 
 void *memcpyHostToDevice(void *dest, const void *src, size_t count) {
@@ -13,10 +12,8 @@ void *memcpyHostToDevice(void *dest, const void *src, size_t count) {
   return dest;
 }
 
-void *memcpyHostToDevice(void *dest, const void *src, size_t count,
-                         HipStreamPtr stream) {
-  RM_HIP_CHECK(hipMemcpyAsync(dest, src, count, hipMemcpyHostToDevice,
-                                stream->handle()));
+void *memcpyHostToDevice(void *dest, const void *src, size_t count, HipStreamPtr stream) {
+  RM_HIP_CHECK(hipMemcpyAsync(dest, src, count, hipMemcpyHostToDevice, stream->handle()));
   return dest;
 }
 
@@ -25,10 +22,8 @@ void *memcpyDeviceToHost(void *dest, const void *src, size_t count) {
   return dest;
 }
 
-void *memcpyDeviceToHost(void *dest, const void *src, size_t count,
-                         HipStreamPtr stream) {
-  RM_HIP_CHECK(hipMemcpyAsync(dest, src, count, hipMemcpyDeviceToHost,
-                                stream->handle()));
+void *memcpyDeviceToHost(void *dest, const void *src, size_t count, HipStreamPtr stream) {
+  RM_HIP_CHECK(hipMemcpyAsync(dest, src, count, hipMemcpyDeviceToHost, stream->handle()));
   return dest;
 }
 
@@ -37,10 +32,8 @@ void *memcpyDeviceToDevice(void *dest, const void *src, size_t count) {
   return dest;
 }
 
-void *memcpyDeviceToDevice(void *dest, const void *src, size_t count,
-                           HipStreamPtr stream) {
-  RM_HIP_CHECK(hipMemcpyAsync(dest, src, count, hipMemcpyDeviceToDevice,
-                                stream->handle()));
+void *memcpyDeviceToDevice(void *dest, const void *src, size_t count, HipStreamPtr stream) {
+  RM_HIP_CHECK(hipMemcpyAsync(dest, src, count, hipMemcpyDeviceToDevice, stream->handle()));
   return dest;
 }
 
@@ -49,10 +42,8 @@ void *memcpyHostToHost(void *dest, const void *src, size_t count) {
   return dest;
 }
 
-void *memcpyHostToHost(void *dest, const void *src, size_t count,
-                       HipStreamPtr stream) {
-  RM_HIP_CHECK(hipMemcpyAsync(dest, src, count, hipMemcpyHostToHost,
-                                stream->handle()));
+void *memcpyHostToHost(void *dest, const void *src, size_t count, HipStreamPtr stream) {
+  RM_HIP_CHECK(hipMemcpyAsync(dest, src, count, hipMemcpyHostToHost, stream->handle()));
   return dest;
 }
 

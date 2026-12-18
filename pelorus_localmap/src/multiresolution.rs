@@ -1,6 +1,7 @@
 //! Bounded CPU distribution pyramid. Each level receives the
 //! same observations exactly once. Only one level contributes a query residual.
-//! Inspired by VoxelMap's geometry-dependent support and MARS's surfel pyramid.
+//! Inspired by [VoxelMap](https://arxiv.org/abs/2109.07082) and
+//! [MARS](https://www.ais.uni-bonn.de/videos/iros2021_quenzel/iros2021_quenzel_final_submission.pdf).
 use alloc::{boxed::Box, vec::Vec};
 use core::hash::BuildHasher;
 // Float maths through libm without std. With std the inherent methods take precedence.
@@ -151,7 +152,6 @@ impl CellDistribution {
         }
     }
 
-    /// Full distribution for callers outside the map, with its Cholesky factor.
     fn export(self) -> VoxelDistribution {
         let mut distribution = self.to_voxel();
         if let Some(chol) = nalgebra::Cholesky::new(self.covariance) {
@@ -366,8 +366,6 @@ impl Level {
         }
     }
 
-    /// Moves the level by `cells` of its own resolution, so every cell keeps
-    /// its points and only its key and mean change.
     fn shift(&mut self, cells: Grid, offset: Vector3<f32>) {
         for key in &mut self.keys {
             *key = (key.0 - cells.0, key.1 - cells.1, key.2 - cells.2);
@@ -439,7 +437,6 @@ impl PlaneMatch {
 pub(crate) struct MultiResolutionMap {
     levels: [Level; 4],
     sensitivity: f32,
-    // A metric thickness limit, independent of the selected support scale.
     max_thickness: f32,
     /// Normal of the scan plane of a planar lidar, see [`crate::IVoxHashMap::set_planar`].
     planar_up: Option<Vector3<f32>>,
@@ -447,7 +444,6 @@ pub(crate) struct MultiResolutionMap {
     intensity: Option<IntensitySettings>,
 }
 
-/// The level whose edge is the configured map resolution.
 const IMAGE_LEVEL: usize = 1;
 
 /// Borrowed moments and original grid keys for one level of the map pyramid.
@@ -514,7 +510,7 @@ impl MultiResolutionMap {
         f64::from(self.levels[IMAGE_LEVEL].resolution)
     }
 
-    /// Whether the image level holds a cell.
+    /// True if the image level contains this cell.
     pub(crate) fn holds_image_cell(&self, cell: &intensity::Cell) -> bool {
         self.levels[IMAGE_LEVEL]
             .get(&(cell[0], cell[1], cell[2]))
@@ -642,7 +638,6 @@ impl MultiResolutionMap {
     }
 
     pub fn distributions(&self) -> Vec<VoxelDistribution> {
-        // Visualize the base-resolution layer without duplicating pyramid points.
         self.levels[1]
             .cells
             .iter()
@@ -777,8 +772,6 @@ impl MultiResolutionMap {
         })
     }
 
-    /// A line within the scan plane, as the plane through it that stands
-    /// perpendicular to the scan plane.
     fn fit_line(
         &self,
         distribution: VoxelDistribution,
@@ -837,13 +830,11 @@ impl MultiResolutionMap {
 mod tests {
     use super::*;
 
-    /// A wall crossed by a planar lidar: points on a line within the scan plane.
     fn wall_line() -> Vec<PointXYZIT> {
         let direction = Vector3::new(0.8_f32, 0.6, 0.0);
         (0..400)
             .map(|i| {
                 let t = i as f32 * 0.02 - 4.0;
-                // A slight scatter across the line, as range noise.
                 let across = if i % 2 == 0 { 0.004 } else { -0.004 };
                 PointXYZIT {
                     x: 1.0 + direction.x * t - direction.y * across,

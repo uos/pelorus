@@ -50,9 +50,7 @@ HipContext::HipContext(int device_id) : m_device(device_id) {
 
 int HipContext::getDeviceId() const { return m_device; }
 
-hipDeviceProp_t HipContext::getDeviceInfo() const {
-  return hip_util::getDeviceInfo(m_device);
-}
+hipDeviceProp_t HipContext::getDeviceInfo() const { return hip_util::getDeviceInfo(m_device); }
 
 void HipContext::use() const {
   // By default HIP waits for the GPU by spinning a CPU core for the whole
@@ -60,9 +58,8 @@ void HipContext::use() const {
   // keeps the CPU free while work is offloaded. The runtime reads the flag
   // when a queue first runs work, and every stream comes through here first.
   static std::once_flag blocking_sync;
-  std::call_once(blocking_sync, [] {
-    RM_HIP_CHECK(hipSetDeviceFlags(hipDeviceScheduleBlockingSync));
-  });
+  std::call_once(blocking_sync,
+                 [] { RM_HIP_CHECK(hipSetDeviceFlags(hipDeviceScheduleBlockingSync)); });
   RM_HIP_CHECK(hipSetDevice(m_device));
 }
 
@@ -72,8 +69,7 @@ bool HipContext::isActive() const {
 }
 
 HipStreamPtr HipContext::createStream(unsigned int flags) const {
-  return std::make_shared<HipStream>(
-      flags, std::make_shared<HipContext>(m_device));
+  return std::make_shared<HipStream>(flags, std::make_shared<HipContext>(m_device));
 }
 
 void HipContext::synchronize() const {

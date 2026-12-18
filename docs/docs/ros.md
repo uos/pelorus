@@ -1,6 +1,6 @@
 # ROS 2
 
-Pelorus builds as an ordinary ament package, so it fits into a colcon workspace without anything special. Humble, Jazzy and Lyrical are the supported distributions. Prebuilt packages are listed under [installation](install.md).
+Pelorus is an ament package for ROS 2 Humble, Jazzy and Lyrical. See [installation](install.md) for prebuilt packages.
 
 ## Building from source
 
@@ -15,8 +15,6 @@ rosdep install --from-paths src -y --ignore-src
 colcon build --packages-select pelorus
 ```
 
-The first build takes a while.
-
 ## Running
 
 ```sh
@@ -29,6 +27,18 @@ ros2 launch pelorus pelorus.launch.py config_path:=pelorus.rl rviz:=false
 ```
 
 See [configuration](configuration/index.md) for what to put in that file.
+
+### AMD ROCm
+
+Install [ROCm](install.md#rocm), then build the node with ROCm support:
+
+```sh
+colcon build --packages-select pelorus --cmake-args -DPELORUS_ROCM=ON
+source install/setup.bash
+ros2 launch pelorus pelorus.launch.py config_path:=pelorus.rl backend:=ROCm
+```
+
+Prebuilt ROS packages include CUDA and Vulkan. ROCm needs the source build above.
 
 ## Build options
 

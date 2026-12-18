@@ -14,7 +14,6 @@ CudaStream::CudaStream(CudaContextPtr ctx) : m_ctx(ctx) {
   ctx->use();
   RM_CUDA_CHECK(cudaStreamCreate(&m_stream));
 
-  // restore old
   cuda_driver().context_set_current(old);
 }
 
@@ -25,7 +24,6 @@ CudaStream::CudaStream(unsigned int flags, CudaContextPtr ctx) : m_ctx(ctx) {
   ctx->use();
   RM_CUDA_CHECK(cudaStreamCreateWithFlags(&m_stream, flags));
 
-  // restore old
   cuda_driver().context_set_current(old);
 }
 
@@ -35,8 +33,6 @@ cudaStream_t CudaStream::handle() const { return m_stream; }
 
 CudaContextPtr CudaStream::context() const { return m_ctx; }
 
-void CudaStream::synchronize() {
-  RM_CUDA_CHECK(pelorus_wait_stream(m_stream));
-}
+void CudaStream::synchronize() { RM_CUDA_CHECK(pelorus_wait_stream(m_stream)); }
 
 } // namespace rmagine

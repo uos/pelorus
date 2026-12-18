@@ -114,12 +114,33 @@ function compile(gl, vertexSource, fragmentSource) {
 function perspective(fovY, aspect, near, far) {
   const f = 1 / Math.tan(fovY / 2);
   const nf = 1 / (near - far);
-  return [f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) * nf, -1, 0, 0, 2 * far * near * nf, 0];
+  return [
+    f / aspect,
+    0,
+    0,
+    0,
+    0,
+    f,
+    0,
+    0,
+    0,
+    0,
+    (far + near) * nf,
+    -1,
+    0,
+    0,
+    2 * far * near * nf,
+    0,
+  ];
 }
 
 function lookAt(eye, target, up) {
   const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const cross = (a, b) => [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0],
+  ];
   const normalize = (v) => {
     const n = Math.hypot(...v) || 1;
     return [v[0] / n, v[1] / n, v[2] / n];
@@ -128,7 +149,24 @@ function lookAt(eye, target, up) {
   const z = normalize(sub(eye, target));
   const x = normalize(cross(up, z));
   const y = cross(z, x);
-  return [x[0], y[0], z[0], 0, x[1], y[1], z[1], 0, x[2], y[2], z[2], 0, -dot(x, eye), -dot(y, eye), -dot(z, eye), 1];
+  return [
+    x[0],
+    y[0],
+    z[0],
+    0,
+    x[1],
+    y[1],
+    z[1],
+    0,
+    x[2],
+    y[2],
+    z[2],
+    0,
+    -dot(x, eye),
+    -dot(y, eye),
+    -dot(z, eye),
+    1,
+  ];
 }
 
 function multiply(a, b) {
@@ -159,7 +197,10 @@ function turboRgb(x) {
 
 /** The colour map as a CSS gradient from left to right, for the legend. */
 export function turboGradient(stops = 16) {
-  const colors = Array.from({ length: stops + 1 }, (_, i) => `rgb(${turboRgb(i / stops).join(" ")})`);
+  const colors = Array.from(
+    { length: stops + 1 },
+    (_, i) => `rgb(${turboRgb(i / stops).join(" ")})`,
+  );
   return `linear-gradient(to right, ${colors.join(", ")})`;
 }
 
@@ -244,7 +285,13 @@ export class PointCloudView {
     }
     if (this.head + kept > HISTORY_CAPACITY) this.head = 0;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.history.buffer);
-    gl.bufferSubData(gl.ARRAY_BUFFER, this.head * POINT_BYTES, this.thinned, 0, kept * POINT_FLOATS);
+    gl.bufferSubData(
+      gl.ARRAY_BUFFER,
+      this.head * POINT_BYTES,
+      this.thinned,
+      0,
+      kept * POINT_FLOATS,
+    );
     this.head += kept;
     this.filled = Math.max(this.filled, this.head);
     this.trackIntensity(points, count);
@@ -392,8 +439,14 @@ export class PointCloudView {
 
     gl.useProgram(this.pointProgram);
     gl.uniformMatrix4fv(gl.getUniformLocation(this.pointProgram, "u_view_proj"), false, viewProj);
-    gl.uniform1f(gl.getUniformLocation(this.pointProgram, "u_z_min"), this.position[2] - HEIGHT_BELOW_M);
-    gl.uniform1f(gl.getUniformLocation(this.pointProgram, "u_z_max"), this.position[2] + HEIGHT_ABOVE_M);
+    gl.uniform1f(
+      gl.getUniformLocation(this.pointProgram, "u_z_min"),
+      this.position[2] - HEIGHT_BELOW_M,
+    );
+    gl.uniform1f(
+      gl.getUniformLocation(this.pointProgram, "u_z_max"),
+      this.position[2] + HEIGHT_ABOVE_M,
+    );
     gl.uniform1f(
       gl.getUniformLocation(this.pointProgram, "u_point_size"),
       Math.max(1, 1.5 * (window.devicePixelRatio || 1)),
