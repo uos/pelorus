@@ -88,27 +88,22 @@ pub struct StandstillParameters {
     pub lidar_interval: Real,
 }
 
-/// Rule that weights a scan's voxel distribution against the stored one when
-/// the map fuses them. All rules mix the two distributions with the weight
-/// `alpha` for the scan and `1 - alpha` for the stored distribution.
+/// Voxel fusion weighting.
 #[derive(Clone, Debug, PartialEq, Eq, Copy, Serialize, Deserialize)]
 pub enum DistributionUpdate {
-    /// Kernel weight times the scan's share of the points. Inconsistent scans
-    /// are rejected, and a consistent scan moves a mature voxel only as far as
-    /// its points weigh against the stored ones.
+    /// Kernel weight scaled by the incoming point fraction.
     KernelCount,
-    /// Kernel weight alone. A consistent scan replaces the stored distribution.
+    /// Kernel weight only.
     Kernel,
-    /// The scan's share of the points alone, which pools all observations.
+    /// Incoming point fraction only, without outlier rejection.
     Count,
 }
 
-/// How the map fuses a scan's voxel distribution into the stored one.
+/// Voxel fusion parameters.
 #[derive(Clone, Debug, PartialEq, Copy, Serialize, Deserialize)]
 pub struct MapUpdate {
     pub rule: DistributionUpdate,
-    /// Scale of the kernel. Higher values admit observations further from the
-    /// stored distribution.
+    /// Kernel width. Higher values accept larger deviations. Ignored by Count.
     pub sensitivity: f32,
 }
 
@@ -116,10 +111,8 @@ impl MapUpdate {
     /// Updates below this weight are skipped by the kernel rules.
     pub const MIN_WEIGHT: f32 = 1e-5;
 
-    /// Weight of the scan's distribution, or `None` when the update is skipped.
-    /// `mahalanobis_sq` is the squared Mahalanobis distance of the scan's mean
-    /// under the stored covariance, `stored` and `incoming` are point counts.
-    /// The GPU backends evaluate the same expressions in the same order.
+    /// Incoming weight, or `None` for a rejected update.
+    /// `mahalanobis_sq` uses the stored covariance. Counts are in points.
     pub fn weight(self, mahalanobis_sq: f32, stored: f32, incoming: f32) -> Option<f32> {
         let share = incoming / (stored + incoming);
         let kernel = || {
@@ -134,7 +127,7 @@ impl MapUpdate {
         (alpha >= Self::MIN_WEIGHT).then_some(alpha)
     }
 
-    /// Rule as passed to the GPU backends.
+    /// GPU rule identifier.
     pub fn rule_code(self) -> u32 {
         match self.rule {
             DistributionUpdate::KernelCount => 0,
@@ -145,7 +138,6 @@ impl MapUpdate {
 }
 
 impl From<f32> for MapUpdate {
-    /// The default rule with the given kernel scale.
     fn from(sensitivity: f32) -> Self {
         Self {
             rule: DistributionUpdate::KernelCount,

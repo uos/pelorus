@@ -153,10 +153,7 @@ float div_exact(float a, float b) {
   return fma(r, 1.0 / b, q);
 }
 
-// Weight of a scan's distribution when the map fuses it into a stored one, or a
-// negative value when the update is skipped. The same expressions as
-// pelorus_core::MapUpdate::weight, in the same order. Rule 0 is KernelCount,
-// 1 is Kernel and 2 is Count.
+// Matches pelorus_core::MapUpdate::{weight, rule_code}. Negative weights skip the update.
 float map_update_weight(float m_sq, float stored, float incoming) {
   precise float share = div_exact(incoming, stored + incoming);
   if (pc.update_rule == 2u)

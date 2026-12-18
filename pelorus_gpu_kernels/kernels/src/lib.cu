@@ -200,8 +200,8 @@ void PELORUS_GPU_FN(init_map)(void *stream, u_int32_t map_capacity, float sensit
     assert(stream != NULL);
     rm::CudaStream *stream_ = (rm::CudaStream *)stream;
     StreamContextGuard context_guard(stream_);
-    init_map_impl(stream_->handle(), map_capacity, map_resolution, sensitivity, update_rule, min_dist,
-                  nbtype_to_count(nbtype));
+    init_map_impl(stream_->handle(), map_capacity, map_resolution, sensitivity, update_rule,
+                  min_dist, nbtype_to_count(nbtype));
   } catch (const std::exception &e) {
     std::cerr << "Caught exception: " << e.what() << std::endl;
     std::exit(1);

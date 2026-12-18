@@ -1754,9 +1754,8 @@ void add_multiresolution_impl(cudaStream_t stream, Point *points, uint32_t n, Po
 
     // Both inputs are key-sorted, so one pass merges and updates them.
     if (total)
-      merge_update_cells<<<blocks(total), 256, 0, stream>>>(l.cells.p, l.n, s.batches.p, batches,
-                                                            s.merged.p, s.sensitivity,
-                                                            s.update_rule);
+      merge_update_cells<<<blocks(total), 256, 0, stream>>>(
+          l.cells.p, l.n, s.batches.p, batches, s.merged.p, s.sensitivity, s.update_rule);
     // The surviving cells go straight to the next level. Evictions compact
     // them once more into scratch, which then becomes the next level.
     l.cells_next.reserve(total);

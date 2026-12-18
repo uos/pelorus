@@ -25,17 +25,12 @@ registration {
     capacity = 262144
 
     # KernelCount | Kernel | Count
-    # How a scan updates a voxel that is already in the map.
-    # KernelCount: the kernel rejects observations that disagree with the voxel,
-    # and a consistent scan moves a mature voxel only by its share of the points.
-    # Kernel: the kernel alone, so a consistent scan replaces the voxel.
-    # Count: every scan by its share of the points, without rejection.
+    # Voxel fusion weights: kernel and point counts, kernel only, or point counts only.
     # @enum kernelcount, kernel, count
     # @enum_case insensitive
     distribution_update = KernelCount
 
-    # Width of the update kernel. Higher values admit observations further from
-    # the stored distribution. Not used by the Count rule.
+    # Kernel width. Higher values accept larger deviations. Ignored by Count.
     # @type number
     distribution_update_sensitivity = 10.0
   }

@@ -2680,7 +2680,6 @@ macro_rules! cuda_api_tests {
                 point(f32::NAN, 0.0, 0.0),
             ];
             // A non-power-of-two budget also tests per-level remainders and eviction.
-            // The scans shift by 1 mm, so every update rule weights them differently.
             for (rule, capacity) in [
                 pelorus_core::DistributionUpdate::KernelCount,
                 pelorus_core::DistributionUpdate::Kernel,

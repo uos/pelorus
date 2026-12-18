@@ -825,8 +825,8 @@ struct HipMapState {
         scratch_sorted_points(nullptr), scratch_plane_flags(nullptr),
         scratch_compacted_planes(nullptr), d_selected_planes(nullptr), d_lru_mapping(nullptr),
         d_cub_temp_storage(nullptr), cub_temp_storage_bytes(0), dist_cap(0), table_cap(0),
-        resolution(0), sensitivity(0), update_rule(0), min_dist(0), scan_number(0), nbtype(26), scratch_cap(0),
-        trace_map_debug(false) {}
+        resolution(0), sensitivity(0), update_rule(0), min_dist(0), scan_number(0), nbtype(26),
+        scratch_cap(0), trace_map_debug(false) {}
 
   ~HipMapState() {
     if (table_keys)
@@ -944,8 +944,7 @@ static void ensure_cub_temp_storage(HipMapState *s, size_t required_bytes) {
 }
 
 void init_map_impl(cudaStream_t stream, uint32_t capacity, float voxel_size, float sensitivity,
-                   uint32_t update_rule,
-                   float min_dist, uint32_t nbtype) {
+                   uint32_t update_rule, float min_dist, uint32_t nbtype) {
   assert(g_state == nullptr && "init_map_impl called twice");
 
   uint32_t dist_cap = capacity; // caller ensures power-of-two
