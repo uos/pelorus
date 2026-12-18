@@ -5,6 +5,8 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+#[allow(unused_imports)]
+use nalgebra::ComplexField;
 use nalgebra::{Isometry3, Matrix3, Point2, Vector2, Vector3};
 use serde::{Deserialize, Serialize};
 

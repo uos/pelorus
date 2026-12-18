@@ -5332,7 +5332,6 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "either",
- "faer",
  "hashbrown 0.17.2",
  "libm",
  "log",

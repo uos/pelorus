@@ -15,13 +15,12 @@ rust-version.workspace = true
 anyhow.workspace = true
 web-time = { version = "1.1", optional = true }
 nalgebra.workspace = true
-faer.workspace = true
 ratslang = { workspace = true, optional = true }
 either.workspace = true
 ros_pointcloud2.workspace = true
 serde.workspace = true
 postcard.workspace = true
-log.workspace = true
+log = { workspace = true, optional = true }
 r2r = { workspace = true, optional = true }
 bytemuck.workspace = true
 hashbrown.workspace = true
@@ -43,9 +42,9 @@ default = ["std"]
 std = [
   "dep:ratslang",
   "dep:web-time",
+  "dep:log",
   "anyhow/std",
   "nalgebra/std",
-  "faer/std",
   "either/std",
   "ros_pointcloud2/std",
   "serde/std",
