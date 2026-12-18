@@ -164,27 +164,13 @@ impl CellDistribution {
 fn update_distribution(
     a: &mut CellDistribution,
     b: &VoxelDistribution,
-    sensitivity: f32,
+    update: pelorus_core::MapUpdate,
     scan: u32,
 ) {
     if b.point_count == 0 {
         return;
     }
     a.last_updated_at_scan = scan;
-    // Ablation: plain count-weighted merging, as for the registration neighborhood,
-    // without the maturity-weighted kernel.
-    #[cfg(feature = "plain-update")]
-    {
-        let _ = sensitivity;
-        let mut pooled = a.to_voxel();
-        pooled.pool(*b);
-        *a = CellDistribution {
-            last_updated_at_scan: scan,
-            ..CellDistribution::from_voxel(&pooled)
-        };
-        return;
-    }
-    #[allow(unreachable_code)]
     if a.point_count == 0 {
         a.mean = b.mean;
         a.covariance = b.covariance;
@@ -209,12 +195,9 @@ fn update_distribution(
         let x0 = (y0 - (l10 * x1 + l20 * x2)) / l00;
         m = dot(delta, Vector3::new(x0, x1, x2));
     }
-    // The kernel narrows as the voxel matures.
-    let maturity_decay = (a.point_count as f32).ln().max(1.0);
-    let alpha = (-m / (2.0 * (sensitivity / maturity_decay))).exp();
-    if alpha < 1e-5 {
+    let Some(alpha) = update.weight(m, a.point_count as f32, b.point_count as f32) else {
         return;
-    }
+    };
     let oma = 1.0 - alpha;
     for i in 0..3 {
         a.mean[i] = oma * a.mean[i] + alpha * b.mean[i];
@@ -301,7 +284,7 @@ impl Level {
         &mut self,
         batches: &[(Grid, VoxelDistribution)],
         scan: usize,
-        sensitivity: f32,
+        update: pelorus_core::MapUpdate,
     ) {
         let scan = saturating_u32(scan);
         let mut new_cells = Vec::new();
@@ -310,7 +293,7 @@ impl Level {
                 Some(&slot) => update_distribution(
                     &mut self.cells[slot as usize].distribution,
                     &batch,
-                    sensitivity,
+                    update,
                     scan,
                 ),
                 None => new_cells.push((key, CellDistribution::from_voxel(&batch))),
@@ -436,7 +419,7 @@ impl PlaneMatch {
 
 pub(crate) struct MultiResolutionMap {
     levels: [Level; 4],
-    sensitivity: f32,
+    update: pelorus_core::MapUpdate,
     max_thickness: f32,
     /// Normal of the scan plane of a planar lidar, see [`crate::IVoxHashMap::set_planar`].
     planar_up: Option<Vector3<f32>>,
@@ -481,7 +464,11 @@ impl MultiResolutionMap {
         }
     }
 
-    pub fn new(resolution: f32, capacity: usize, sensitivity: f32) -> Self {
+    pub fn new(
+        resolution: f32,
+        capacity: usize,
+        update: impl Into<pelorus_core::MapUpdate>,
+    ) -> Self {
         assert!(resolution.is_finite() && resolution > 0.0);
         assert!(capacity >= 4);
         Self {
@@ -491,7 +478,7 @@ impl MultiResolutionMap {
                     capacity / 4 + usize::from(index < capacity % 4),
                 )
             }),
-            sensitivity,
+            update: update.into(),
             max_thickness: resolution * 0.15,
             planar_up: None,
             intensity: None,
@@ -722,7 +709,7 @@ impl MultiResolutionMap {
                     })
                     .collect();
             }
-            level.insert_scan(&batches, scan, self.sensitivity);
+            level.insert_scan(&batches, scan, self.update);
             // Fits depend on neighboring cells too: invalidate after all updates
             // and evictions, before the next scan's parallel correspondence search.
             for cell in level.cells.iter_mut() {
@@ -908,7 +895,7 @@ mod tests {
                 last_updated_at_scan: scan,
                 ..VoxelDistribution::new()
             };
-            level.insert_scan(&[((x, 0, 0), distribution)], scan, 10.0);
+            level.insert_scan(&[((x, 0, 0), distribution)], scan, 10.0.into());
         }
         assert_eq!(level.len(), 2);
         level
@@ -929,7 +916,7 @@ mod tests {
                     ((scan as i32 * 5 + i, 0, 0), distribution)
                 })
                 .collect();
-            level.insert_scan(&batches, scan, 10.0);
+            level.insert_scan(&batches, scan, 10.0.into());
             assert!(level.len() <= 3);
             for (slot, key) in level.keys.iter().enumerate() {
                 assert_eq!(level.index[key] as usize, slot);

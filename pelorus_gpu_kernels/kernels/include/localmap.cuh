@@ -25,7 +25,7 @@ struct BuildVoxelsParams {
   uint32_t unique_key_count; //  4 bytes, offset 48
   uint32_t table_cap;        //  4 bytes, offset 52
   uint32_t dist_cap;         //  4 bytes, offset 56
-  uint32_t _pad1;            //  4 bytes, offset 60  → 64 total
+  uint32_t update_rule;      //  4 bytes, offset 60  → 64 total
 };
 
 struct PlanesParams {
@@ -47,7 +47,7 @@ extern "C++" {
 #endif
 
 void init_map_impl(cudaStream_t stream, uint32_t capacity, float voxel_size, float sensitivity,
-                   float min_dist, uint32_t nbtype);
+                   uint32_t update_rule, float min_dist, uint32_t nbtype);
 void add_to_map_impl(cudaStream_t stream, Point *points, uint32_t n_points, Pose pose,
                      uint32_t scan_id);
 uint32_t planes_impl(cudaStream_t stream, Point *cloud, uint32_t cloud_size, Pose lidar_to_imu,
@@ -63,7 +63,8 @@ void cleanup_map_impl();
 
 // Multiresolution GPU map (exact total capacity, no power-of-two rounding).
 bool multiresolution_active_impl();
-void init_multiresolution_impl(uint32_t capacity, float base, float sensitivity);
+void init_multiresolution_impl(uint32_t capacity, float base, float sensitivity,
+                               uint32_t update_rule);
 void add_multiresolution_impl(cudaStream_t, Point *, uint32_t, Pose, uint32_t);
 uint32_t planes_multiresolution_impl(cudaStream_t, Point *, uint32_t, Pose, Pose, PointNormal *);
 uint32_t multiresolution_capacity_impl();

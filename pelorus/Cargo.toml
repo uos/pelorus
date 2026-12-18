@@ -67,6 +67,5 @@ large-processing-queue = ["pelorus_sync/large-processing-queue"]
 # Seed the map's neighbor sampling from the OS instead of a fixed seed. Native only.
 os-rng-seed = ["std", "pelorus_reg/os-rng-seed"]
 lru-eviction = ["pelorus_reg/lru-eviction"]
-plain-update = ["pelorus_reg/plain-update"]
 # Compute the odometry in f32 instead of f64.
 f32 = ["pelorus_reg/f32"]

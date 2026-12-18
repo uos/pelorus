@@ -212,13 +212,11 @@ impl VoxelDistribution {
         self.point_count = total_points as u64;
     }
 
-    /// Fuses another distribution into this one using a weighted update.
-    /// The weight is determined by the Mahalanobis distance between the two,
-    /// ensuring that dissimilar distributions have less influence.
+    /// Fuses another distribution into this one, weighted by the update rule.
     pub fn update(
         &mut self,
         other: &Self,
-        sensitivity: f32,
+        update: pelorus_core::MapUpdate,
         _min_dist: f32,
         current_scan_number: usize,
     ) {
@@ -247,14 +245,13 @@ impl VoxelDistribution {
             mean_diff.norm_squared()
         };
 
-        let maturity_decay = (self.point_count as f32).ln().max(1.0);
-        let effective_sensitivity = sensitivity / maturity_decay;
-
-        let alpha = (-mahalanobis_sq / (2.0 * effective_sensitivity)).exp();
-
-        if alpha < 1e-5 {
+        let Some(alpha) = update.weight(
+            mahalanobis_sq,
+            self.point_count as f32,
+            other.point_count as f32,
+        ) else {
             return;
-        }
+        };
 
         let new_mean = Point3::from((1.0 - alpha) * self.mean.coords + alpha * other.mean.coords);
 
@@ -452,13 +449,19 @@ impl IVoxHashMap {
         Some((self.resolution, self.livodish.keyed_distributions()))
     }
 
-    pub fn new(resolution: f32, capacity: usize, nbtype: IVoxNearbyType, sensitivity: f32) -> Self {
+    pub fn new(
+        resolution: f32,
+        capacity: usize,
+        nbtype: IVoxNearbyType,
+        update: impl Into<pelorus_core::MapUpdate>,
+    ) -> Self {
+        let update = update.into();
         Self {
             nearby_type: nbtype,
             inverse_resolution: 1.0 / resolution,
             resolution,
             scan_number: 0,
-            livodish: Livodish::new(capacity, sensitivity, resolution / 4.0),
+            livodish: Livodish::new(capacity, update, resolution / 4.0),
             intensity: None,
             multiresolution: None,
             planar_up: None,
@@ -470,17 +473,21 @@ impl IVoxHashMap {
     }
 
     /// Enable the experimental CPU hierarchy. Call before inserting map points.
-    pub fn enable_multiresolution(&mut self, capacity: usize, sensitivity: f32) {
+    pub fn enable_multiresolution(
+        &mut self,
+        capacity: usize,
+        update: impl Into<pelorus_core::MapUpdate>,
+    ) {
+        let update = update.into();
         assert!(
             self.is_empty(),
             "enable multiresolution before inserting points"
         );
-        let mut map =
-            multiresolution::MultiResolutionMap::new(self.resolution, capacity, sensitivity);
+        let mut map = multiresolution::MultiResolutionMap::new(self.resolution, capacity, update);
         map.set_planar(self.planar_up);
         self.multiresolution = Some(alloc::boxed::Box::new(map));
         // Release the unused fixed-map storage: capacity is a total cell budget.
-        self.livodish = Livodish::new(0, sensitivity, self.resolution / 4.0);
+        self.livodish = Livodish::new(0, update, self.resolution / 4.0);
     }
 
     /// Keep COIN-BIEVR height and intensity images in the voxels. Call before

@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer};
 
 use crate::real;
 use crate::{
-    ComputeBackend, CoordinateSystem, DownsampleParameters, ExecutionPolicy,
+    ComputeBackend, CoordinateSystem, DistributionUpdate, DownsampleParameters, ExecutionPolicy,
     ImuCalibrationParameters, ImuConfigParameter, ImuDriverConfig, ImuDriverType, ImuParameters,
     IntensityParameters, KinematicModel, LidarDriverConfig, LidarDriverType, LidarVendor,
     LioConfig, MadgwickSetting, McapConfig, OdometryRate, OusterConfig, OusterTimestampMode,
@@ -844,7 +844,10 @@ fn ast_to_config_inner(
         map_multiresolution: map.resolution.r#type,
         intensity,
         lidar_planar: planar,
-        dist_update_sensitivity: map.distribution_update_sensitivity,
+        map_update: crate::MapUpdate {
+            rule: map.distribution_update,
+            sensitivity: map.distribution_update_sensitivity,
+        },
         ekf_max_iterations: registration.max_iter,
         correspondence_searches: registration.correspondence_searches,
         lidar_odom_cov: real(lidar.covariance),

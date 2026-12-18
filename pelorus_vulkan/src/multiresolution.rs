@@ -93,7 +93,7 @@ pub(crate) struct MultiResolutionMap {
     #[cfg(test)]
     bypass_miss_cache: bool,
     base: f32,
-    sensitivity: f32,
+    update: pelorus_core::MapUpdate,
 }
 
 /// MR_SORT mode, passed as nbtype.
@@ -109,7 +109,13 @@ enum SortMode {
 }
 
 impl MultiResolutionMap {
-    pub(crate) fn new(stream: &Stream, capacity: usize, base: f32, sensitivity: f32) -> Self {
+    pub(crate) fn new(
+        stream: &Stream,
+        capacity: usize,
+        base: f32,
+        update: impl Into<pelorus_core::MapUpdate>,
+    ) -> Self {
+        let update = update.into();
         assert!(capacity >= 4 && capacity <= (u32::MAX / 2) as usize);
         assert!(base.is_finite() && base > 0.0);
         let StreamBackend::Vulkan(context) = &stream.backend else {
@@ -148,7 +154,7 @@ impl MultiResolutionMap {
             #[cfg(test)]
             bypass_miss_cache: false,
             base,
-            sensitivity,
+            update,
             scratch: Scratch {
                 work: alloc(size_of::<Cell>(), 1),
                 miss_work: alloc(MISS_WORK_SIZE, 1),
@@ -206,7 +212,8 @@ impl MultiResolutionMap {
     fn params(&self, n: u32, scan: u32) -> PushConstants {
         PushConstants {
             resolution: self.base,
-            sensitivity: self.sensitivity,
+            sensitivity: self.update.sensitivity,
+            update_rule: self.update.rule_code(),
             n,
             cap: n.max(1).next_power_of_two(),
             scan_number: scan,

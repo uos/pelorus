@@ -187,7 +187,6 @@ vulkan = [
 # Seed the map's neighbor sampling from the OS instead of a fixed seed.
 os-rng-seed = ["pelorus_reg/os-rng-seed"]
 lru-eviction = ["pelorus_reg/lru-eviction", "pelorus_localmap/lru-eviction"]
-plain-update = ["pelorus_reg/plain-update", "pelorus_localmap/plain-update"]
 
 # Enables synchronization with a bagfile using Minot (https://minot.steado.tech/docs/)
 offline = ["mt_pubsub", "rat"]

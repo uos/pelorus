@@ -115,6 +115,21 @@ inline float mahalanobis_sq(float3 diff, thread const float *L) {
   return dot(diff, sol);
 }
 
+// Weight of a scan's distribution when the map fuses it into a stored one, or a
+// negative value when the update is skipped. The same expressions as
+// pelorus_core::MapUpdate::weight, in the same order. Rule 0 is KernelCount,
+// 1 is Kernel and 2 is Count.
+inline float map_update_weight(uint rule, float sensitivity, float m_sq, float stored,
+                               float incoming) {
+  float share = incoming / (stored + incoming);
+  if (rule == 2u)
+    return share;
+  float alpha = exp(-m_sq / (2.0f * (sensitivity / max(log(stored), 1.0f))));
+  if (rule == 0u)
+    alpha = alpha * share;
+  return alpha >= 1e-5f ? alpha : -1.0f;
+}
+
 inline void regularize_cov(thread float *cov) {
   float regularization_factor = 1e-6f;
   cov[0] += regularization_factor;

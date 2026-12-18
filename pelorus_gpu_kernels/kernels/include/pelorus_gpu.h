@@ -220,10 +220,11 @@ void PELORUS_GPU_FN(get_map)(Point *points, uint32_t *points_size);
 uint32_t PELORUS_GPU_FN(get_map_size)();
 
 void PELORUS_GPU_FN(init_map)(void *stream, uint32_t map_capacity, float sensitivity,
-                              float min_dist, float map_resolution, NearbyType nbtype);
+                              uint32_t update_rule, float min_dist, float map_resolution,
+                              NearbyType nbtype);
 
 void PELORUS_GPU_FN(init_multiresolution_map)(void *stream, uint32_t capacity, float resolution,
-                                              float sensitivity);
+                                              float sensitivity, uint32_t update_rule);
 /* Tests only: ranks n valid cells (keys as x,y,z triples) for eviction of
  * `excess` at `scan` with the map's selection. Writes the cell indices of the
  * candidates in rank order to `ranked` (n entries) and returns their count.

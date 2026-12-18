@@ -36,7 +36,7 @@ layout(push_constant) uniform PushConstants {
   float _pad0;
   vec4 lidar_to_imu_quat;
   vec3 lidar_to_imu_pos;
-  float _pad1;
+  uint update_rule;
   float resolution;
   uint scan_number;
   float sensitivity;
@@ -151,6 +151,20 @@ float div_exact(float a, float b) {
   precise float q = a / b;
   precise float r = fma(-q, b, a);
   return fma(r, 1.0 / b, q);
+}
+
+// Weight of a scan's distribution when the map fuses it into a stored one, or a
+// negative value when the update is skipped. The same expressions as
+// pelorus_core::MapUpdate::weight, in the same order. Rule 0 is KernelCount,
+// 1 is Kernel and 2 is Count.
+float map_update_weight(float m_sq, float stored, float incoming) {
+  precise float share = div_exact(incoming, stored + incoming);
+  if (pc.update_rule == 2u)
+    return share;
+  precise float alpha = exp(-m_sq / (2.0 * (pc.sensitivity / max(log(stored), 1.0))));
+  if (pc.update_rule == 0u)
+    alpha = alpha * share;
+  return alpha >= 1e-5 ? alpha : -1.0;
 }
 
 float sqrt_exact(float x) {

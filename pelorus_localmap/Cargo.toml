@@ -41,6 +41,3 @@ rayon = ["std", "dep:rayon", "ros_pointcloud2/rayon"]
 os-rng-seed = ["std", "rand/sys_rng"]
 # Ablation: evict the least recently updated voxel instead of the least relevant (age / support).
 lru-eviction = []
-# Ablation: fuse scans into map cells by plain count-weighted merging instead of the maturity-weighted update.
-plain-update = []
-# Ablation: keep the update kernel width constant instead of narrowing it with the voxel's maturity.

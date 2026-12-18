@@ -194,12 +194,13 @@ void PELORUS_GPU_FN(add_to_map)(void *stream, Point *points, u_int32_t size, Pos
 }
 
 void PELORUS_GPU_FN(init_map)(void *stream, u_int32_t map_capacity, float sensitivity,
-                              float min_dist, float map_resolution, NearbyType nbtype) {
+                              uint32_t update_rule, float min_dist, float map_resolution,
+                              NearbyType nbtype) {
   try {
     assert(stream != NULL);
     rm::CudaStream *stream_ = (rm::CudaStream *)stream;
     StreamContextGuard context_guard(stream_);
-    init_map_impl(stream_->handle(), map_capacity, map_resolution, sensitivity, min_dist,
+    init_map_impl(stream_->handle(), map_capacity, map_resolution, sensitivity, update_rule, min_dist,
                   nbtype_to_count(nbtype));
   } catch (const std::exception &e) {
     std::cerr << "Caught exception: " << e.what() << std::endl;
@@ -211,12 +212,12 @@ void PELORUS_GPU_FN(init_map)(void *stream, u_int32_t map_capacity, float sensit
 }
 
 void PELORUS_GPU_FN(init_multiresolution_map)(void *stream, uint32_t capacity, float resolution,
-                                              float sensitivity) {
+                                              float sensitivity, uint32_t update_rule) {
   try {
     assert(stream != NULL);
     auto *stream_ = static_cast<rm::CudaStream *>(stream);
     StreamContextGuard context_guard(stream_);
-    init_multiresolution_impl(capacity, resolution, sensitivity);
+    init_multiresolution_impl(capacity, resolution, sensitivity, update_rule);
   } catch (const std::exception &e) {
     std::cerr << PELORUS_GPU_NAME " multiresolution init: " << e.what() << std::endl;
     std::exit(1);

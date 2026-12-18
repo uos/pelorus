@@ -88,6 +88,72 @@ pub struct StandstillParameters {
     pub lidar_interval: Real,
 }
 
+/// Rule that weights a scan's voxel distribution against the stored one when
+/// the map fuses them. All rules mix the two distributions with the weight
+/// `alpha` for the scan and `1 - alpha` for the stored distribution.
+#[derive(Clone, Debug, PartialEq, Eq, Copy, Serialize, Deserialize)]
+pub enum DistributionUpdate {
+    /// Kernel weight times the scan's share of the points. Inconsistent scans
+    /// are rejected, and a consistent scan moves a mature voxel only as far as
+    /// its points weigh against the stored ones.
+    KernelCount,
+    /// Kernel weight alone. A consistent scan replaces the stored distribution.
+    Kernel,
+    /// The scan's share of the points alone, which pools all observations.
+    Count,
+}
+
+/// How the map fuses a scan's voxel distribution into the stored one.
+#[derive(Clone, Debug, PartialEq, Copy, Serialize, Deserialize)]
+pub struct MapUpdate {
+    pub rule: DistributionUpdate,
+    /// Scale of the kernel. Higher values admit observations further from the
+    /// stored distribution.
+    pub sensitivity: f32,
+}
+
+impl MapUpdate {
+    /// Updates below this weight are skipped by the kernel rules.
+    pub const MIN_WEIGHT: f32 = 1e-5;
+
+    /// Weight of the scan's distribution, or `None` when the update is skipped.
+    /// `mahalanobis_sq` is the squared Mahalanobis distance of the scan's mean
+    /// under the stored covariance, `stored` and `incoming` are point counts.
+    /// The GPU backends evaluate the same expressions in the same order.
+    pub fn weight(self, mahalanobis_sq: f32, stored: f32, incoming: f32) -> Option<f32> {
+        let share = incoming / (stored + incoming);
+        let kernel = || {
+            let maturity_decay = stored.ln().max(1.0);
+            (-mahalanobis_sq / (2.0 * (self.sensitivity / maturity_decay))).exp()
+        };
+        let alpha = match self.rule {
+            DistributionUpdate::Count => return Some(share),
+            DistributionUpdate::Kernel => kernel(),
+            DistributionUpdate::KernelCount => kernel() * share,
+        };
+        (alpha >= Self::MIN_WEIGHT).then_some(alpha)
+    }
+
+    /// Rule as passed to the GPU backends.
+    pub fn rule_code(self) -> u32 {
+        match self.rule {
+            DistributionUpdate::KernelCount => 0,
+            DistributionUpdate::Kernel => 1,
+            DistributionUpdate::Count => 2,
+        }
+    }
+}
+
+impl From<f32> for MapUpdate {
+    /// The default rule with the given kernel scale.
+    fn from(sensitivity: f32) -> Self {
+        Self {
+            rule: DistributionUpdate::KernelCount,
+            sensitivity,
+        }
+    }
+}
+
 /// IMU leveling mode for 2D scanners.
 #[derive(Clone, Debug, PartialEq, Eq, Copy, Serialize, Deserialize)]
 pub enum PlanarLeveling {
@@ -405,7 +471,7 @@ pub struct LioConfig {
     /// Filter iterations per scan that search correspondences. The later
     /// iterations reuse the matches of the last search.
     pub correspondence_searches: usize,
-    pub dist_update_sensitivity: f32,
+    pub map_update: MapUpdate,
     pub rerun: RerunConfig,
     pub mcap: McapConfig,
     pub export: ExportConfig,
@@ -548,4 +614,48 @@ pub struct OusterConfig {
     pub timestamp_mode: OusterTimestampMode,
     pub max_host_skew_secs: f64,
     pub startup_timeout_secs: f64,
+}
+
+#[cfg(test)]
+mod map_update_tests {
+    use super::{DistributionUpdate, MapUpdate};
+
+    fn update(rule: DistributionUpdate) -> MapUpdate {
+        MapUpdate {
+            rule,
+            sensitivity: 10.0,
+        }
+    }
+
+    #[test]
+    fn count_is_the_share_of_the_incoming_points() {
+        let w = update(DistributionUpdate::Count).weight(1e6, 300.0, 100.0);
+        assert_eq!(w, Some(0.25));
+    }
+
+    #[test]
+    fn kernel_count_scales_the_kernel_by_the_share() {
+        let kernel = update(DistributionUpdate::Kernel)
+            .weight(0.25, 300.0, 100.0)
+            .unwrap();
+        let both = update(DistributionUpdate::KernelCount)
+            .weight(0.25, 300.0, 100.0)
+            .unwrap();
+        assert_eq!(both, kernel * 0.25);
+    }
+
+    #[test]
+    fn kernel_accepts_a_consistent_scan_fully() {
+        assert_eq!(
+            update(DistributionUpdate::Kernel).weight(0.0, 1e6, 1.0),
+            Some(1.0)
+        );
+    }
+
+    #[test]
+    fn kernel_rules_skip_inconsistent_scans() {
+        for rule in [DistributionUpdate::Kernel, DistributionUpdate::KernelCount] {
+            assert_eq!(update(rule).weight(1e4, 1000.0, 100.0), None);
+        }
+    }
 }

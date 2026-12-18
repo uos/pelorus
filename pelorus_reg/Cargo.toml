@@ -61,7 +61,6 @@ rayon = [
 ]
 os-rng-seed = ["std", "pelorus_localmap/os-rng-seed"]
 lru-eviction = ["pelorus_localmap/lru-eviction"]
-plain-update = ["pelorus_localmap/plain-update"]
 # Compute the odometry in f32 instead of f64 (see `pelorus_core::Real`).
 f32 = ["pelorus_core/f32"]
 cuda = ["std", "dep:pelorus_cuda", "pelorus_cuda/cuda_available", "pelorus_cuda/cuda_enable", "pelorus_sync/cuda"]

@@ -60,12 +60,12 @@ pub struct Livodish {
     lru_cursor: usize,
     lookup: crate::FxHashMap<i32, usize>,
     capacity: usize,
-    sensitivity: f32,
+    update: pelorus_core::MapUpdate,
     min_dist: f32,
 }
 
 impl Livodish {
-    pub fn new(capacity: usize, sensitivity: f32, min_dist: f32) -> Self {
+    pub fn new(capacity: usize, update: impl Into<pelorus_core::MapUpdate>, min_dist: f32) -> Self {
         Self {
             buffer: vec![None; capacity],
             lru_mapping: vec![None; capacity],
@@ -73,7 +73,7 @@ impl Livodish {
             lookup: crate::FxHashMap::with_capacity_and_hasher(capacity, Default::default()),
             lru_cursor: 0,
             capacity,
-            sensitivity,
+            update: update.into(),
             min_dist,
             lru_mapping_keys: vec![Default::default(); capacity],
         }
@@ -120,7 +120,7 @@ impl Livodish {
                 entry
                     .0
                     .1
-                    .update(&dist, self.sensitivity, self.min_dist, scan_number);
+                    .update(&dist, self.update, self.min_dist, scan_number);
                 Some((index, false))
             }
             None => {

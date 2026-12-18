@@ -45,6 +45,7 @@ pub struct BuildVoxelsParams {
     pub table_cap: u32,
     pub dist_cap: u32,
     pub n_points: u32,
+    pub update_rule: u32,
 }
 
 #[repr(C)]
@@ -89,6 +90,7 @@ pub struct MetalMapState {
     pub table_cap: u32,
     pub resolution: f32,
     pub sensitivity: f32,
+    pub update_rule: u32,
     pub min_dist: f32,
     pub scan_number: u32,
     pub nbtype: u32,
@@ -239,7 +241,7 @@ pub fn init_map_impl(
     stream: &Stream,
     capacity: usize,
     voxel_size: f32,
-    sensitivity: f32,
+    update: pelorus_core::MapUpdate,
     min_dist: f32,
     nbtype: NeighborType,
 ) {
@@ -326,7 +328,8 @@ pub fn init_map_impl(
         dist_cap,
         table_cap,
         resolution: voxel_size,
-        sensitivity,
+        sensitivity: update.sensitivity,
+        update_rule: update.rule_code(),
         min_dist,
         scan_number: 0,
         nbtype: nbtype.as_u32(),
@@ -402,6 +405,7 @@ pub fn add_to_map_impl(
         scan_number,
         sensitivity: state.sensitivity,
         min_dist: state.min_dist,
+        update_rule: state.update_rule,
         unique_key_count: 0,
         table_cap,
         dist_cap,

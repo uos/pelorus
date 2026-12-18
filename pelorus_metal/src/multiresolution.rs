@@ -174,7 +174,7 @@ fn pool(a: &mut Cell, b: &Cell) {
     a.count = n as u64;
 }
 
-fn temporal_update(a: &mut Cell, b: &Cell, sensitivity: f32) {
+fn temporal_update(a: &mut Cell, b: &Cell, update: pelorus_core::MapUpdate) {
     a.scan = b.scan;
     let delta: [f32; 3] = std::array::from_fn(|i| a.mean[i] - b.mean[i]);
     let l00 = (a.cov[0] + 1e-6).sqrt();
@@ -194,10 +194,9 @@ fn temporal_update(a: &mut Cell, b: &Cell, sensitivity: f32) {
         let x0 = (y0 - (l10 * x1 + l20 * x2)) / l00;
         m = delta[0] * x0 + delta[1] * x1 + delta[2] * x2;
     }
-    let alpha = (-m / (2.0 * (sensitivity / (a.count as f32).ln().max(1.0)))).exp();
-    if alpha < 1e-5 {
+    let Some(alpha) = update.weight(m, a.count as f32, b.count as f32) else {
         return;
-    }
+    };
     let oma = 1.0 - alpha;
     for i in 0..3 {
         a.mean[i] = oma * a.mean[i] + alpha * b.mean[i];
@@ -330,11 +329,11 @@ pub(crate) struct MultiResolutionMap {
     /// The command buffer from the previous `add`.
     last_add_cb: Option<AddFence>,
     base: f32,
-    sensitivity: f32,
+    update: pelorus_core::MapUpdate,
 }
 
 impl MultiResolutionMap {
-    fn new(stream: &Stream, capacity: usize, base: f32, sensitivity: f32) -> Self {
+    fn new(stream: &Stream, capacity: usize, base: f32, update: pelorus_core::MapUpdate) -> Self {
         assert!(capacity >= LEVELS && base.is_finite() && base > 0.0);
         let levels = std::array::from_fn(|i| {
             let budget = capacity / LEVELS + usize::from(i < capacity % LEVELS);
@@ -392,7 +391,7 @@ impl MultiResolutionMap {
             evict_doomed: Vec::new(),
             last_add_cb: None,
             base,
-            sensitivity,
+            update,
         }
     }
 
@@ -504,7 +503,7 @@ impl MultiResolutionMap {
                         // existing map cell is the accumulator, the new
                         // observation is blended into it.
                         let mut cell = cells[i];
-                        temporal_update(&mut cell, &batch[j], self.sensitivity);
+                        temporal_update(&mut cell, &batch[j], self.update);
                         out[w] = cell;
                         i += 1;
                         j += 1;
@@ -1011,12 +1010,14 @@ pub(crate) fn is_active() -> bool {
     USING_MULTIRES.load(AtomicOrdering::Acquire)
 }
 
-pub(crate) fn init(stream: &Stream, capacity: usize, resolution: f32, sensitivity: f32) {
+pub(crate) fn init(
+    stream: &Stream,
+    capacity: usize,
+    resolution: f32,
+    update: pelorus_core::MapUpdate,
+) {
     *state() = Some(MultiResolutionMap::new(
-        stream,
-        capacity,
-        resolution,
-        sensitivity,
+        stream, capacity, resolution, update,
     ));
     USING_MULTIRES.store(true, AtomicOrdering::Release);
 }

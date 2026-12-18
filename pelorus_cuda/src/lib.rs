@@ -346,10 +346,11 @@ pub fn init_map(
     stream: &Stream,
     capacity: usize,
     voxel_size: f32,
-    sensitivity: f32,
+    update: impl Into<pelorus_core::MapUpdate>,
     min_dist: f32,
     nearby_seach_strategy: NeighborType,
 ) {
+    let update = update.into();
     assert!(capacity > 0, "No capacity");
     let capacity = capacity.next_power_of_two();
     assert!(
@@ -364,7 +365,8 @@ pub fn init_map(
         ffi::cuda_init_map(
             my_stream,
             capacity as u32,
-            sensitivity,
+            update.sensitivity,
+            update.rule_code(),
             min_dist,
             voxel_size,
             nearby_seach_strategy.into(),
@@ -377,8 +379,9 @@ pub fn init_multiresolution_map(
     stream: &Stream,
     capacity: usize,
     resolution: f32,
-    sensitivity: f32,
+    update: impl Into<pelorus_core::MapUpdate>,
 ) {
+    let update = update.into();
     assert!(capacity >= 4 && capacity <= (u32::MAX / 2) as usize);
     assert!(resolution.is_finite() && resolution > 0.0);
     ensure_cleanup_registered();
@@ -387,7 +390,8 @@ pub fn init_multiresolution_map(
             stream.stream.raw,
             capacity as u32,
             resolution,
-            sensitivity,
+            update.sensitivity,
+            update.rule_code(),
         )
     };
 }
@@ -397,15 +401,16 @@ pub fn init_map_with_mode(
     stream: &Stream,
     capacity: usize,
     resolution: f32,
-    sensitivity: f32,
+    update: impl Into<pelorus_core::MapUpdate>,
     min_dist: f32,
     nearby: NeighborType,
     multiresolution: bool,
 ) {
+    let update = update.into();
     if multiresolution {
-        init_multiresolution_map(stream, capacity, resolution, sensitivity);
+        init_multiresolution_map(stream, capacity, resolution, update);
     } else {
-        init_map(stream, capacity, resolution, sensitivity, min_dist, nearby);
+        init_map(stream, capacity, resolution, update, min_dist, nearby);
     }
 }
 

@@ -57,6 +57,7 @@ pub(crate) struct VulkanGpuMapState {
     pub(crate) table_cap: u32,
     pub(crate) resolution: f32,
     pub(crate) sensitivity: f32,
+    pub(crate) update_rule: u32,
     pub(crate) min_dist: f32,
     pub(crate) scan_number: u32,
     pub(crate) nbtype: u32,
@@ -123,10 +124,11 @@ pub fn init_map(
     stream: &Stream,
     capacity: usize,
     voxel_size: f32,
-    sensitivity: f32,
+    update: impl Into<pelorus_core::MapUpdate>,
     min_dist: f32,
     nearby_search_strategy: NeighborType,
 ) {
+    let update = update.into();
     assert!(capacity > 0, "capacity must be > 0");
     if cfg!(target_os = "macos") && std::env::var_os("PELORUS_VULKAN_ALLOW_MACOS_UNSAFE").is_none()
     {
@@ -291,7 +293,8 @@ pub fn init_map(
                 dist_cap,
                 table_cap,
                 resolution: voxel_size,
-                sensitivity,
+                sensitivity: update.sensitivity,
+                update_rule: update.rule_code(),
                 min_dist,
                 scan_number: 0,
                 nbtype: nearby_search_strategy.as_u32(),
@@ -311,7 +314,7 @@ pub fn init_map(
                 voxel_size,
                 capacity.next_power_of_two(),
                 nearby_search_strategy.into(),
-                sensitivity,
+                update,
             );
             MapBackendState::Host(Box::new(HostMapState { map }))
         }
@@ -325,13 +328,14 @@ pub fn init_map_with_mode(
     stream: &Stream,
     capacity: usize,
     resolution: f32,
-    sensitivity: f32,
+    update: impl Into<pelorus_core::MapUpdate>,
     min_dist: f32,
     nearby: NeighborType,
     multiresolution: bool,
 ) {
+    let update = update.into();
     if !multiresolution {
-        init_map(stream, capacity, resolution, sensitivity, min_dist, nearby);
+        init_map(stream, capacity, resolution, update, min_dist, nearby);
         return;
     }
     let mut guard = global_state().lock().expect("vulkan map mutex poisoned");
@@ -340,16 +344,11 @@ pub fn init_map_with_mode(
     }
     let backend = match &stream.backend {
         StreamBackend::Vulkan(_) => MapBackendState::Multiresolution(Box::new(
-            crate::multiresolution::MultiResolutionMap::new(
-                stream,
-                capacity,
-                resolution,
-                sensitivity,
-            ),
+            crate::multiresolution::MultiResolutionMap::new(stream, capacity, resolution, update),
         )),
         StreamBackend::Host(_) => {
-            let mut map = IVoxHashMap::new(resolution, capacity, nearby.into(), sensitivity);
-            map.enable_multiresolution(capacity, sensitivity);
+            let mut map = IVoxHashMap::new(resolution, capacity, nearby.into(), update);
+            map.enable_multiresolution(capacity, update);
             MapBackendState::Host(Box::new(HostMapState { map }))
         }
     };
@@ -543,6 +542,7 @@ pub fn add_to_map(
                 resolution: state.resolution,
                 scan_number,
                 sensitivity: state.sensitivity,
+                update_rule: state.update_rule,
                 min_dist: state.min_dist,
                 unique_key_count: n_points as u32,
                 table_cap: state.table_cap,

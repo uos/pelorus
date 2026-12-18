@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <core/gpu_cub.cuh>
+#include <core/map_update.cuh>
 #include <localmap.cuh>
 #include <vector>
 
@@ -105,6 +106,7 @@ struct EvictKey;
 struct State {
   Storage level[4];
   float base, sensitivity;
+  uint32_t update_rule = PELORUS_MAP_UPDATE_KERNEL_COUNT;
   uint32_t capacity;
   // Map version for the miss caches, advanced after every map update.
   uint32_t version = 1;
@@ -229,7 +231,7 @@ __device__ void pool(Dist &a, const Dist &b) {
           (n1 * a.cov[3 * r + c] + n2 * b.cov[3 * r + c] + delta[r] * delta[c] * w) / n;
   a.count = uint64_t(n);
 }
-__device__ void update(Dist &a, const Dist &b, float sensitivity) {
+__device__ void update(Dist &a, const Dist &b, float sensitivity, uint32_t rule) {
   a.scan = b.scan;
   float delta[3];
   for (int i = 0; i < 3; ++i)
@@ -244,8 +246,8 @@ __device__ void update(Dist &a, const Dist &b, float sensitivity) {
     float x2 = y2 / l22, x1 = (y1 - l21 * x2) / l11, x0 = (y0 - (l10 * x1 + l20 * x2)) / l00;
     m = (delta[0] * x0 + delta[1] * x1) + delta[2] * x2;
   }
-  float alpha = expf(-m / (2 * (sensitivity / fmaxf(logf(float(a.count)), 1.0f))));
-  if (alpha < 1e-5f)
+  float alpha = map_update_weight(rule, sensitivity, m, float(a.count), float(b.count));
+  if (alpha < 0.0f)
     return;
   float oma = 1 - alpha;
   for (int i = 0; i < 3; ++i)
@@ -314,7 +316,8 @@ __global__ void parent_keys(Cell *cells, uint32_t n) {
   int3 k = cells[i].key;
   cells[i].key = make_int3(parent(k.x), parent(k.y), parent(k.z));
 }
-__global__ void combine(const Cell *in, uint32_t n, Cell *out, bool temporal, float sensitivity) {
+__global__ void combine(const Cell *in, uint32_t n, Cell *out, bool temporal, float sensitivity,
+                        uint32_t rule) {
   uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n)
     return;
@@ -327,7 +330,7 @@ __global__ void combine(const Cell *in, uint32_t n, Cell *out, bool temporal, fl
   c = in[i];
   for (uint32_t j = i + 1; j < n && equal(c.key, in[j].key); ++j) {
     if (temporal)
-      update(c.d, in[j].d, sensitivity);
+      update(c.d, in[j].d, sensitivity, rule);
     else
       pool(c.d, in[j].d);
   }
@@ -340,7 +343,7 @@ __global__ void combine(const Cell *in, uint32_t n, Cell *out, bool temporal, fl
 // with its key in its slot, so the output is the stable merge with equal keys
 // combined in place, and the compaction drops the empty cells.
 __global__ void merge_update_cells(const Cell *a, uint32_t na, const Cell *b, uint32_t nb,
-                                   Cell *out, float sensitivity) {
+                                   Cell *out, float sensitivity, uint32_t rule) {
   uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= na + nb)
     return;
@@ -356,7 +359,7 @@ __global__ void merge_update_cells(const Cell *a, uint32_t na, const Cell *b, ui
     }
     Cell c = a[i];
     if (lo < nb && equal(b[lo].key, k))
-      update(c.d, b[lo].d, sensitivity);
+      update(c.d, b[lo].d, sensitivity, rule);
     out[i + lo] = c;
   } else {
     uint32_t j = i - na;
@@ -1684,13 +1687,15 @@ __global__ void photometric_rows(Level l, const IntensitySample *samples, uint32
 } // namespace mr
 
 bool multiresolution_active_impl() { return mr::state != nullptr; }
-void init_multiresolution_impl(uint32_t capacity, float base, float sensitivity) {
+void init_multiresolution_impl(uint32_t capacity, float base, float sensitivity,
+                               uint32_t update_rule) {
   assert(!mr::state && capacity >= 4 && std::isfinite(base) && base > 0);
   mr::state = new mr::State();
   auto &s = *mr::state;
   s.capacity = capacity;
   s.base = base;
   s.sensitivity = sensitivity;
+  s.update_rule = update_rule;
   s.counters.reserve(1);
   s.refit_count.reserve(1);
   s.selected.reserve(1);
@@ -1739,7 +1744,7 @@ void add_multiresolution_impl(cudaStream_t stream, Point *points, uint32_t n, Po
       parent_keys<<<blocks(batches), 256, 0, stream>>>(s.batches.p, batches);
       stable_sort(stream, s.batches.p, batches, CellLess{});
       combine<<<blocks(batches), 256, 0, stream>>>(s.batches.p, batches, s.parents.p, false,
-                                                   s.sensitivity);
+                                                   s.sensitivity, s.update_rule);
       batches = select_if(stream, s.parents.p, s.batches.p, batches, ValidCell{});
     }
     auto &l = s.level[i];
@@ -1750,7 +1755,8 @@ void add_multiresolution_impl(cudaStream_t stream, Point *points, uint32_t n, Po
     // Both inputs are key-sorted, so one pass merges and updates them.
     if (total)
       merge_update_cells<<<blocks(total), 256, 0, stream>>>(l.cells.p, l.n, s.batches.p, batches,
-                                                            s.merged.p, s.sensitivity);
+                                                            s.merged.p, s.sensitivity,
+                                                            s.update_rule);
     // The surviving cells go straight to the next level. Evictions compact
     // them once more into scratch, which then becomes the next level.
     l.cells_next.reserve(total);

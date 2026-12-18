@@ -2680,9 +2680,21 @@ macro_rules! cuda_api_tests {
                 point(f32::NAN, 0.0, 0.0),
             ];
             // A non-power-of-two budget also tests per-level remainders and eviction.
-            for capacity in [12003, 37] {
+            // The scans shift by 1 mm, so every update rule weights them differently.
+            for (rule, capacity) in [
+                pelorus_core::DistributionUpdate::KernelCount,
+                pelorus_core::DistributionUpdate::Kernel,
+                pelorus_core::DistributionUpdate::Count,
+            ]
+            .into_iter()
+            .flat_map(|rule| [(rule, 12003), (rule, 37)])
+            {
+                let update = pelorus_core::MapUpdate {
+                    rule,
+                    sensitivity: 10.0,
+                };
                 $krate::cleanup_map();
-                $krate::init_multiresolution_map(&stream, capacity, 0.5, 10.0);
+                $krate::init_multiresolution_map(&stream, capacity, 0.5, update);
                 assert_eq!($krate::get_map_capacity() as usize, capacity);
                 assert_eq!($krate::get_map_size(), 0);
                 let input = $krate::$buffer::from_cloud(&stream, &queries);
@@ -2711,8 +2723,8 @@ macro_rules! cuda_api_tests {
                 // an empty update nor an all-invalid update may alter stored statistics.
                 let invalid = vec![point(f32::NAN, 0.0, 0.0); 8193];
                 let mut invalid = $krate::$buffer::from_cloud(&stream, &invalid);
-                let mut cpu = IVoxHashMap::new(0.5, capacity, IVoxNearbyType::Nearby26, 10.0);
-                cpu.enable_multiresolution(capacity, 10.0);
+                let mut cpu = IVoxHashMap::new(0.5, capacity, IVoxNearbyType::Nearby26, update);
+                cpu.enable_multiresolution(capacity, update);
                 for scan in 1..=3 {
                     let translated: Vec<_> = cloud
                         .iter()
@@ -2750,7 +2762,7 @@ macro_rules! cuda_api_tests {
                     let nearest = b.swap_remove(index);
                     assert!(
                         distance < 2e-5,
-                        "map mean mismatch {a:?} {nearest:?} ({distance}) at capacity {capacity}"
+                        "map mean mismatch {a:?} {nearest:?} ({distance}) at capacity {capacity} with {rule:?}"
                     );
                 }
                 let input = $krate::$buffer::from_cloud(&stream, &queries);

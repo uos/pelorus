@@ -35,6 +35,8 @@ default_from_rl! {
     ImuParameters => imu_params;
     StandstillParameters => imu_params.standstill;
     PlanarLeveling => imu_params.planar_leveling;
+    MapUpdate => map_update;
+    DistributionUpdate => map_update.rule;
     SyncParameters => sync_params;
     ImuConfigParameter => sync_params.imu;
     ImuCalibrationParameters => sync_params.imu.calibration;

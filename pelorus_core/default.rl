@@ -24,7 +24,18 @@ registration {
     # @min 0
     capacity = 262144
 
-    # Voxel update sensitivity. Higher values track changes faster and retain less history.
+    # KernelCount | Kernel | Count
+    # How a scan updates a voxel that is already in the map.
+    # KernelCount: the kernel rejects observations that disagree with the voxel,
+    # and a consistent scan moves a mature voxel only by its share of the points.
+    # Kernel: the kernel alone, so a consistent scan replaces the voxel.
+    # Count: every scan by its share of the points, without rejection.
+    # @enum kernelcount, kernel, count
+    # @enum_case insensitive
+    distribution_update = KernelCount
+
+    # Width of the update kernel. Higher values admit observations further from
+    # the stored distribution. Not used by the Count rule.
     # @type number
     distribution_update_sensitivity = 10.0
   }

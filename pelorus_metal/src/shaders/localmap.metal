@@ -13,6 +13,7 @@ struct BuildVoxelsParams {
   uint table_cap;
   uint dist_cap;
   uint n_points;
+  uint update_rule;
 };
 
 // calculate_keys: Transform points to global frame and compute voxel keys.
@@ -215,8 +216,6 @@ kernel void build_voxels(
     float3 d_mean = float3(d.mean[0], d.mean[1], d.mean[2]);
     float3 mean_diff = d_mean - scan_mean;
     float fn_d = float(d.point_count);
-    float maturity_decay = max(1.0f, log(fn_d));
-    float effective_sensitivity = params.sensitivity / maturity_decay;
 
     float reg_cov[9];
     for (int i = 0; i < 9; i++)
@@ -231,9 +230,9 @@ kernel void build_voxels(
       m_sq = dot(mean_diff, mean_diff);
     }
 
-    float alpha = exp(-m_sq / (2.0f * effective_sensitivity));
+    float alpha = map_update_weight(params.update_rule, params.sensitivity, m_sq, fn_d, fn);
 
-    if (alpha >= 1e-5f) {
+    if (alpha >= 0.0f) {
       float3 new_mean = d_mean * (1.0f - alpha) + scan_mean * alpha;
       float outer[9];
       float dv[3] = {mean_diff.x, mean_diff.y, mean_diff.z};

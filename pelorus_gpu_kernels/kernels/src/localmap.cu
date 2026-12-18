@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <core/gpu_compat.cuh>
+#include <core/map_update.cuh>
 #include <unordered_map>
 #include <vector>
 
@@ -557,8 +558,6 @@ __global__ void build_voxels_kernel(const Point *cloud, const uint32_t *run_star
     float3 mean_diff =
         make_float3(d_mean.x - scan_mean.x, d_mean.y - scan_mean.y, d_mean.z - scan_mean.z);
     float fn_d = (float)d.point_count;
-    float maturity_decay = fmaxf(1.0f, logf(fn_d));
-    float eff_sens = params.sensitivity / maturity_decay;
 
     float reg_cov[9];
     for (int i = 0; i < 9; i++)
@@ -573,9 +572,9 @@ __global__ void build_voxels_kernel(const Point *cloud, const uint32_t *run_star
       m_sq = mean_diff.x * mean_diff.x + mean_diff.y * mean_diff.y + mean_diff.z * mean_diff.z;
     }
 
-    float alpha = expf(-m_sq / (2.0f * eff_sens));
+    float alpha = map_update_weight(params.update_rule, params.sensitivity, m_sq, fn_d, fn);
 
-    if (alpha >= 1e-5f) {
+    if (alpha >= 0.0f) {
       float oma = 1.0f - alpha;
       d.mean[0] = d_mean.x * oma + scan_mean.x * alpha;
       d.mean[1] = d_mean.y * oma + scan_mean.y * alpha;
@@ -808,6 +807,7 @@ struct HipMapState {
   uint32_t table_cap;
   float resolution;
   float sensitivity;
+  uint32_t update_rule;
   float min_dist;
   uint32_t scan_number;
   uint32_t nbtype;
@@ -825,7 +825,7 @@ struct HipMapState {
         scratch_sorted_points(nullptr), scratch_plane_flags(nullptr),
         scratch_compacted_planes(nullptr), d_selected_planes(nullptr), d_lru_mapping(nullptr),
         d_cub_temp_storage(nullptr), cub_temp_storage_bytes(0), dist_cap(0), table_cap(0),
-        resolution(0), sensitivity(0), min_dist(0), scan_number(0), nbtype(26), scratch_cap(0),
+        resolution(0), sensitivity(0), update_rule(0), min_dist(0), scan_number(0), nbtype(26), scratch_cap(0),
         trace_map_debug(false) {}
 
   ~HipMapState() {
@@ -944,6 +944,7 @@ static void ensure_cub_temp_storage(HipMapState *s, size_t required_bytes) {
 }
 
 void init_map_impl(cudaStream_t stream, uint32_t capacity, float voxel_size, float sensitivity,
+                   uint32_t update_rule,
                    float min_dist, uint32_t nbtype) {
   assert(g_state == nullptr && "init_map_impl called twice");
 
@@ -990,6 +991,7 @@ void init_map_impl(cudaStream_t stream, uint32_t capacity, float voxel_size, flo
   s->table_cap = table_cap;
   s->resolution = voxel_size;
   s->sensitivity = sensitivity;
+  s->update_rule = update_rule;
   s->min_dist = min_dist;
   s->scan_number = 0;
   s->nbtype = nbtype;
@@ -1057,11 +1059,11 @@ void add_to_map_impl(cudaStream_t stream, Point *points, uint32_t n_points, Pose
   params.resolution = s->resolution;
   params.scan_number = scan_number;
   params.sensitivity = s->sensitivity;
+  params.update_rule = s->update_rule;
   params.min_dist = s->min_dist;
   params.unique_key_count = n_points; // cloud_size
   params.table_cap = s->table_cap;
   params.dist_cap = s->dist_cap;
-  params._pad1 = 0;
 
   calculate_keys_kernel<<<grid_dim(n_points), 256, 0, stream>>>(points, s->scratch_keys,
                                                                 s->scratch_indices, params);

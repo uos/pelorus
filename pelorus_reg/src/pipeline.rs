@@ -54,10 +54,10 @@ impl Pipeline {
             pelorus_core::single(config.map_resolution),
             config.map_capacity,
             IVoxNearbyType::Nearby26,
-            config.dist_update_sensitivity,
+            config.map_update,
         );
         if config.map_multiresolution {
-            ivox.enable_multiresolution(config.map_capacity, config.dist_update_sensitivity);
+            ivox.enable_multiresolution(config.map_capacity, config.map_update);
         }
         if config.lidar_planar {
             // The world frame starts as the base frame, so the scan plane's

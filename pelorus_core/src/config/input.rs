@@ -465,6 +465,8 @@ pub(super) struct RawRegistrationMapResolution {
 #[derive(Deserialize)]
 pub(super) struct RawRegistrationMap {
     pub(super) capacity: usize,
+    #[serde(deserialize_with = "name_distributionupdate")]
+    pub(super) distribution_update: DistributionUpdate,
     pub(super) distribution_update_sensitivity: f32,
     pub(super) resolution: RawRegistrationMapResolution,
 }
@@ -572,6 +574,15 @@ named!(name_pointcloudmode, PointCloudMode, {
     V0 => PointCloudMode::Compressed,
     #[serde(rename = "pointcloud2")]
     V1 => PointCloudMode::PointCloud2,
+});
+
+named!(name_distributionupdate, DistributionUpdate, {
+    #[serde(rename = "kernelcount")]
+    V0 => DistributionUpdate::KernelCount,
+    #[serde(rename = "kernel")]
+    V1 => DistributionUpdate::Kernel,
+    #[serde(rename = "count")]
+    V2 => DistributionUpdate::Count,
 });
 
 named!(name_planarleveling, PlanarLeveling, {

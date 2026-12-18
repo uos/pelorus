@@ -165,14 +165,6 @@ function(r2r_cargo)
          AND NOT "$ENV{PELORUS_LRU_EVICTION}" STREQUAL "OFF")
     list(APPEND FEATURES "lru-eviction")
   endif()
-  if(PELORUS_PLAIN_UPDATE)
-    list(APPEND FEATURES "plain-update")
-  elseif(DEFINED ENV{PELORUS_PLAIN_UPDATE}
-         AND NOT "$ENV{PELORUS_PLAIN_UPDATE}" STREQUAL ""
-         AND NOT "$ENV{PELORUS_PLAIN_UPDATE}" STREQUAL "0"
-         AND NOT "$ENV{PELORUS_PLAIN_UPDATE}" STREQUAL "OFF")
-    list(APPEND FEATURES "plain-update")
-  endif()
 
 
   string(JOIN "," FEATURES_STR ${FEATURES})

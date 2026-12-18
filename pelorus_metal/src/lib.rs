@@ -72,12 +72,19 @@ pub fn init_map(
     stream: &Stream,
     capacity: usize,
     voxel_size: f32,
-    sensitivity: f32,
+    update: impl Into<pelorus_core::MapUpdate>,
     min_dist: f32,
     nbtype: NeighborType,
 ) {
     assert!(capacity > 0, "capacity must be > 0");
-    map::init_map_impl(stream, capacity, voxel_size, sensitivity, min_dist, nbtype);
+    map::init_map_impl(
+        stream,
+        capacity,
+        voxel_size,
+        update.into(),
+        min_dist,
+        nbtype,
+    );
 
     // Register cleanup hook (runs before Metal teardown on process exit)
     ensure_cleanup_registered();
@@ -87,16 +94,17 @@ pub fn init_map_with_mode(
     stream: &Stream,
     capacity: usize,
     voxel_size: f32,
-    sensitivity: f32,
+    update: impl Into<pelorus_core::MapUpdate>,
     min_dist: f32,
     nbtype: NeighborType,
     multiresolution: bool,
 ) {
+    let update = update.into();
     if multiresolution {
-        multiresolution::init(stream, capacity, voxel_size, sensitivity);
+        multiresolution::init(stream, capacity, voxel_size, update);
         ensure_cleanup_registered();
     } else {
-        init_map(stream, capacity, voxel_size, sensitivity, min_dist, nbtype);
+        init_map(stream, capacity, voxel_size, update, min_dist, nbtype);
     }
 }
 
