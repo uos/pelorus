@@ -298,7 +298,7 @@ impl RegistrationState {
         Self {
             origin: Origin::new(pelorus_core::real(map.origin_cell())),
             ekf,
-            imu_processing: ImuProcessing::new(imu_params, lidar_to_imu, base_to_lidar),
+            imu_processing: ImuProcessing::new(imu_params, gravity, lidar_to_imu, base_to_lidar),
             map,
             laser_point_noise_cov,
             ekf_max_iterations,

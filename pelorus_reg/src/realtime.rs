@@ -24,7 +24,6 @@ use crate::{
 const COMMAND_CAPACITY: usize = 16_384;
 const OUTPUT_CAPACITY: usize = 4_096;
 const HISTORY_CAPACITY: usize = 32_768;
-const GRAVITY: f64 = 9.81;
 
 #[derive(Clone, Debug)]
 pub struct RealtimePrediction {
@@ -242,7 +241,12 @@ fn worker(
     );
     let mut state = WorkerState {
         ekf: Eqf::new(config.sync_params.imu.gravity, config.base_to_lidar),
-        imu: ImuProcessing::new(&config.imu_params, &lidar_to_imu, &config.base_to_lidar),
+        imu: ImuProcessing::new(
+            &config.imu_params,
+            config.sync_params.imu.gravity,
+            &lidar_to_imu,
+            &config.base_to_lidar,
+        ),
         seeded: false,
         history: VecDeque::new(),
         params: config.imu_params,
@@ -252,7 +256,12 @@ fn worker(
     };
     let mut export_state = export_tx.as_ref().map(|_| WorkerState {
         ekf: Eqf::new(config.sync_params.imu.gravity, config.base_to_lidar),
-        imu: ImuProcessing::new(&config.imu_params, &lidar_to_imu, &config.base_to_lidar),
+        imu: ImuProcessing::new(
+            &config.imu_params,
+            config.sync_params.imu.gravity,
+            &lidar_to_imu,
+            &config.base_to_lidar,
+        ),
         seeded: false,
         history: VecDeque::new(),
         params: config.imu_params,
@@ -393,10 +402,11 @@ impl WorkerState {
         if mean_acc <= f64::EPSILON {
             return None;
         }
+        let gravity = self.imu.gravity();
         let acc = [
-            (head.linear_acceleration[0] + tail.linear_acceleration[0]) * 0.5 * GRAVITY / mean_acc,
-            (head.linear_acceleration[1] + tail.linear_acceleration[1]) * 0.5 * GRAVITY / mean_acc,
-            (head.linear_acceleration[2] + tail.linear_acceleration[2]) * 0.5 * GRAVITY / mean_acc,
+            (head.linear_acceleration[0] + tail.linear_acceleration[0]) * 0.5 * gravity / mean_acc,
+            (head.linear_acceleration[1] + tail.linear_acceleration[1]) * 0.5 * gravity / mean_acc,
+            (head.linear_acceleration[2] + tail.linear_acceleration[2]) * 0.5 * gravity / mean_acc,
         ];
         let gyro = [
             (head.angular_velocity[0] + tail.angular_velocity[0]) * 0.5,
@@ -456,8 +466,10 @@ mod tests {
     use super::*;
     #[test]
     fn map_only_startup_does_not_block_live_imu_odometry() {
+        // Not Earth's, so that a fixed 9.81 anywhere would move the platform.
+        let gravity = 3.71;
         let mut config = LioConfig::default();
-        config.sync_params.imu.gravity = 9.81;
+        config.sync_params.imu.gravity = gravity;
         config.imu_params.initial_rotation_lidar_to_imu = nalgebra::Matrix3::identity();
         config.imu_params.kinematic_model = pelorus_core::KinematicModel::Full3D;
         let (tx, rx) = std::sync::mpsc::sync_channel(1024);
@@ -478,10 +490,10 @@ mod tests {
         let handle = thread::spawn(move || worker(rx, out_tx, None, paused, pending, config));
         let mut imu = ImuMsg {
             stamp: pelorus_core::Stamp::from_secs(1.0).to_msg(),
-            linear_acceleration: [0.0, 0.0, 9.81],
+            linear_acceleration: [0.0, 0.0, gravity],
             ..Default::default()
         };
-        let ekf = Eqf::new(9.81, Isometry3::identity());
+        let ekf = Eqf::new(gravity, Isometry3::identity());
         let snapshot = CorrectedSnapshot {
             state: ekf.state,
             covariance: ekf.cov,
@@ -492,7 +504,7 @@ mod tests {
             last_time: pelorus_core::Stamp::from_secs(1.0),
             context: ImuPredictionContext {
                 last_imu: imu.clone(),
-                mean_acc: Vector3::new(0.0, 0.0, 9.81),
+                mean_acc: Vector3::new(0.0, 0.0, gravity),
                 angvel_last: Vector3::zeros(),
                 ekf_inited: true,
             },
@@ -517,7 +529,7 @@ mod tests {
                     .translation
                     .vector
                     .iter()
-                    .all(|v| v.is_finite())
+                    .all(|v| v.abs() < 1e-9)
             );
         }
         tx.send(Command::Shutdown).unwrap();

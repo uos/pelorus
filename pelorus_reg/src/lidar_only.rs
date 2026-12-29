@@ -140,9 +140,9 @@ impl SyntheticImu {
                 let attitude =
                     rotation * pelorus_core::math::rotation_from_scaled_axis(omega * tau);
                 let specific_force = attitude.inverse() * -estimates.gravity;
-                // The integrator scales accelerations by 9.81 over the mean
-                // of the initialization buffer, whose magnitude is `gravity`.
-                let reading = (specific_force + estimates.accel_bias) * (self.gravity / 9.81);
+                // The integrator scales by `gravity` over the mean of the
+                // initialization buffer, which has that same magnitude.
+                let reading = specific_force + estimates.accel_bias;
                 self.message(from.add_secs(tau), omega + estimates.gyro_bias, reading)
             })
             .collect();
@@ -176,11 +176,17 @@ mod tests {
 
     #[test]
     fn readings_minus_the_estimated_errors_are_the_constant_twist() {
-        let mut synthetic = SyntheticImu::new(9.81, 200.0);
+        for gravity in [9.81, 3.71] {
+            check_constant_twist(gravity);
+        }
+    }
+
+    fn check_constant_twist(gravity: Real) {
+        let mut synthetic = SyntheticImu::new(gravity, 200.0);
         let estimates = ImuEstimates {
             gyro_bias: Vector3::new(0.01, -0.02, 0.005),
             accel_bias: Vector3::new(0.1, 0.05, -0.2),
-            gravity: Vector3::new(0.3, -0.2, -9.8),
+            gravity: Vector3::new(0.3, -0.2, -gravity),
         };
         let first = Isometry3::identity();
         let second = Isometry3::from_parts(

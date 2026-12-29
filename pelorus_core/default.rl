@@ -716,7 +716,8 @@ imu {
     lidar_interval = 1s
   }
 
-  # Magnitude of gravity in m/s^2, used as the starting point for the filter.
+  # Magnitude of gravity in m/s^2. IMU readings are scaled so that their mean
+  # at rest has this magnitude, and the filter starts from it.
   # 9.81 is close enough everywhere on Earth. The filter refines it from there.
   # @type number
   gravity = 9.81

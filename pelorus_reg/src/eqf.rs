@@ -28,7 +28,7 @@ fn mat3_to_faer(m: &nalgebra::Matrix3<Real>) -> Mat<Real> {
 }
 
 // TODO use config, needs some refactor
-const GRAVITY_DEFAULT: Real = 9.81;
+pub(crate) const GRAVITY_DEFAULT: Real = 9.81;
 
 const KINEMATIC_MAX_GAIN: Real = 0.8;
 

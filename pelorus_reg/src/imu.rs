@@ -42,6 +42,8 @@ pub struct ImuProcessing {
     pub angvel_last: Vector3<Real>,
     acc_s_last: Vector3<Real>,
     imu_state: crate::eqf::StateIKFom,
+    /// Magnitude of gravity in m/s^2. The mean reading at rest is scaled to it.
+    gravity: Real,
     pub ekf_cov_gyr_bias: Matrix3<Real>,
     pub ekf_cov_acc_bias: Matrix3<Real>,
     pub ekf_cov_acc: Matrix3<Real>,
@@ -86,6 +88,7 @@ impl Default for ImuProcessing {
             angvel_last: Vector3::zeros(),
             acc_s_last: Vector3::zeros(),
             imu_state: crate::eqf::StateIKFom::default(),
+            gravity: crate::eqf::GRAVITY_DEFAULT,
             standstill: None,
             standstill_variance: 0.0,
         }
@@ -159,12 +162,22 @@ impl ImuProcessing {
         self.mean_acc.norm()
     }
 
+    #[cfg(feature = "threads")]
+    pub(crate) fn gravity(&self) -> Real {
+        self.gravity
+    }
+
+    /// `gravity` is its magnitude in m/s^2 where the platform is.
     pub fn new(
         params: &ImuParameters,
+        gravity: Real,
         lidar_to_imu: &Isometry3<Real>,
         base_to_lidar: &Isometry3<Real>,
     ) -> Self {
-        let mut s = Self::default();
+        let mut s = Self {
+            gravity,
+            ..Self::default()
+        };
 
         s.ekf_cov_acc[(0, 0)] = params.cov_acc[0];
         s.ekf_cov_acc[(1, 1)] = params.cov_acc[1];
@@ -300,7 +313,7 @@ impl ImuProcessing {
         let p_i_b = self.lidar_to_imu_r * p_l_b + self.lidar_to_imu_t;
         ekf.state.pos = -(ekf.state.rot.matrix() * p_i_b);
 
-        let g_imu = -self.mean_acc / self.mean_acc.norm() * 9.81; // TODO PARAM
+        let g_imu = -self.mean_acc / self.mean_acc.norm() * self.gravity;
         ekf.state.grav = ekf.state.rot.matrix() * g_imu;
 
         // This covariance is being written fresh, so it is expressed about whatever
@@ -361,8 +374,7 @@ impl ImuProcessing {
         debug_assert!(cloud_begin_time.is_set());
         debug_assert!(cloud_end_time.is_set());
 
-        const GRAVITY: Real = 9.81; // TODO PARAM
-
+        let gravity = self.gravity;
         let mean_acc = self.mean_acc.norm();
 
         self.imu_state = ekf.state;
@@ -411,9 +423,9 @@ impl ImuProcessing {
             angvel_avr_y = (head_gyro[1] + tail_gyro[1]) * 0.5;
             angvel_avr_z = (head_gyro[2] + tail_gyro[2]) * 0.5;
 
-            acc_avr_x = (head_acc[0] + tail_acc[0]) * 0.5 * GRAVITY / mean_acc;
-            acc_avr_y = (head_acc[1] + tail_acc[1]) * 0.5 * GRAVITY / mean_acc;
-            acc_avr_z = (head_acc[2] + tail_acc[2]) * 0.5 * GRAVITY / mean_acc;
+            acc_avr_x = (head_acc[0] + tail_acc[0]) * 0.5 * gravity / mean_acc;
+            acc_avr_y = (head_acc[1] + tail_acc[1]) * 0.5 * gravity / mean_acc;
+            acc_avr_z = (head_acc[2] + tail_acc[2]) * 0.5 * gravity / mean_acc;
 
             let avr_x = [acc_avr_x, acc_avr_y, acc_avr_z];
             let angvel_avr = [angvel_avr_x, angvel_avr_y, angvel_avr_z];
@@ -456,7 +468,7 @@ impl ImuProcessing {
                 && ekf.last_time == tail_stamp
             {
                 let gyro = tail.gyro() - ekf.state.bg;
-                let accel = tail.acc() * (GRAVITY / mean_acc);
+                let accel = tail.acc() * (gravity / mean_acc);
                 if detector.observe(
                     tail_stamp,
                     gyro.map(double).into(),
@@ -472,7 +484,7 @@ impl ImuProcessing {
             let tail_lin_acc: Vector3<Real> = tail.acc();
             self.angvel_last = tail_ang_vel - self.imu_state.bg;
             self.acc_s_last = self.imu_state.pose().rotation().matrix()
-                * ((tail_lin_acc * GRAVITY / mean_acc) - self.imu_state.ba)
+                * ((tail_lin_acc * gravity / mean_acc) - self.imu_state.ba)
                 + self.imu_state.grav;
 
             // A zero acceleration mean indicates missing initialization data.
@@ -726,5 +738,64 @@ mod startup_bias_tests {
             m.linear_acceleration[0] = if i % 2 == 0 { 1.0 } else { -1.0 };
         }
         assert_eq!(initialize(input).state.bg, Vector3::zeros());
+    }
+
+    /// The speed after 0.1 s of 1 m/s^2 forwards, from an IMU whose readings
+    /// at rest are `scale` times gravity.
+    fn speed_gained(gravity: Real, scale: Real) -> Vector3<Real> {
+        let mut imu = ImuProcessing::new(
+            &ImuParameters::default(),
+            gravity,
+            &Isometry3::identity(),
+            &Isometry3::identity(),
+        );
+        let mut ekf = Eqf::new(gravity, Isometry3::identity());
+        let reading = |time: f64, forwards: Real| ImuMsg {
+            stamp: Stamp::from_secs(time).to_msg(),
+            linear_acceleration: [forwards * scale, 0.0, gravity * scale],
+            ..Default::default()
+        };
+        let rest: Vec<_> = (0..=40)
+            .map(|i| reading(1.0 + i as f64 / 400.0, 0.0))
+            .collect();
+        imu.initialize(&rest, &mut ekf);
+        assert!((ekf.state.grav.norm() - gravity).abs() < crate::tolerance(1e-9));
+
+        // The first reading is halfway up to the full acceleration.
+        let moving: Vec<_> = (1..=40)
+            .map(|i| reading(1.1 + i as f64 / 400.0, 1.0))
+            .collect();
+        imu.undistort(
+            &mut ekf,
+            crate::UndistortScan {
+                imu_msgs: &moving,
+                odom_msgs: &[],
+                last_cloud_end_time: Stamp::from_secs(1.1),
+                cloud_begin_time: Stamp::from_secs(1.1),
+                cloud_end_time: Stamp::from_secs(1.2),
+                cloud: &mut vec![],
+                cloud_passthrough: None,
+                deskew: false,
+            },
+            KinematicModel::Full3D,
+            1.0,
+            ExecutionMode::Sequential,
+        );
+        ekf.state.vel
+    }
+
+    #[test]
+    fn accelerations_keep_their_size_under_any_gravity() {
+        let expected = Vector3::new(0.1 - 0.5 / 400.0, 0.0, 0.0);
+        for gravity in [9.81, 3.71, 1.62] {
+            // Readings in m/s^2, and in units of gravity.
+            for scale in [1.0, 1.0 / gravity] {
+                let speed = speed_gained(gravity, scale);
+                assert!(
+                    (speed - expected).norm() < crate::tolerance(1e-6),
+                    "gravity {gravity}, scale {scale}: {speed}"
+                );
+            }
+        }
     }
 }
